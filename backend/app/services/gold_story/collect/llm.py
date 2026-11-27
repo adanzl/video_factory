@@ -1259,10 +1259,9 @@ def _repair_transcript_once(
         )
         evidence = _response_reason(scene, "scene_evidence", "H0c scene")
         if not _response_bool(scene, "has_complete_scene", "H0c scene"):
-            first, last = scene.get("start_index"), scene.get("end_index")
-            scope = (cleaned[first - 1:last] if type(first) is int and type(last) is int
-                     and 1 <= first <= last <= len(cleaned) else cleaned)
-            unclear = any(row["status"] == "vague" or UNINTELLIGIBLE_MARKER in row["text"] for row in scope)
+            # 未确认完整事件时，模型给出的片段不能界定关键证据范围；
+            # 范围外含混的后续可能正是拒收原因，仍应允许一次字幕补救。
+            unclear = any(row["status"] == "vague" or UNINTELLIGIBLE_MARKER in row["text"] for row in cleaned)
             raise SourceRejected("H0c source_unusable: no complete source scene: " + evidence,
                                  recognition_uncertain=unclear)
         first, last = scene.get("start_index"), scene.get("end_index")
@@ -1324,6 +1323,10 @@ def review_story_source(*, transcript: str, story_raw: str) -> dict[str, Any]:
         "允许角色改名、家庭称谓映射及等价转述，不允许增补事件、动机或用虚构场景桥接碎片。"
         "来源不足以确定任何关键事实则 faithful=false。不要因为故事通顺或有笑点放行。"
         "另独立判断child_adaptation_suitable：保留事件核心和事实后，是否适合昭昭7岁、灿灿10岁的日常故事。"
+        "目标角色也包含成年妈妈或爸爸；已有亲子事件可保留成人的家长身份与职责，不是所有来源角色都要改成儿童。"
+        "来源中孩子提问、质疑或回应父母的教育方式，本身是符合儿童身份的言语行为；"
+        "谈论父母身份或教养职责不等于孩子执行父母身份。保持原来的执行者与谈论者，不得交换行为所有者。"
+        "仅靠新增儿童旁观来包装以成人经历为主的戏核仍不合适，不能凭亲子标签放行。"
         "成年人的孕产、性关系、婚姻等身份或行为若是戏核，必须由儿童执行/承受才能迁移，必须false；"
         "不能仅因原人物是女儿/儿子、存在父母、能加儿童旁观台词或泛称亲子冲突就放行。"
         "儿童询问自己的出生、听家长回忆且儿童仅承担符合年龄的提问/旁观，不因出现孕产词就否决；"

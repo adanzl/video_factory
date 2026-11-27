@@ -1874,3 +1874,22 @@ def test_transcript_material_check_requires_complete_protocol(monkeypatch, chang
         {"issue_index": 1, "verdict": "supported", "reason": "有依据", **change}]})
     with pytest.raises(llm_steps.ModelOutputError):
         llm_steps._check_transcript_material_issues({"ocr": "原文", "asr": "原文"}, "ocr", review)
+
+
+@pytest.mark.parametrize("unclear", [False, True])
+def test_incomplete_scene_retains_uncertain_followup_outside_proposed_range(monkeypatch, unclear):
+    source = "能便宜吗\n给你拿走吧\n这个水也卖给"
+    rows = [{"speaker": "未知", "text": text, "source_quote": text,
+             "status": "vague" if unclear and i == 2 else "ok"}
+            for i, text in enumerate(source.splitlines())]
+    answers = [{"repair_confidence": .9, "lines": rows}]
+    if unclear:
+        answers.append({"reviews": [{"index": 3, "meaning_supported": False,
+            "uncertain_facts": ["后续回应不明"], "reason": "关键后续仍不清"}]})
+    answers.append({"has_complete_scene": False, "start_index": 1, "end_index": 2,
+                    "scene_evidence": "范围外第三行仍可能是本次买卖的关键后续，无法确认完整结局"})
+    stream = iter(answers)
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **k: next(stream))
+    with pytest.raises(llm_steps.SourceRejected) as caught:
+        llm_steps.repair_transcript(title="", transcript=source, require_complete_scene=True)
+    assert caught.value.recognition_uncertain is unclear
