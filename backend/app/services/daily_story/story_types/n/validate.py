@@ -132,6 +132,29 @@ def _lines_and_speakers(story: dict) -> tuple[list[str], list[str]]:
     return lines, speakers
 
 
+def source_grounded_plan_valid(story: dict) -> bool:
+    """真实来源计划只声明形态依据；事实与完整性仍须独立终审。"""
+    plan, dialogue = story.get("gold_source_line_plan"), story.get("dialogue")
+    if (story.get("gold_source_grounded") is not True or not story.get("source_raw")
+            or not isinstance(plan, list) or not isinstance(dialogue, list)
+            or not plan or len(plan) != len(dialogue)):
+        return False
+    refs: list[int] = []
+    for index, (slot, row) in enumerate(zip(plan, dialogue), 1):
+        if (not isinstance(slot, dict) or not isinstance(row, dict)
+                or type(slot.get("line")) is not int or slot["line"] != index
+                or slot.get("speaker") != row.get("speaker")):
+            return False
+        ids = slot.get("source_seed_ids")
+        if slot.get("role") == "reaction" and ids == []:
+            continue
+        if (slot.get("role") != "content" or not isinstance(ids, list)
+                or len(ids) != 1 or type(ids[0]) is not int or ids[0] <= 0):
+            return False
+        refs.extend(ids)
+    return len(refs) >= 2 and refs == sorted(set(refs))
+
+
 def append_n_body_errors(story: dict, errors: list[str]) -> None:
     punch = str(story.get("punchline_explain") or "")
     code = parse_story_type_code(
@@ -139,6 +162,9 @@ def append_n_body_errors(story: dict, errors: list[str]) -> None:
         punchline=punch,
     )
     if code != "N":
+        return
+    if source_grounded_plan_valid(story):
+        # 来源完整问答不必改写成自由创作的「因为+服了」模板。
         return
     lines, _speakers = _lines_and_speakers(story)
     if len(lines) < 6:

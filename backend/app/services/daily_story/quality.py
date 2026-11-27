@@ -228,6 +228,8 @@ def story_review_content_hash(
     }
     if story.get("gold_source_line_plan"):
         payload["source_plan"] = _stable_review_value(story["gold_source_line_plan"])
+        if story.get("gold_source_grounded") is True:
+            payload["source_grounded"] = True
         payload["n_expression_contract"] = _stable_review_value(story.get("gold_n_expression_contract"))
         payload["source_raw"] = str(story.get("source_raw") or "")
     if story.get("source_link_review"):

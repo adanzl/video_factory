@@ -5213,6 +5213,8 @@ def _perbeat_fill_slots(
             from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN
             type_errors: list[str] = []
             candidate = {"story_type": scene_contract.get("story_type"),
+                                  "gold_source_grounded": scene_contract.get("source_grounded") is True,
+                                  "source_raw": source_text,
                                   "gold_n_expression_contract": scene_contract.get("gold_n_expression_contract"),
                                   "gold_source_line_plan": scene_contract.get("gold_source_line_plan"),
                                   "dialogue": [{"speaker": s["speaker"], "line": filled.get(i, "")}
@@ -5730,6 +5732,7 @@ def _generate_perbeat_candidate(
         or str(scene_contract.get("conflict") or ""),
         "gold_beat_chain": beat_chain,
         "gold_source_line_plan": source_plan,
+        "gold_source_grounded": scene_contract.get("source_grounded") is True,
         "source_link_review": bool(story_raw and (not source_plan or structure_type in {"F", "G"})),
         "gold_n_expression_contract": n_expression,
         # 源故事原文带上：终检判「语病」时要用它区分「作者原句」与「模型硬编」。

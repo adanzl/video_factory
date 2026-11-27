@@ -1303,6 +1303,8 @@ def run_gold_chat_final_acceptance(
     """补字/改 speaker 完成后统一终验；未过则抛错，不写导出文件。"""
     if "_gold_link_review_raw" in row:
         chat = {**chat, "source_link_review": True, "source_raw": row["_gold_link_review_raw"]}
+    contract = (row.get("payload") or {}).get("scene_contract") or {}
+    chat = {**chat, "gold_source_grounded": isinstance(contract, dict) and contract.get("source_grounded") is True}
     if row.get("_gold_source_line_plan"):
         chat = {**chat, "gold_source_line_plan": deepcopy(row["_gold_source_line_plan"]),
                 "gold_n_expression_contract": deepcopy(row.get("_gold_n_expression_contract")),

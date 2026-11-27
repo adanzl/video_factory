@@ -4549,3 +4549,30 @@ def test_named_character_sister_conflict_is_blocking_even_for_parent_speech():
         issues = collect_sibling_address_issues(story)
         assert issues and issues[0]['kind'] == '称谓'
         assert collect_export_blocking_local_issues(story)
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_grounded_n_ending_uses_real_source_plan_not_creative_catchphrases(valid):
+    from app.services.daily_story.story_types.n.validate import append_n_body_errors, source_grounded_plan_valid
+    lines = ["先说说你叫什么名字？", "我叫保罗，你刚问过呀。", "那你今年多大了呢？", "三岁，在两岁四岁之间。", "生日是哪一天，你记得吗？", "我不知道生日是哪一天。"]
+    dialogue = [{"speaker": "灿灿" if i%2==0 else "昭昭", "line": t} for i,t in enumerate(lines)]
+    plan = [{"line":i,"speaker":r["speaker"],"role":"content","source_seed_ids":[i]} for i,r in enumerate(dialogue,1)]
+    story = {"story_type":"N", "gold_source_grounded":True,"source_raw":"原文依次问姓名年龄生日，以不知道作答收束。", "gold_source_line_plan":plan, "dialogue":dialogue}
+    if not valid:
+        plan[-1]["source_seed_ids"] = [1]
+    errors=[];append_n_body_errors(story, errors)
+    assert source_grounded_plan_valid(story) is valid
+    assert bool(errors) is not valid
+    if valid:
+        story["gold_source_grounded"]=False
+        append_n_body_errors(story,errors)
+        assert errors
+
+
+def test_source_grounded_flag_invalidates_previous_review_hash():
+    from app.services.daily_story.quality import story_review_content_hash
+    story={"story_type":"N", "source_raw":"原文", "gold_source_line_plan":[{"line":1}],
+           "dialogue":[{"speaker":"昭昭","line":"我不知道生日是哪一天。"}]}
+    before=story_review_content_hash(story)
+    story["gold_source_grounded"]=True
+    assert story_review_content_hash(story)!=before
