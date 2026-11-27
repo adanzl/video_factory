@@ -243,15 +243,24 @@ def test_subprocess_timeout_reaps_owned_tree(tmp_path: Path, patched: bool, off_
 
         # 独立于待超时进程组的对照进程，不应被组信号误杀。
         sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
-        leaf = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+        leaf = "\n".join([
+            "import json,os,signal,sys,time",
+            "from pathlib import Path",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            "ready = Path(sys.argv[1]); pending = ready.with_suffix('.writing')",
+            "pending.write_text(json.dumps({'pid':os.getpid(),'pgid':os.getpgrp(),'sid':os.getsid(0)})); pending.replace(ready)",
+            "time.sleep(30)",
+        ])
         parent = "\n".join([
             "import json,os,signal,subprocess,sys,time",
             "from pathlib import Path",
             "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
-            "children = [subprocess.Popen([sys.executable, '-c', sys.argv[2]]) for _ in range(4)]",
-            # 等待后代完成 SIGTERM handler 安装，再发布 ready 文件。
-            "time.sleep(0.2)",
-            "Path(sys.argv[1]).write_text(json.dumps({'pids': [os.getpid()] + [p.pid for p in children], 'pgid': os.getpgrp()}))",
+            "ready = [Path(sys.argv[1]).with_name(Path(sys.argv[1]).stem + f'-child-{i}.json') for i in range(4)]",
+            "children = [subprocess.Popen([sys.executable, '-c', sys.argv[2], str(path)]) for path in ready]",
+            "deadline = time.monotonic() + 3",
+            "while not all(path.is_file() for path in ready) and time.monotonic() < deadline: time.sleep(.01)",
+            "assert all(path.is_file() for path in ready), 'children did not publish ready state'",
+            "Path(sys.argv[1]).write_text(json.dumps({'pids': [os.getpid()] + [p.pid for p in children], 'pgid': os.getpgrp(), 'child_states': [json.loads(path.read_text()) for path in ready]}))",
             "time.sleep(30)",
         ])
         recorded = []
@@ -280,16 +289,22 @@ def test_subprocess_timeout_reaps_owned_tree(tmp_path: Path, patched: bool, off_
                     started = time.monotonic()
                     try:
                         descendant = leaf if attempt == 0 else "import os; os.setsid(); " + leaf
-                        run([sys.executable, "-c", parent, str(ready), descendant], timeout=1.0)
+                        run([sys.executable, "-c", parent, str(ready), descendant], timeout=2.0)
                     except TimeoutError:
                         pass
                     else:
                         raise AssertionError("missing TimeoutError")
-                    assert time.monotonic() - started < 4, "timeout cleanup stalled"
+                    assert time.monotonic() - started < 5, "timeout cleanup stalled"
                     data = json.loads(ready.read_text())
                     recorded.extend(data["pids"])
                     assert data["pgid"] != os.getpgrp(), "command shares service group"
                     assert data["pgid"] != os.getpgid(sentinel.pid), "command shares sentinel group"
+                    assert {row["pid"] for row in data["child_states"]} == set(data["pids"][1:])
+                    for row in data["child_states"]:
+                        if attempt == 0:
+                            assert row["pgid"] == row["sid"] == data["pgid"]
+                        else:
+                            assert row["pgid"] == row["sid"] == row["pid"], "child did not actually escape"
                     # 返回超时的当下就必须完成终止，不能靠调用方等回收。
                     assert not any(live(pid) for pid in data["pids"]), [(pid, state(pid)) for pid in data["pids"]]
                     assert all(state(pid) == "gone" for pid in data["pids"]), "supervisor left zombies"
@@ -327,21 +342,20 @@ def test_subprocess_timeout_reaps_owned_tree(tmp_path: Path, patched: bool, off_
         finally:
             stopped.set()
             counter.join(timeout=1)
-            # 测试失败时也只清理本测试独立组，不能泄漏合成进程。
-            for ready in directory.glob("tree-*.json"):
+            # 失败清理同样先核对命令归属，不能对可能已复用的 PGID 发信号。
+            for attempt in range(2):
+                ready = directory / f"tree-{attempt}.json"
+                if not ready.is_file():
+                    continue
                 data = json.loads(ready.read_text())
-                pgid = data["pgid"]
-                if any(live(pid) for pid in data["pids"]):
-                    assert pgid != os.getpgrp()
-                    try:
-                        os.killpg(pgid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
                 for pid in data["pids"]:
                     if live(pid):
                         try:
                             command = Path(f"/proc/{pid}/cmdline").read_bytes()
                             if leaf.encode() in command:
+                                pgid = os.getpgid(pid)
+                                if pgid == data["pgid"] and pgid != os.getpgrp():
+                                    os.killpg(pgid, signal.SIGKILL)
                                 os.kill(pid, signal.SIGKILL)
                         except (FileNotFoundError, ProcessLookupError):
                             pass
