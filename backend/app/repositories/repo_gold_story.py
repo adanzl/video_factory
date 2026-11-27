@@ -742,6 +742,7 @@ def update_story_from_pipeline(
             for key in ("payload", "status", "mechanism", "structure_type", "conflict_core", "title", "gold_chat_daily_story_id")):
         raise RuntimeError("采集期间来源已变化，请刷新后重试")
     payload.pop("collect_failure", None)
+    payload.pop("collect_attempt_in_progress", None)
     old_payload = fresh.get("payload") or {}
     daily_id = fresh.get("gold_chat_daily_story_id")
     # 旧库可能只有平铺文件、没有版本路径；已处理条目重导也须封住旧缓存。
@@ -1128,13 +1129,19 @@ def insert_pending(
 
 
 def reset_processing_to_pending() -> int:
-    """服务重启后：processing → pending，便于队列重新认领。"""
+    """恢复认领；退回尚未提交结果的一次尝试，已记录失败仍消耗预算。"""
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     result = sql.execute(
         """
         UPDATE gold_story
         SET status = 'pending', updated_at = ?,
-            payload_json = json_remove(COALESCE(payload_json, '{}'), '$.collect_claim_id')
+            payload_json = json_remove(
+                CASE WHEN json_extract(payload_json, '$.collect_attempt_in_progress') = 1
+                THEN json_set(COALESCE(payload_json, '{}'),
+                    '$.collect_attempts', MAX(0, COALESCE(json_extract(payload_json, '$.collect_attempts'), 0)-1),
+                    '$.collect_interruptions', COALESCE(json_extract(payload_json, '$.collect_interruptions'), 0)+1)
+                ELSE COALESCE(payload_json, '{}') END,
+                '$.collect_claim_id', '$.collect_attempt_in_progress')
         WHERE status = 'processing'
         """,
         (now,),
@@ -1171,10 +1178,11 @@ def claim_next_pending(*, story_ids: list[int] | None = None) -> dict[str, Any] 
 
 
 def begin_collect_attempt(gold_story_id: int, *, max_attempts: int, claim_id: str | None = None) -> dict | None:
-    """执行前持久化计数，崩溃恢复不能重置尝试预算。"""
+    """执行前持久化计数与进行中标记，收口后才成为已完成的尝试。"""
     result = sql.execute("""UPDATE gold_story SET payload_json=json_set(
             COALESCE(payload_json, '{}'), '$.collect_attempts',
-            COALESCE(json_extract(payload_json, '$.collect_attempts'), 0)+1),
+            COALESCE(json_extract(payload_json, '$.collect_attempts'), 0)+1,
+            '$.collect_attempt_in_progress', json('true')),
             updated_at=datetime('now')
         WHERE id=? AND status='processing'
           AND COALESCE(json_extract(payload_json, '$.collect_attempts'), 0) < ?
@@ -1240,7 +1248,7 @@ def record_collect_failure(
     rejected = outcome.get("action") in {"reject", "skip"}
     key = "$.audit" if rejected else "$.collect_failure"
     value = collection_rejection_audit(outcome) if rejected else outcome
-    payload_sql = "json_set(COALESCE(payload_json, '{}'), ?, json(?))"
+    payload_sql = "json_remove(json_set(COALESCE(payload_json, '{}'), ?, json(?)), '$.collect_attempt_in_progress')"
     if rejected:
         payload_sql = f"json_remove({payload_sql}, '$.collect_failure')"
     status = "rejected" if rejected else ("processing" if retry else "failed")

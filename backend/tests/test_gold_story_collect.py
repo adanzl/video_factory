@@ -536,7 +536,7 @@ def test_collect_retries_transient_errors_with_durable_budget(app_ctx, monkeypat
     monkeypatch.setattr(p, "process_candidate", process)
     monkeypatch.setattr(p.time, "sleep", sleeps.append)
     report = p.drain_pending_stories()
-    assert attempts == ([2, 3] if recover else [1, 2, 3])
+    assert attempts == [1, 2, 3]
     row = repo.get_story(gid)
     assert row["payload"]["collect_attempts"] == 3
     assert row["status"] == ("active" if succeeds else "failed")
@@ -582,7 +582,9 @@ def test_collect_recovery_does_not_run_exhausted_attempt(app_ctx, monkeypatch):
     from app.repositories import repo_gold_story as repo
     from app.services.gold_story.collect import pipeline as p
     gid = _pending_source(); repo.claim_next_pending()
-    for _ in range(3): repo.begin_collect_attempt(gid, max_attempts=3)
+    for _ in range(3):
+        row = repo.begin_collect_attempt(gid, max_attempts=3)
+        assert repo.record_collect_failure(gid, {"action": "error", "error": "real failure"}, retry=True, expected_row=row)
     repo.reset_processing_to_pending()
     monkeypatch.setattr(p, "_build_candidate_from_bvid", lambda *a, **k: pytest.fail("budget exhausted"))
     assert p.drain_pending_stories()["failed"] == 1
@@ -1196,7 +1198,8 @@ def test_collect_claim_changes_on_recovery(app_ctx):
     repo.reset_processing_to_pending()
     second = repo.claim_next_pending()
     assert first["payload"]["collect_claim_id"] != second["payload"]["collect_claim_id"]
-    assert second["payload"]["collect_attempts"] == 1
+    assert second["payload"]["collect_attempts"] == 0
+    assert second["payload"]["collect_interruptions"] == 1
 
 
 def test_invalid_model_response_is_execution_failure_not_rejected_source(app_ctx, tmp_path, monkeypatch):
@@ -1947,3 +1950,16 @@ def test_queue_rebuild_preserves_screening_only_for_same_title(monkeypatch):
     assert p._build_candidate_from_bvid('BVmeta', config=Config(), existing_row=row).selection_signals == {'source_kind': 'compilation'}
     row['payload']['bili_title'] = '旧标题'
     assert p._build_candidate_from_bvid('BVmeta', config=Config(), existing_row=row).selection_signals == {}
+
+
+def test_repeated_restarts_do_not_consume_failure_budget(app_ctx):
+    from app.repositories import repo_gold_story as repo
+    gid = _pending_source()
+    for _ in range(5):
+        claim = repo.claim_next_pending()
+        assert repo.begin_collect_attempt(gid, max_attempts=3, claim_id=claim["payload"]["collect_claim_id"])
+        assert repo.reset_processing_to_pending() == 1
+        assert repo.reset_processing_to_pending() == 0
+    row = repo.get_story(gid)
+    assert row["payload"]["collect_attempts"] == 0
+    assert row["payload"]["collect_interruptions"] == 5
