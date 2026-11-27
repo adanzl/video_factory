@@ -681,7 +681,7 @@ def test_candidate_screening_failure_discards_unverified_priority(monkeypatch, b
     assert signals['ranking_status'] == 'unavailable'
     assert all(signals[k] == 'unknown' for k in ('source_kind', 'child_dialogue', 'single_event'))
     assert candidate.selection_signals is None
-    assert len(calls) == (4 if broken in {'semantic', 'review_missing'} else 2)
+    assert len(calls) == (4 if broken == 'review_missing' else 2)
 
 
 def test_candidate_screening_service_failure_is_not_unknown_fallback(monkeypatch):
@@ -2183,3 +2183,34 @@ def test_parent_budget_replans_locally_once_without_reextracting(tmp_path, monke
         assert "source_budget_unavailable" in result["reason"]
     if failure in {"protocol", "timeout"}:
         assert result["retryable"] is True
+
+
+def test_candidate_negative_review_downgrades_only_that_candidate(monkeypatch):
+    from dataclasses import replace
+    from app.services.gold_story.collect import search, llm
+    base = search.VideoCandidate(source="bili", source_id="child", url="", title="孩子问妈妈", description="", view_count=1, reply_count=1, keyword="")
+    candidates = [base, replace(base, source_id="music", title="歌曲"), replace(base, source_id="bad", title="夫妻吵架")]
+    calls = []
+    def chat(system, user):
+        calls.append(system)
+        if "独立核对" in system:
+            return {"checks": [
+                {"index": 1, "supported": True, "reason": "明确孩子实际说话"},
+                {"index": 2, "supported": True, "reason": "明确歌曲"},
+                {"index": 3, "supported": False, "reason": "未提及孩子，不能标孩子对话"},
+            ]}
+        return {"candidates": [
+            dict(index=1, source_kind="dialogue", child_dialogue="yes", single_event="unknown", evidence="孩子问妈妈", reason="明确对话"),
+            dict(index=2, source_kind="music", child_dialogue="no", single_event="unknown", evidence="歌曲", reason="歌曲"),
+            dict(index=3, source_kind="dialogue", child_dialogue="yes", single_event="unknown", evidence="夫妻吵架", reason="错误判断"),
+        ]}
+    monkeypatch.setattr(llm, "_chat_json", chat)
+    result = {row.source_id: row.selection_signals for row in search.rank_candidates(candidates)}
+    assert len(calls) == 2
+    assert result["child"]["child_dialogue"] == "yes"
+    assert result["music"]["source_kind"] == "music"
+    assert search.automatic_candidate_reject_reason(replace(base, selection_signals=result["music"])) == "metadata_source_kind:music"
+    assert all(result["bad"][key] == "unknown" for key in ("source_kind", "child_dialogue", "single_event"))
+    assert result["bad"]["ranking_status"] == "unavailable"
+    assert "未提及孩子" in result["bad"]["review_reason"]
+    assert all(row.selection_signals is None for row in candidates)

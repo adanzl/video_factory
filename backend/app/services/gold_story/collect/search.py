@@ -205,7 +205,12 @@ def _rank_candidates_checked(candidates: list[VideoCandidate]) -> list[VideoCand
                 # 全 unknown 没有肯定性判断，不需要模型替其证明视频内容。
                 unknown = all(indexed[index][key] == "unknown" for key in ("source_kind", "child_dialogue", "single_event"))
                 if not supported and not unknown:
-                    raise llm.ModelOutputError(f"candidate {index} unsupported classification: {reason}")
+                    # 否定只针对当前候选，不丢弃同批已独立核实的其他分类。
+                    indexed[index] = {
+                        **indexed[index], "source_kind": "unknown", "child_dialogue": "unknown",
+                        "single_event": "unknown", "ranking_status": "unavailable",
+                        "reason": f"candidate {index} unsupported classification: {reason}",
+                    }
                 indexed[index]["review_reason"] = reason
                 indexed[index]["metadata_only"] = True
             ranked = [replace(c, selection_signals=indexed[i + 1]) for i, c in enumerate(candidates)]
