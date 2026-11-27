@@ -1849,6 +1849,13 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
             payload = {**payload, "beat": [], "scene_contract": None, "dialogue_seed": [],
                        "funny_why": adaptation.get("funny_why") or "",
                        "banned_literals": [], "structure_mapping_note": "用户授权重构"}
+    if (isinstance(old_contract, dict) and old_contract.get("source_grounded") is True
+            and any(isinstance(item, dict)
+                    and str(item.get("intent") or "").startswith(("只说出这个词", "解释这个词是什么意思"))
+                    and str(item.get("intent") or "") not in raw0
+                    for item in payload.get("dialogue_seed") or [])):
+        row = {**row, "_gold_chat_rebuild_contract":
+               "旧来源骨架被怪词模板拆分；按完整原文问答重建，禁止将正常外语句子逐词拆成词义教学"}
     source_conflicts = _failed_contract_source_conflicts(row, story_raw)
     if source_conflicts:
         row = {**row, "_gold_chat_rebuild_contract": "；".join(source_conflicts)}

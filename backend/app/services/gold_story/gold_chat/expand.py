@@ -2219,7 +2219,9 @@ def _build_line_plan(
     from app.services.gold_story.scene import is_n_filler_intent
     real_beats = [b for b in beats if not b.get("witness_only") and not is_n_filler_intent(str(b.get("intent") or ""))]
     # 素材本身已够成稿时，即使一拍恰好一条也保留素材分句；不能再压回意图重写。
-    if (len(source_units) > len(beats) or len(source_units) >= max(LINE_PLAN_TARGET_LINES, len(real_beats))) and not any(
+    if (source_units and (scene_contract.get("source_grounded") is True
+                          or len(source_units) > len(beats)
+                          or len(source_units) >= max(LINE_PLAN_TARGET_LINES, len(real_beats)))) and not any(
             b.get("required_semantic_points") for b in beats):
         return _build_source_line_plan(
             scene_contract=scene_contract, beat_chain=beats, seed=source_units,

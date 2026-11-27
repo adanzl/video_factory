@@ -42,7 +42,7 @@
       @selection-change="onSelectionChange" @row-click="onRowClick" @row-dblclick="viewItem">
       <el-table-column type="selection" width="30" />
       <el-table-column prop="id" label="ID" width="50" />
-      <el-table-column label="状态" width="70" align="center">
+      <el-table-column label="状态" width="100" align="center">
         <template #default="{ row }">
           <el-tooltip :disabled="!row.collect_error" :content="row.collect_error?.error || ''" placement="top">
             <el-tag :type="getRowStatus(row).type" size="small">
@@ -190,6 +190,7 @@ import {
   collectGoldStories,
   deleteGoldStories,
   formatAutoScore,
+  formatCollectionFailure,
   formatDailyStoryType,
   formatGoldChatQualityScores,
   getGoldChatConvertStatus,
@@ -299,7 +300,7 @@ const collectProgressText = computed(() => {
     return `候选 ${collectCandidates.value}，已处理 ${collectProcessed.value}，通过 ${collectPassed.value}/${collectTarget.value}；不合格自动补采`;
   }
   if (collectPhase.value === "enqueue" || collectPhase.value === "enqueued") {
-    return `已入队 ${collectEnqueued.value}，随后异步 OCR`;
+    return `已入队 ${collectEnqueued.value}，随后转写与审核`;
   }
   if (collectPhase.value === "process") {
     return `队列处理 ${collectProcessed.value}/${collectEnqueued.value || collectCandidates.value || "?"}`;
@@ -325,9 +326,9 @@ const reimportProgressText = computed(() => {
 function formatStoryStatus(status: string): string {
   if (status === "pending") return "排队中";
   if (status === "processing") return "处理中";
-  if (status === "failed") return "采集失败";
+  if (status === "failed") return "处理失败";
   if (status === "active") return "通过";
-  if (status === "rejected") return "驳回";
+  if (status === "rejected") return "审核未过";
   if (status === "archived") return "归档";
   if (status === "promoted") return "晋升";
   if (status === "retired") return "淘汰";
@@ -464,7 +465,7 @@ function getRowStatus(row: GoldChatListItem): {
     const idx = reimportWorkIndex(row);
     if (idx >= 0 && idx < reimportProcessed.value) {
       return {
-        label: formatStoryStatus(row.status),
+        label: row.status === "failed" ? formatCollectionFailure(row.collect_error?.stage) : formatStoryStatus(row.status),
         type: statusTagType(row.status),
       };
     }
@@ -476,7 +477,7 @@ function getRowStatus(row: GoldChatListItem): {
     }
   }
   return {
-    label: formatStoryStatus(row.status),
+    label: row.status === "failed" ? formatCollectionFailure(row.collect_error?.stage) : formatStoryStatus(row.status),
     type: statusTagType(row.status),
   };
 }

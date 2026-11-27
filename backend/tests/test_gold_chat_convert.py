@@ -6718,3 +6718,41 @@ def test_independent_fact_evidence_keeps_both_accusers_and_rejects_swapping():
     invalid = [dict(rows[0], fact_ref='F2'), rows[1], rows[2]]
     kept, conflicts = filter_fact_bound_rows(invalid, facts)
     assert kept == rows[1:] and len(conflicts) == 1
+
+
+def test_grounded_foreign_token_templates_force_contract_rebuild(monkeypatch):
+    from app.services.gold_story.collect import llm
+    raw = "有人问What's your name?，对方回答An, Dante。之后问年龄，回答Three。" * 2
+    row = {"id": 0, "source_id": "BVforeign", "structure_type": "N", "payload": {
+        "story_raw": raw, "scene_contract": {"source_grounded": True, "story_type": "N",
+            "beat_chain": [{"speaker": "灿灿", "intent": "问姓名"}, {"speaker": "昭昭", "intent": "回答姓名"}]},
+        "dialogue_seed": [{"speaker": "灿灿", "intent": "只说出这个词（不解释）：What's"}]}}
+    calls = []
+    def rebuild(**kwargs):
+        calls.append(kwargs)
+        raise ValueError("must rebuild from original")
+    monkeypatch.setattr(llm, "build_scene_contract", rebuild)
+    monkeypatch.setattr(gc, "_failed_contract_source_conflicts", lambda *a: [])
+    with pytest.raises(ValueError, match="must rebuild from original"):
+        gc._rebuild_h3a_h3b_on_convert(row)
+    assert len(calls) == 1
+    assert calls[0]["story_raw"] == raw
+    assert "怪词模板" in calls[0]["h3"]["generation_constraints"]["previous_plan_error"]
+
+
+def test_short_grounded_source_retains_content_provenance(monkeypatch):
+    owners = ["昭昭", "妈妈", "妈妈", "灿灿", "妈妈", "灿灿", "妈妈", "灿灿"]
+    seed = [{"speaker": sp, "intent": f"原文已有内容{i}"} for i,sp in enumerate(owners,1)]
+    beats = [{"beat":i, **row} for i,row in enumerate(seed,1)]
+    contract = {"story_type":"N", "characters":["昭昭","灿灿","妈妈"],
+                "mom_lines_max":4, "source_grounded":True, "beat_chain":beats}
+    def source_plan(**kwargs):
+        return gex._source_plan_skeleton(kwargs["scene_contract"], kwargs["beat_chain"], kwargs["seed"],
+                                         source_beats=list(range(1,9)))
+    monkeypatch.setattr(gex, "_build_source_line_plan", source_plan)
+    plan=gex._build_line_plan(scene_contract=contract, beat_chain=beats, story_raw="完整原文", target_lines=12, temperature=.3,seed=seed)
+    content=[r for r in plan if r["role"]=="content"]
+    assert len(content)==8
+    assert [r["source_seed_ids"] for r in content]==[[i] for i in range(1,9)]
+    assert all(r["source_plan"] for r in plan)
+    assert [r["speaker"] for r in content]==owners

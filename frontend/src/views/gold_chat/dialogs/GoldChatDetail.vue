@@ -37,7 +37,7 @@
               </div>
             </div>
 
-            <el-alert v-if="detail.collect_error" title="采集失败" type="error" :closable="false" show-icon>
+            <el-alert v-if="detail.collect_error" :title="formatCollectionFailure(detail.collect_error.stage)" type="error" :closable="false" show-icon>
               <p class="whitespace-pre-wrap wrap-break-word">{{ detail.collect_error.error }}</p>
               <p class="mt-1 text-xs">
                 <span v-if="detail.collect_error.attempts">已尝试 {{ detail.collect_error.attempts }} 次。</span>
@@ -380,6 +380,7 @@ import {
   convertGoldChat,
   reviewGoldChatCandidate,
   formatDailyStoryType,
+  formatCollectionFailure,
   getGoldChat,
   importGoldChat,
   rejectGoldStories,

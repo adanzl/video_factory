@@ -76,6 +76,14 @@ export interface GoldStoryCollectionError {
   attempts: number;
 }
 
+export function formatCollectionFailure(stage?: string | null): string {
+  if (stage?.startsWith("H0b")) return "媒体处理失败";
+  if (stage?.startsWith("H0c")) return "整理失败";
+  if (stage === "LLM") return "内容分析失败";
+  if (stage === "H1") return "筛选失败";
+  return "处理失败";
+}
+
 export interface GoldChatErrorInfo {
   error: string;
   failed_at?: string;

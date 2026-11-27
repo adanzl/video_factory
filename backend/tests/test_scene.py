@@ -2511,3 +2511,15 @@ def test_narration_detector_preserves_spoken_retraction_commands(line):
 def test_narration_detector_still_rejects_retraction_descriptions(line):
     from app.services.gold_story.scene import looks_like_narration_line
     assert looks_like_narration_line(line)
+
+
+def test_source_grounded_n_preserves_whole_foreign_questions_and_answers():
+    seed = [{"speaker": "灿灿", "intent": "What's your name?"},
+            {"speaker": "昭昭", "intent": "An, Dante。"},
+            {"speaker": "灿灿", "intent": "How old are you?"},
+            {"speaker": "昭昭", "intent": "Three。"}]
+    from copy import deepcopy
+    before = deepcopy(seed)
+    out, notes = split_n_token_from_explanation(seed, contract={"story_type": "N", "source_grounded": True})
+    assert out == before and seed == before
+    assert len(out) == 4 and notes == []

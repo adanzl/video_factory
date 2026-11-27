@@ -3224,6 +3224,9 @@ def split_n_token_from_explanation(
     只拆不去：解释内容原样保留，不新造剧情。
     """
     sc = contract if isinstance(contract, dict) else {}
+    # 忠于来源的完整外语问答不是自由创作的「怪词+解释」机制。
+    if sc.get("source_grounded") is True:
+        return seed or [], []
     if str(sc.get("story_type") or "").strip().upper() != "N":
         return seed or [], []
     rows = seed if isinstance(seed, list) else []
