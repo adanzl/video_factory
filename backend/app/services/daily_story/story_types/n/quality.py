@@ -9,6 +9,7 @@ from app.services.daily_story.story_types.n.validate import (
     n_structure_hits,
     source_rhetorical_contract,
     source_closing_preserved,
+    source_question_chain_stages,
     stun_close_hit,
 )
 from app.services.daily_story.story_types.quality import (
@@ -19,6 +20,8 @@ from app.services.daily_story.story_types.quality import (
 
 def declared_escalation_hits(lines: list[str], story: dict) -> tuple[str, ...] | None:
     """声明形态的结构槽命中；语义是否成立仍由四项 N 终审核验。"""
+    if source_question_chain_stages(story):
+        return ("来源设问", "来源追问", "来源回应", "来源收束")
     declared = story.get("gold_n_expression_contract")
     if not declared:
         return None

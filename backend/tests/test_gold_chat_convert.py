@@ -6817,3 +6817,10 @@ def test_source_candidate_already_valid_under_fixed_rules_needs_no_regeneration(
     monkeypatch.setattr(gc,"_try_revise_draft",lambda *a,**k:pytest.fail("valid candidate must continue to final audit without rewrite"))
     out=gc._recover_source_shape_candidate({})
     assert out==candidate and out is not candidate
+
+
+@pytest.mark.parametrize("line,valid", [("What's your name?",True),("你的名字叫什么呀？",False),("How old are you?",False)])
+def test_foreign_source_content_is_checked_before_final_audit(line,valid):
+    slot={"speaker":"灿灿","source_plan":True,"intent":"What's your name?"}
+    errors=gex._perbeat_check(slot,line,[])
+    assert (not any("完整外语句" in e for e in errors)) is valid

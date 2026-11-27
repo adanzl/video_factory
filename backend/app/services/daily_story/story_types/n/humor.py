@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from app.services.daily_story.story_types.n.validate import (
     n_structure_hits,
+    source_question_chain_stages,
     stun_close_hit,
 )
 
@@ -15,7 +16,7 @@ def collect_n_humor_issues(
 ) -> list[str]:
     del speakers
     issues: list[str] = []
-    if len(lines) < 6:
+    if len(lines) < 6 or (isinstance(story, dict) and source_question_chain_stages(story)):
         return issues
     challenge, followup, reason = n_structure_hits(lines, story)
     if not challenge:

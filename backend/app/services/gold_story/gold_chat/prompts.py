@@ -1948,7 +1948,7 @@ def format_perbeat_batch_user(
         elif source_mode:
             row += f"｜本句目标{line_target}–{CHAT_MAX_LINE_CHARS}字（含标点，补清角色/对象/回忆指代，不添加新事实）"
             if re.search(r"[A-Za-z]", str(slot.get("intent") or "")):
-                row += "｜完整英文句可单独成句；不要再加中文引导语或在同句重复翻译，避免原本合规的英文被撑超24字；英文自身不得拆词或截断"
+                row += "｜本句来源中的完整英文表达必须保留，不能只输出中文译文；不要加中文引导语或在同句重复翻译，避免撑超24字；英文自身不得拆词或截断"
             row += "｜保留原句问的对象和言语功能：要求重复不能改成询问原因或具体宾语；不要替听者先说出后面的答案。补长度不得新增时间、数额、承诺或已完成动作"
         beat_intent = str(slot.get("beat_intent") or "").strip()
         if beat_intent and slot.get("split_role"):

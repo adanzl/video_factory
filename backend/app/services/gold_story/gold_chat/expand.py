@@ -4137,7 +4137,12 @@ def _perbeat_check(
         # 必须由逐行 source_audit 全文终验，不能用词交集冒充语义判定。
         minimum = 8
         from app.services.gold_story.scene import looks_like_narration_line
+        source_intent = str(slot.get("intent") or "").strip()
+        foreign_only = bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9'’ ,.!?？-]*", source_intent))
+        foreign_ok = not foreign_only or _line_fulfills_beat(str(slot.get("speaker") or ""), line,
+            {"speaker": slot.get("speaker"), "intent": source_intent})
         checks = [
+            ("须保留来源完整外语句，不能只给中文翻译或拆词", foreign_ok),
             (f"须 {minimum}–24 字并以句末标点收尾", minimum <= len(line) <= 24 and bool(re.search(r"[。！？…!?]$", line))),
             ("须直接说出口的对白，不能自述动作或把舞台旁白当台词", not looks_like_narration_line(line)),
             ("必须落地契约必现语义点", not _perbeat_missing_required_points(line, slot.get("_own_entry"))),

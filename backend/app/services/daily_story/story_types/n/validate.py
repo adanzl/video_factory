@@ -170,6 +170,28 @@ def source_closing_preserved(story: dict) -> bool:
                 and intent in normalize(story["dialogue"][index - 1].get("line")))
 
 
+def source_question_chain_stages(story: dict) -> tuple[int, ...]:
+    """来源计划中不同位置的设问、追问、回应和原文收束；语义仍逐项终审。"""
+    if not source_closing_preserved(story):
+        return ()
+    content = [s for s in story["gold_source_line_plan"] if s.get("role") == "content"]
+    closing = content[-1]["line"]
+    pairs = []
+    for question, answer in zip(content, content[1:]):
+        q, a = question["line"], answer["line"]
+        if (question.get("speaker") != answer.get("speaker")
+                and re.search(r"[？?]\s*$", story["dialogue"][q-1]["line"])
+                and not re.search(r"[？?]\s*$", story["dialogue"][a-1]["line"])):
+            pairs.append((q, a))
+    if not pairs:
+        return ()
+    for q, a in reversed(pairs):
+        stages = (pairs[0][0], q, a, closing)
+        if list(stages) == sorted(set(stages)):
+            return stages
+    return ()
+
+
 def append_n_body_errors(story: dict, errors: list[str]) -> None:
     punch = str(story.get("punchline_explain") or "")
     code = parse_story_type_code(

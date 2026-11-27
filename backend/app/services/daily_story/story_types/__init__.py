@@ -135,6 +135,12 @@ def repair_punchline_explain_for_story_type(story: dict) -> bool:
         return False
     conflict = story_type_punchline_conflict(story)
     if not conflict:
+        explicit = str(story.get("story_type") or "").strip().upper()
+        raw = str(story.get("punchline_explain") or "").strip()
+        if explicit in STORY_TYPE_LABELS and not extract_story_type_code_from_punchline(raw) and not _parse_weak_punchline_type_code(raw):
+            tag = story_type_tag(explicit)
+            story["punchline_explain"] = f"{tag}，{raw}" if raw else tag
+            return True
         return False
     st = parse_story_type_code(story_type=str(story.get("story_type") or ""))
     raw = str(story.get("punchline_explain") or "").strip()

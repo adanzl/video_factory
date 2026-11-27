@@ -4615,3 +4615,27 @@ def test_similar_expansions_of_different_source_facts_require_semantic_repeat_re
     assert not any(i["kind"]=="重复" for i in collect_export_blocking_local_issues(story))
     story["gold_source_grounded"]=False
     assert any(i["kind"]=="重复" for i in collect_export_blocking_local_issues(story))
+
+
+def test_explicit_type_fills_missing_explanation_tag_without_changing_dialogue():
+    from app.services.daily_story.story_types import repair_punchline_explain_for_story_type,story_type_tag
+    story={"story_type":"N","punchline_explain":"比较对象产生反转","dialogue":[{"speaker":"昭昭","line":"原句不改。"}]}
+    assert repair_punchline_explain_for_story_type(story)
+    assert story["punchline_explain"]==story_type_tag("N")+"，比较对象产生反转"
+    assert story["dialogue"]==[{"speaker":"昭昭","line":"原句不改。"}]
+    assert not repair_punchline_explain_for_story_type(story)
+
+
+def test_source_question_chain_uses_bound_source_stages_not_keyword_count():
+    from app.services.daily_story.story_types.n.validate import source_question_chain_stages
+    from app.services.daily_story.story_types.n.quality import declared_escalation_hits
+    from app.services.daily_story.story_types.n.humor import collect_n_humor_issues
+    texts=["你叫什么名字？","我叫小林。","那你今年多大？","我今年七岁。","生日记得吗？","我不知道生日。"]
+    rows=[{"speaker":"灿灿" if i%2==0 else "昭昭","line":t} for i,t in enumerate(texts)]
+    plan=[{"line":i,"role":"content","speaker":r["speaker"],"source_seed_ids":[i],"intent":r["line"]} for i,r in enumerate(rows,1)]
+    story={"source_raw":"".join(texts),"gold_source_grounded":True,"dialogue":rows,"gold_source_line_plan":plan}
+    assert source_question_chain_stages(story)==(1,3,4,6)
+    assert len(declared_escalation_hits(texts,story))==4
+    assert collect_n_humor_issues(texts,story=story)==[]
+    plan[2]["speaker"]="妈妈"
+    assert source_question_chain_stages(story)==()
