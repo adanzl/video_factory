@@ -830,7 +830,8 @@ def test_extract_story_does_not_receive_title_or_adaptation_hints(monkeypatch):
 def test_source_audit_rejects_invented_events_or_incomplete_review(monkeypatch, response):
     def review(system, user):
         assert "唯一事实依据" in system and "关灯睡觉" in user and "门铃响了" in user
-        return {"child_adaptation_suitable": True, "child_adaptation_evidence": "妈妈：关灯睡觉",
+        return {"speaker_attribution_supported": True, "recognition_noise_excluded": True, "noise_review_reason": "无识别噪声",
+                "child_adaptation_suitable": True, "child_adaptation_evidence": "妈妈：关灯睡觉",
                 "child_adaptation_reason": "儿童日常", **response}
     monkeypatch.setattr(llm_steps, "_chat_json", review)
     with pytest.raises(ValueError, match="source_unfaithful" if "unsupported_claims" in response else "LLM "):
@@ -1942,3 +1943,17 @@ def test_malformed_negative_repair_audit_is_not_semantic_rejection(monkeypatch, 
     with pytest.raises(llm_steps.ModelOutputError) as caught:
         llm_steps.review_transcript_repair(transcript="完整来源", repaired="候选")
     assert not isinstance(caught.value, llm_steps.TranscriptRepairRejected)
+
+
+@pytest.mark.parametrize("malformed", [False, True])
+def test_source_semantic_rejection_requires_complete_protocol(monkeypatch, malformed):
+    response = {"faithful": False, "unsupported_claims": ["无依据的说话人"],
+        "speaker_attribution_supported": False, "recognition_noise_excluded": True,
+        "noise_review_reason": "无识别噪声", "child_adaptation_suitable": True,
+        "child_adaptation_evidence_index": 1, "child_adaptation_reason": "普通对话"}
+    if malformed:
+        response["recognition_noise_excluded"] = "true"
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: response)
+    with pytest.raises(llm_steps.ModelOutputError) as caught:
+        llm_steps.review_story_source(transcript="未知：你先说", story_raw="妈妈让孩子先说")
+    assert isinstance(caught.value, llm_steps.StorySourceRejected) is (not malformed)

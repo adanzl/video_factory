@@ -2512,3 +2512,27 @@ def test_verified_source_resolution_survives_later_stage_retry(tmp_path, monkeyp
             existing_row={"id": 1, "payload": {}}, clip_transcript=clip, verified_stage_cache=cache)["action"] == "error"
     assert previous[0] is None
     assert previous[1]["marker"] == "verified source evidence"
+
+
+def test_semantic_source_failure_is_local_rejection_without_upstream_retry(tmp_path, monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    cfg = Config(); cfg.gold_story_transcript_dir = tmp_path; cfg.gold_story_transcript_repair = False
+    sid = "BV1RETRY0001"; (tmp_path / (sid + '.txt')).write_text("妈妈：关灯睡觉\n孩子：知道了")
+    candidate = VideoCandidate(source="bili", source_id=sid, url="", title="姐弟日常", description="", view_count=0, reply_count=0, keyword="")
+    monkeypatch.setattr(p, "_existing_source", lambda *a: False)
+    attempts = []
+    def extract(**kwargs):
+        attempts.append(kwargs)
+        return {"story_raw": "门铃响了，孩子跑出去开门。"}
+    def audit(**kwargs): raise p.llm_steps.StorySourceRejected("H2 source_unfaithful: 门铃响了")
+    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
+    monkeypatch.setattr(p.llm_steps, "review_story_source", audit)
+    monkeypatch.setattr(p.llm_steps, "structurize_story", lambda **k: pytest.fail("unfaithful source reached H3"))
+    result = p.process_candidate(candidate, config=cfg)
+    assert result["action"] == "reject" and "faithful_source_summary_unavailable" in result["reason"]
+    assert not result.get("retryable", False)
+    assert len(attempts) == 2
+    assert not attempts[0]["source_feedback"]
+    assert "门铃响了" in attempts[1]["source_feedback"]

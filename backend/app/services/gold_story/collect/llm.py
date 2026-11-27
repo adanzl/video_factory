@@ -666,6 +666,10 @@ class TranscriptRepairRejected(ModelOutputError):
     """合法审核结论否定当前整理，允许在 H0c 内有限返修。"""
 
 
+class StorySourceRejected(ModelOutputError):
+    """完整有效的来源审核否定当前摘要，只允许 H2 内有限返修。"""
+
+
 class ContractBudgetReplanRequired(ModelOutputError):
     """忠实种子无法满足当前家长额度，需要局部重建契约。"""
 
@@ -1376,15 +1380,16 @@ def review_story_source(*, transcript: str, story_raw: str) -> dict[str, Any]:
     # 分别执行年龄硬门禁，不能在此假定所有成人角色都要迁成儿童。
     data["age_audit_scope"] = "source_hint_before_mapping"
     data["age_requires_mapping_review"] = not suitable
-    if not faithful or claims:
-        raise ModelOutputError("H2 source_unfaithful: " + str(claims or data.get("summary") or "来源审核未通过"))
-    if not _response_bool(data, "speaker_attribution_supported", "H2 source audit"):
-        raise ModelOutputError("H2 source_unfaithful: unsupported speaker attribution; 未知直接引语须中性串联："
-                               + str(data.get("summary") or claims))
+    speaker_supported = _response_bool(data, "speaker_attribution_supported", "H2 source audit")
     noise_excluded = _response_bool(data, "recognition_noise_excluded", "H2 source audit")
     noise_reason = _response_reason(data, "noise_review_reason", "H2 source audit")
+    if not faithful or claims:
+        raise StorySourceRejected("H2 source_unfaithful: " + str(claims or data.get("summary") or "来源审核未通过"))
+    if not speaker_supported:
+        raise StorySourceRejected("H2 source_unfaithful: unsupported speaker attribution; 未知直接引语须中性串联："
+                               + str(data.get("summary") or claims))
     if not noise_excluded:
-        raise ModelOutputError("H2 source_unfaithful: recognition noise in story: " + noise_reason)
+        raise StorySourceRejected("H2 source_unfaithful: recognition noise in story: " + noise_reason)
     data["age_audit_version"] = "role_age_v1"
     return data
 

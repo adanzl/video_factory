@@ -528,6 +528,10 @@ def process_candidate(
                     break
                 except llm_steps.SourceRejected:
                     raise
+                except llm_steps.StorySourceRejected as exc:
+                    if source_attempt:
+                        raise llm_steps.SourceRejected("H2 faithful_source_summary_unavailable: " + str(exc)) from exc
+                    source_feedback = str(exc)
                 except ValueError as exc:
                     if source_attempt or not str(exc).startswith("H2 source_unfaithful:"):
                         raise
