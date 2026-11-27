@@ -404,21 +404,29 @@ def process_candidate(
             if not isinstance(exc, llm_steps.SourceRejected):
                 return {**base, **_execution_failure(exc, "H0c"), "transcript_resolution": resolution,
                         "transcript_cross_check": cross_check}
-            recognition_uncertain = str(exc).startswith((
+            recognition_uncertain = exc.recognition_uncertain or str(exc).startswith((
                 "H0c low repair_confidence=", "H0c no usable transcript lines",
                 "H0c source_unusable: scene contains uncertain lines",
                 "H0c source_unusable: scene contains unintelligible lines",
             ))
-            if (recognition_uncertain and not skip_transcript and clip_transcript is None and cfg.gold_story_ocr_enabled
-                    and cfg.gold_story_asr_provider == "fun-asr" and not cfg.gold_story_transcript_cross_check
-                    and isinstance(cross_check, dict)
-                    and cross_check.get("reason") == "asr_primary_subtitle_check_not_requested"):
+            evidence = tx or {}
+            if recognition_uncertain and not evidence:
+                from app.services.gold_story.transcript.transcript import read_transcript_metadata
+                evidence = read_transcript_metadata(cfg, candidate.source_id, transcript_path)
+            asr_primary = isinstance(cross_check, dict) and cross_check.get("reason") == "asr_primary_subtitle_check_not_requested"
+            unused_ocr = evidence.get("transcript_backend") == "asr" and any(
+                row.get("source") == "ocr" and str(row.get("text") or "").strip()
+                for row in (evidence.get("transcript_candidates") or []) if isinstance(row, dict)
+            )
+            if (recognition_uncertain and not require_subtitles and not skip_transcript and clip_transcript is None
+                    and cfg.gold_story_ocr_enabled and cfg.gold_story_asr_provider == "fun-asr"
+                    and (asr_primary or unused_ocr)):
                 from app.services.gold_story.transcript.ocr import ocr_models_ready
 
                 video = cfg.gold_story_media_workspace / "downloads" / f"{candidate.source_id}.mp4"
                 if video.is_file() and ocr_models_ready(cfg):
                     # 机读质量高不代表语义完整。只对识别含混的 ASR 补一次真实字幕证据，避免几何漏检；
-                    # 任务内启用双路，防止递归补救，不改正式配置，也不跳过来源裁决或审核。
+                    # 显式恢复标记防止递归补救；双路仅限本任务，不改配置或跳过来源审核。
                     recovery_cfg = copy.copy(cfg)
                     recovery_cfg.gold_story_transcript_cross_check = True
                     logger.info("gold_story semantic ASR rejection retries subtitle evidence bvid=%s", candidate.source_id)

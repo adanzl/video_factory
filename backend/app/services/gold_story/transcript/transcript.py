@@ -181,6 +181,8 @@ def _resolve_transcription(
                             float(ocr_result.get("quality_score") or 0.0),
                         )
         except Exception as exc:
+            if require_subtitles:
+                raise  # ASR 已被语义拒收，显式补救失败不能静默退回同一份 ASR。
             logger.warning(
                 "gold_story OCR failed bvid=%s: %s",
                 ref.source_id,
@@ -250,8 +252,12 @@ def _resolve_transcription(
             raise no_speech_error
         raise RuntimeError("both OCR and ASR returned empty transcript")
 
+    # ASR 已被语义拒收时，新增或缓存的字幕必须成为待审来源，
+    # 不能再按机读质量分选回同一份已拒收 ASR。两路原文和后续审核仍完整保留。
+    selection = ([ocr_result] if require_subtitles and ocr_result is not None
+                 and str(ocr_result.get("text") or "").strip() else candidates)
     picked = gs_transcript_merge.pick_transcript_candidate(
-        candidates,
+        selection,
         title=title,
         duration_sec=float(duration_sec or 0.0),
         min_quality=float(cfg.gold_story_ocr_quality_min),

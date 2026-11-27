@@ -1731,3 +1731,72 @@ def test_trim_service_and_protocol_faults_remain_execution_errors(monkeypatch, f
     monkeypatch.setattr(llm_steps, "_chat_json", chat)
     with pytest.raises(TimeoutError if failure == "timeout" else llm_steps.ModelOutputError):
         llm_steps.trim_story_raw("原" * 700)
+
+
+
+def test_trim_adapts_length_target_and_keeps_all_prior_fact_feedback(monkeypatch):
+    original = "完整原摘要" * 150
+    drafts = iter(["缺少结尾" * 40, "字" * 672, "保留全部事实" * 30])
+    prompts = []
+    audits = []
+    def chat(system, user):
+        if "摘要压缩事实审核员" in system:
+            audits.append(json.loads(user))
+            return {"faithful": True, "complete": len(audits) == 2, "reason": "必须保留最后尚未兑现的承诺"}
+        assert original in user
+        prompts.append(user)
+        return {"story_raw": next(drafts)}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    assert llm_steps.trim_story_raw(original) == "保留全部事实" * 30
+    assert len(prompts) == 3 and len(audits) == 2
+    assert "尚未兑现的承诺" in prompts[2] and "672" in prompts[2]
+    assert "本轮生成目标约182字" in prompts[2]
+    assert "硬上限仍是420字" in prompts[2]
+    assert all(row["original"] == original for row in audits)
+
+
+
+def test_h2_trim_keeps_the_configured_admission_minimum(monkeypatch):
+    drafts = iter(["字" * 95, "字" * 110])
+    prompts = []
+    def dispatch(system, user, **kwargs):
+        if "摘要压缩事实审核员" in system:
+            return {"faithful": True, "complete": True, "reason": "来源事实完整"}
+        if "原" * 500 in user:
+            prompts.append(user)
+            return {"story_raw": next(drafts)}
+        return {"story_raw": "原" * 500, "has_complete_arc": True, "extract_confidence": .9}
+    monkeypatch.setattr(llm_steps, "_chat_json", dispatch)
+    result = llm_steps.extract_story_raw(title="", transcript="完整来源", min_story_raw_chars=100)
+    assert len(result["story_raw"]) == 110
+    assert len(prompts) == 2 and "要求100–380" in prompts[1]
+
+
+@pytest.mark.parametrize("unclear", [False, True])
+def test_scene_rejection_retains_recognition_uncertainty(monkeypatch, unclear):
+    source = "礼物一百\n六上衣600给我\n赚了吗"
+    rows = [{"speaker": "未知", "text": text, "source_quote": text,
+             "status": "vague" if unclear and i == 1 else "ok"}
+            for i, text in enumerate(source.splitlines())]
+    replies = [{"repair_confidence": .9, "lines": rows}]
+    if unclear:
+        replies.append({"reviews": [{"index": 2, "meaning_supported": False, "uncertain_facts": ["金额未知"], "reason": "数字无法确认"}]})
+    replies.append({"has_complete_scene": False, "start_index": 1, "end_index": 3, "scene_evidence": "缺少可确认的金额与结局"})
+    answers = iter(replies)
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **k: next(answers))
+    with pytest.raises(llm_steps.SourceRejected) as caught:
+        llm_steps.repair_transcript(title="", transcript=source, require_complete_scene=True)
+    assert caught.value.recognition_uncertain is unclear
+
+
+@pytest.mark.parametrize("last_length_valid", [False, True])
+def test_trim_exhaustion_uses_final_validated_phase(monkeypatch, last_length_valid):
+    drafts = iter([500 if last_length_valid else 200, 200, 200 if last_length_valid else 500])
+    def chat(system, user):
+        if "摘要压缩事实审核员" in system:
+            return {"faithful": True, "complete": False, "reason": "遗漏原文关键结果"}
+        return {"story_raw": "字" * next(drafts)}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    expected = llm_steps.SourceRejected if last_length_valid else llm_steps.ModelOutputError
+    with pytest.raises(expected):
+        llm_steps.trim_story_raw("原" * 700)

@@ -2004,7 +2004,7 @@ def test_collect_asr_quality_version_change_invokes_cached_migration(tmp_path,mo
     assert result["reason"]=="source_unusable:no_speech"
 
 
-@pytest.mark.parametrize("mode", ["recovered", "still_uncertain", "models_missing", "ocr_disabled", "dual_already", "protocol_error", "skip_transcript", "no_event"])
+@pytest.mark.parametrize("mode", ["recovered", "still_uncertain", "models_missing", "ocr_disabled", "dual_already", "protocol_error", "skip_transcript", "no_event", "uncertain_scene", "cached_ocr"])
 def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tmp_path, monkeypatch, mode):
     import json
     from app.config import Config
@@ -2028,7 +2028,11 @@ def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tm
     meta = cfg.gold_story_media_workspace / "metadata"
     meta.mkdir(parents=True)
     cross = {"available": False, "reason": "asr_primary_subtitle_check_not_requested"}
+    if mode in {"dual_already", "cached_ocr"}:
+        cross = {"available": True, "passed": True}
     (meta / f"{sid}.json").write_text(json.dumps({"transcript_path": str(tx), "cross_check": cross,
+        "transcript_backend": "ocr" if mode == "dual_already" else "asr",
+        "transcript_candidates": [{"source": "asr", "text": "含混语音"}, {"source": "ocr", "text": "完整字幕"}] if mode in {"dual_already", "cached_ocr"} else [],
         "asr_provider": "fun-asr", "asr_text_format": TEXT_FORMAT_VERSION, "asr_quality_version": ASR_QUALITY_VERSION}))
     video = cfg.gold_story_media_workspace / "downloads" / f"{sid}.mp4"
     video.parent.mkdir();video.write_bytes(b"existing media")
@@ -2052,6 +2056,8 @@ def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tm
         if mode == "no_event":
             raise p.llm_steps.SourceRejected("H0c source_unusable: no complete source scene")
         if kwargs["transcript"] == "含混语音" or mode == "still_uncertain":
+            if mode == "uncertain_scene":
+                raise p.llm_steps.SourceRejected("H0c source_unusable: no complete source scene", recognition_uncertain=True)
             raise p.llm_steps.SourceRejected("H0c source_unusable: scene contains uncertain lines")
         return {"lines": [{"speaker": "昭昭", "text": "完整字幕"}], "repair_confidence": .9}
     monkeypatch.setattr(p.llm_steps, "repair_transcript", repair)
@@ -2066,12 +2072,12 @@ def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tm
         raise p.llm_steps.SourceRejected("H2 not suitable")
     monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
     result = p.process_candidate(candidate, config=cfg, existing_row={"id": 1, "payload": {}}, overwrite_existing=True, skip_transcript=mode == "skip_transcript")
-    recovery = mode in {"recovered", "still_uncertain"}
+    recovery = mode in {"recovered", "still_uncertain", "uncertain_scene", "cached_ocr"}
     assert len(transcribed) == int(recovery)
     assert len(repaired) == (2 if recovery else 1)
     assert cfg.gold_story_transcript_cross_check == (mode == "dual_already")
     assert result["action"] == ("error" if mode == "protocol_error" else "reject")
-    if mode == "recovered":
+    if mode in {"recovered", "uncertain_scene", "cached_ocr"}:
         assert len(audited) == 1 and len(extracted) == 1
         assert extracted[0]["transcript"] == "昭昭：完整字幕"
         assert result["reason"] == "H2 not suitable"

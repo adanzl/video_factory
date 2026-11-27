@@ -972,3 +972,31 @@ def test_explicit_subtitle_recovery_reuses_media_and_replaces_asr_only_cache(tmp
     assert result['action'] == 'ok' and len(seen) == 1 and seen[0]['require_subtitles'] is True
     assert out.read_text().strip() == '完整字幕'
     assert {row['source'] for row in json.loads(meta.read_text())['transcript_candidates']} == {'asr', 'ocr'}
+
+
+@pytest.mark.parametrize("error", [TimeoutError("OCR timed out"), RuntimeError("worker crashed")])
+def test_explicit_subtitle_recovery_preserves_ocr_execution_failure(tmp_path, monkeypatch, error):
+    from app.config import Config
+    from app.services.gold_story.transcript import transcript as tx
+    cfg = Config();cfg.gold_story_asr_provider = "fun-asr";cfg.gold_story_transcript_cross_check = False
+    monkeypatch.setattr(tx.gs_aliyun, "transcribe_audio", lambda *a, **k: {"text": _FUN_SPEECH, "segments": [], "engine": "aliyun-fun-asr", "model": "fun-asr"})
+    def fail(*a, **k):
+        raise error
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "transcribe_video_ocr_subprocess", fail)
+    with pytest.raises(type(error), match=str(error)):
+        tx._resolve_transcription(video_path=tmp_path/'v.mp4', audio_path=tmp_path/'a.wav', ref=parse_media_ref('BV1pA4m1378V'), cfg=cfg, workspace=tmp_path, prompt=None, duration_sec=44, require_subtitles=True)
+
+
+
+def test_semantic_recovery_does_not_pick_the_rejected_asr_again(tmp_path, monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.transcript import transcript as tx
+    cfg = Config();cfg.gold_story_asr_provider = "fun-asr";cfg.gold_story_transcript_cross_check = False
+    monkeypatch.setattr(tx.gs_aliyun, "transcribe_audio", lambda *a, **k: {"text": _FUN_SPEECH, "segments": [], "engine": "aliyun-fun-asr", "model": "fun-asr"})
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "transcribe_video_ocr_subprocess", lambda *a, **k: {
+        "text": "字幕提供另一份待审核来源", "segments": [], "engine": "rapidocr", "source": "ocr", "quality_score": .2})
+    result = tx._resolve_transcription(video_path=tmp_path/'v.mp4', audio_path=tmp_path/'a.wav', ref=parse_media_ref('BV1pA4m1378V'), cfg=cfg, workspace=tmp_path, prompt=None, duration_sec=44, require_subtitles=True)
+    assert result["source"] == "ocr" and result["text"] == "字幕提供另一份待审核来源"
+    assert result["quality_score"] < cfg.gold_story_ocr_quality_min
+    assert {row["source"] for row in result["candidates"]} == {"asr", "ocr"}
+    assert result["cross_check"]["passed"] is False
