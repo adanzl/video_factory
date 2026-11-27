@@ -2083,3 +2083,45 @@ def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tm
         assert result["reason"] == "H2 not suitable"
     else:
         assert not audited and not extracted
+
+
+@pytest.mark.parametrize("failure", ["source", "protocol", "timeout"])
+def test_mapping_rebuild_preserves_source_rejection_vs_execution_errors(tmp_path, monkeypatch, failure):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    source = "姐姐请弟弟稍后收书，弟弟答应，姐姐等着。" * 8
+    path = tmp_path/'source.txt';path.write_text(source)
+    cfg = Config();cfg.gold_story_transcript_repair = False;cfg.gold_story_transcript_dir = tmp_path
+    candidate = VideoCandidate(source='bili', source_id='BV1CORE00001', url='', title='收书', description='', view_count=200000, reply_count=100, keyword='')
+    monkeypatch.setattr(p, 'automatic_candidate_reject_reason', lambda *a: None)
+    monkeypatch.setattr(p.llm_steps, 'extract_story_raw', lambda **k: {'story_raw': source})
+    monkeypatch.setattr(p.llm_steps, 'review_story_source', lambda **k: {'faithful': True})
+    monkeypatch.setattr(p.repo_gold_story, 'find_near_duplicate', lambda *a, **k: None)
+    monkeypatch.setattr(p.llm_steps, 'structurize_story', lambda **k: {'mechanism': 'M4', 'structure_type': 'G'})
+    contracts = []
+    def contract(**kwargs):
+        contracts.append(kwargs)
+        if len(contracts) == 2:
+            if failure == 'source':
+                raise p.llm_steps.SourceRejected('H3a source_mapping_unavailable: 无忠实双孩结构')
+            if failure == 'protocol':
+                raise p.llm_steps.ModelOutputError('invalid schema')
+            raise TimeoutError('upstream unavailable')
+        return {}
+    monkeypatch.setattr(p.llm_steps, 'build_scene_contract', contract)
+    monkeypatch.setattr(p.llm_steps, 'build_dialogue_seed', lambda **k: {})
+    monkeypatch.setattr(p, 'sync_h3_from_scene_contract', lambda h3, *a, **k: (h3, []))
+    monkeypatch.setattr(p.gs_review, 'audit_story', lambda **k: {'pass': False, 'llm': {
+        'source_age_compatible': True, 'core_event_supported': False, 'core_event_reason': '错误改变了行为结果'}})
+    result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
+        existing_row={'id': 123, 'payload': {}}, clip_transcript={'transcript_path': str(path), 'source_clip': {}})
+    assert len(contracts) == 2
+    assert result['action'] == ('reject' if failure == 'source' else 'error')
+    assert result['stage'] == 'H4a'
+    if failure == 'source':
+        assert 'source_mapping_unavailable' in result['reason']
+        assert result['source_clip'] == {}
+    else:
+        assert result['retryable'] is True
+        assert result['failure_kind'] == ('model_output' if failure == 'protocol' else 'execution')

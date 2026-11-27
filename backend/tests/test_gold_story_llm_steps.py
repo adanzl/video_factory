@@ -21,6 +21,11 @@ def _transcript_review(**changes):
             "reason": "两路可核实问答与值日表结果", **changes}
 
 
+def _supported_transcript_issues(issues):
+    return {"checks": [{"issue_index": i + 1, "verdict": "supported", "reason": "核对原文确认存在实质问题"}
+                       for i, _ in enumerate(issues)]}
+
+
 def test_reconcile_uses_only_original_source_and_independent_review(monkeypatch):
     prompts = []
     def chat(system, user):
@@ -51,7 +56,7 @@ def test_reconcile_reviewer_can_veto_choice(monkeypatch, change):
     issue = {"kind": kinds[next(iter(change))], "source": "ocr", "quote": "妈妈问今晚谁洗碗",
              "fact": "谁承担洗碗任务尚未核实", "impact": "影响事件起因及责任归属"}
     answers = iter([{"source": "ocr", "reason": "先选择"},
-                    _transcript_review(material_issues=[issue], **change)])
+                    _transcript_review(material_issues=[issue], **change), _supported_transcript_issues([issue])])
     monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
     result = llm_steps.reconcile_transcripts(_transcript_evidence())
     assert result["status"] == "unresolved"
@@ -92,7 +97,7 @@ def test_reconcile_missing_ending_stays_unresolved_with_original_evidence(monkey
     issue = {"kind": "partial_event", "source": "asr", "quote": "弟弟看完值日表，承认今天确实轮到自己。",
              "fact": "弟弟核对值日表后承认责任", "impact": "候选漏掉实际已有的事件收束"}
     answers = iter([{"source": "ocr", "reason": "选较短的一路"}, _transcript_review(
-        content_complete=False, partial_scene_only=True, material_issues=[issue])])
+        content_complete=False, partial_scene_only=True, material_issues=[issue]), _supported_transcript_issues([issue])])
     monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
     result = llm_steps.reconcile_transcripts(evidence)
     assert result["status"] == "unresolved"
@@ -106,7 +111,7 @@ def test_reconcile_negative_evidence_is_extracted_from_original_source_line(monk
     issue = {"kind": "unsupported_fact", "source": "ocr", "quote_index": 3,
              "quote": "模型抄错的引文", "fact": "轮值归属无法核实", "impact": "影响谁负责洗碗"}
     answers = iter([{"source": "ocr", "reason": "选择原始来源"},
-                    _transcript_review(key_facts_supported=False, material_issues=[issue])])
+                    _transcript_review(key_facts_supported=False, material_issues=[issue]), _supported_transcript_issues([issue])])
     monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
     result = llm_steps.reconcile_transcripts(evidence)
     assert result["status"] == "unresolved"
@@ -119,7 +124,7 @@ def test_one_source_fact_can_explain_multiple_negative_review_flags(monkeypatch)
              "fact": "只有追问，无法确认实际回应与结局", "impact": "不能还原完整事件"}
     answers = iter([{"source": "ocr", "reason": "选择原始来源"}, _transcript_review(
         content_complete=False, key_facts_supported=False, partial_scene_only=True,
-        material_issues=[issue])])
+        material_issues=[issue]), _supported_transcript_issues([issue])])
     monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
     result = llm_steps.reconcile_transcripts(_transcript_evidence())
     assert result["status"] == "unresolved"
@@ -1105,7 +1110,7 @@ def test_complete_scene_cannot_admit_vague_without_marker(monkeypatch, text):
     assert text in str(exc.value)
 
 
-@pytest.mark.parametrize("old_version", ["whole_source_v1", "whole_source_v2"])
+@pytest.mark.parametrize("old_version", ["whole_source_v1", "whole_source_v2", "whole_source_v3"])
 def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch, old_version):
     import hashlib
     import json
@@ -1121,7 +1126,7 @@ def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch, old_version):
     monkeypatch.setattr(llm_steps, '_chat_json', chat)
     result = llm_steps.reconcile_transcripts(evidence, previous=old)
     assert len(calls) == 2 and result['status'] == 'resolved'
-    assert result['version'] == 'whole_source_v3' and result['text'] == evidence[0]['text']
+    assert result['version'] == 'whole_source_v4' and result['text'] == evidence[0]['text']
 
 
 @pytest.mark.parametrize('end,next_start,duration,expected', [(20,20.4,800,20.4),(20,25,800,21),(20,19,800,20),(120,125,800,120),(20,None,20.2,20.2)])
@@ -1445,7 +1450,7 @@ def test_source_contract_rebuilds_invalid_cast_or_budget_locally_without_fabrica
         assert len(result['beat_chain']) == len(good['beat_chain'])
         assert result['beat_chain'][-1]['intent'] == good['beat_chain'][-1]['intent']
     else:
-        with pytest.raises(llm_steps.ModelOutputError, match='source_contract_two_kids_missing|beat_chain_turns_exceed'):
+        with pytest.raises(llm_steps.SourceRejected, match='source_mapping_unavailable.*source_contract_two_kids_missing|source_mapping_unavailable.*beat_chain_turns_exceed'):
             llm_steps.build_scene_contract(story_raw='老师发现吃东西，问是否分享，最后回答没有那么多鼻屎。',
                 h3={'structure_type': 'N'}, source_grounded=True)
     assert len(calls) == 2 and '【契约局部返修】' in calls[1]
@@ -1800,3 +1805,65 @@ def test_trim_exhaustion_uses_final_validated_phase(monkeypatch, last_length_val
     expected = llm_steps.SourceRejected if last_length_valid else llm_steps.ModelOutputError
     with pytest.raises(expected):
         llm_steps.trim_story_raw("原" * 700)
+
+
+@pytest.mark.parametrize("corrected_pass", [False, True])
+def test_false_transcript_omission_is_rechecked_once_never_auto_approved(monkeypatch, corrected_pass):
+    evidence = [{"source": "ocr", "text": "妹妹：开不开心\n哥哥：开心开心\n妹妹给哥哥红包700元"},
+                {"source": "asr", "text": "你你开不开心心心\n快点"}]
+    issues = [{"kind": "partial_event", "source": "asr", "quote_index": 1,
+               "fact": "候选遗漏哥哥开心的回应", "impact": "缺少结局"},
+              {"kind": "missing_fact", "source": "asr", "quote_index": 2,
+               "fact": "候选遗漏哥哥让妹妹还钱", "impact": "缺少还钱动作"}]
+    failed = _transcript_review(content_complete=False, partial_scene_only=True, material_issues=issues)
+    corrected = _transcript_review() if corrected_pass else _transcript_review(
+        key_facts_supported=False, material_issues=[{"kind": "unsupported_fact", "source": "ocr", "quote_index": 3,
+        "fact": "金额归属仍无法确认", "impact": "不能确认资金所有者"}])
+    answers = iter([{"source": "ocr", "reason": "首轮独有选择理由"}, failed,
+        {"checks": [{"issue_index": 1, "verdict": "contradicted", "reason": "候选第二行已明确哥哥开心开心，重复音没有新增结局"},
+                    {"issue_index": 2, "verdict": "contradicted", "reason": "泛催促未说明谁向谁还钱，原拒收理由补造了行为"}]}, corrected])
+    prompts = []
+    def chat(system, user):
+        prompts.append((system, user))
+        if len(prompts) in {2, 4}:
+            assert "首轮独有选择理由" not in user
+        return next(answers)
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    result = llm_steps.reconcile_transcripts(evidence)
+    assert len(prompts) == 4
+    assert "拒收理由证据核对员" in prompts[2][0]
+    assert "泛催促未说明谁向谁还钱" in prompts[3][1]
+    assert result["status"] == ("resolved" if corrected_pass else "unresolved")
+    if corrected_pass:
+        assert result["text"] == evidence[0]["text"]
+    else:
+        assert "text" not in result
+    assert result["review_correction"]["original_review"]["content_complete"] is False
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **k: pytest.fail("同一证据纠错预算用完后不得继续抽问"))
+    assert llm_steps.reconcile_transcripts(evidence, previous=result) == result
+
+
+@pytest.mark.parametrize("verdict", ["supported", "unresolved"])
+def test_supported_or_uncertain_transcript_rejection_is_not_overridden(monkeypatch, verdict):
+    issue = {"kind": "missing_fact", "source": "ocr", "quote_index": 1,
+             "fact": "缺少可确认结果", "impact": "事件无法还原"}
+    answers = iter([{"source": "ocr", "reason": "候选"}, _transcript_review(content_complete=False, material_issues=[issue]),
+                    {"checks": [{"issue_index": 1, "verdict": verdict, "reason": "未获得唯一明确的完整结果"}]}])
+    calls = []
+    def chat(*args):
+        calls.append(args);return next(answers)
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    result = llm_steps.reconcile_transcripts(_transcript_evidence())
+    assert result["status"] == "unresolved" and "text" not in result
+    assert len(calls) == 3
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **k: pytest.fail("相同来源和理由的核对结果应复用"))
+    assert llm_steps.reconcile_transcripts(_transcript_evidence(), previous=result) == result
+
+
+@pytest.mark.parametrize("change", [{"issue_index": True}, {"issue_index": 2}, {"verdict": "true"}, {"verdict": []}, {"reason": ""}])
+def test_transcript_material_check_requires_complete_protocol(monkeypatch, change):
+    review = _transcript_review(content_complete=False, material_issues=[{"fact": "缺少结果"}])
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **k: {"checks": [
+        {"issue_index": 1, "verdict": "supported", "reason": "有依据", **change}]})
+    with pytest.raises(llm_steps.ModelOutputError):
+        llm_steps._check_transcript_material_issues({"ocr": "原文", "asr": "原文"}, "ocr", review)

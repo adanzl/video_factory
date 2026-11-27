@@ -580,6 +580,8 @@ def process_candidate(
                 h3b=h3b,
                 config=cfg,
             )
+    except llm_steps.SourceRejected as exc:
+        return {**base, **h0c_meta, "action": "reject", "stage": "H4a", "reason": str(exc)}
     except Exception as exc:
         return {**base, **_execution_failure(exc, "H4a")}
     insert_status = "active" if audit.get("pass") else "rejected"
