@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import hashlib
 import copy
 import json
 import time
@@ -107,6 +108,7 @@ def _process_collection(candidate: VideoCandidate, *, config: Config,
                 "error": f"素材时长超出手动合集处理上限 {limit}s，不代表内容无可写点", "retryable": False}
     attempts: list[dict[str, Any]] = []
     active_clip: dict[str, Any] | None = None
+    unresolved_error = False
     report = config.gold_story_media_workspace / "collection_clips" / candidate.source_id / "attempts.json"
     def record(result: dict[str, Any] | None = None) -> None:
         report.parent.mkdir(parents=True, exist_ok=True)
@@ -125,10 +127,11 @@ def _process_collection(candidate: VideoCandidate, *, config: Config,
             tx = transcribe_collection_clip(candidate.source_id, media, clip, config)
             feedback = ""
             resolution = None
+            verified_stage_cache: dict[str, Any] = {}
             for retry in range(_COLLECT_MAX_ATTEMPTS):
                 outcome = process_candidate(candidate, config=config, overwrite_existing=overwrite_existing,
                     existing_row=existing_row, repair_feedback=feedback, resolution_cache=resolution,
-                    clip_transcript=tx)
+                    clip_transcript=tx, verified_stage_cache=verified_stage_cache)
                 attempts.append({"clip": tx["source_clip"], "attempt": retry + 1, **outcome})
                 record()
                 if (outcome.get("action") != "error" or not outcome.get("retryable")
@@ -142,10 +145,11 @@ def _process_collection(candidate: VideoCandidate, *, config: Config,
                     time.sleep(min(2 ** retry, 4))
             if outcome.get("action") == "ok" or outcome.get("persisted"):
                 return finish({**outcome, "source_clip": tx["source_clip"]})
+            unresolved_error = unresolved_error or outcome.get("action") == "error"
             # 接口/程序故障不能当成素材不合格继续消耗后续候选。
             if _stops_collection(outcome):
                 return finish(outcome)
-        return finish({**base, "action": "error", "stage": "collection", "reason": "collection_no_verified_clip",
+        return finish({**base, "action": "error" if unresolved_error else "reject", "stage": "collection", "reason": "collection_no_verified_clip",
                 "error": "本轮未选出审核合格的完整片段，请查看候选记录；不代表素材没有笑点", "retryable": False,
                 "clip_attempts": attempts})
     except VideoTooLongError as exc:
@@ -171,6 +175,13 @@ def _collection_usage(function):
                               retry_reason="source_repair" if kwargs.get("repair_feedback") else None):
             return function(candidate, *args, **kwargs)
     return wrapped
+
+
+def _verified_stage_key(stage: str, config: Config, *inputs: Any) -> str:
+    models = (config.llm_provider, config.deepseek_model, config.deepseek_pro_model,
+              config.agnes_llm_model, config.gold_story_transcript_repair_model)
+    body = json.dumps((stage, models, inputs), ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(body.encode()).hexdigest()
 
 
 def _repair_transcript_with_audit(*, title: str, transcript: str, description: str,
@@ -211,6 +222,7 @@ def process_candidate(
     existing_row: dict[str, Any] | None = None,
     repair_feedback: str = "",
     resolution_cache: dict[str, Any] | None = None,
+    verified_stage_cache: dict[str, Any] | None = None,
     allow_collection: bool = False,
     clip_transcript: dict[str, Any] | None = None,
     require_subtitles: bool = False,
@@ -220,6 +232,7 @@ def process_candidate(
     overwrite_existing=True 时走已入库回写，不插入新行。
     """
     cfg = config or Config()
+    stage_cache = verified_stage_cache if verified_stage_cache is not None else {}
     base: dict[str, Any] = {
         "source_id": candidate.source_id,
         "title": candidate.title,
@@ -376,7 +389,7 @@ def process_candidate(
         if not candidates:
             candidates = read_transcript_metadata(cfg, candidate.source_id, transcript_path).get("transcript_candidates")
         old_payload = (existing_row or {}).get("payload") or {}
-        previous = resolution_cache or old_payload.get("transcript_resolution") or (old_payload.get("collect_failure") or {}).get("transcript_resolution")
+        previous = resolution_cache or stage_cache.get("resolution") or old_payload.get("transcript_resolution") or (old_payload.get("collect_failure") or {}).get("transcript_resolution")
         try:
             resolution = llm_steps.reconcile_transcripts(candidates or [], previous=previous)
         except Exception as exc:
@@ -387,6 +400,7 @@ def process_candidate(
             return {**base, "action": "reject", "stage": "H0b", "reason": "transcript_conflict",
                     "error": "来源审核未通过：" + str(resolution.get("reason") or "两路原文无法确认完整事件"),
                     "retryable": False, "transcript_cross_check": cross_check, "transcript_resolution": resolution}
+        stage_cache["resolution"] = copy.deepcopy(resolution)
         if not cfg.gold_story_transcript_repair:
             return {**base, "action": "error", "stage": "H0b", "reason": "transcript_conflict",
                     "error": "来源已裁决，但未启用完整场景整理，无法继续采集", "retryable": False,
@@ -395,10 +409,20 @@ def process_candidate(
         transcript_for_h2 = transcript_text
     if transcript_for_h2 and cfg.gold_story_transcript_repair:
         try:
-            h0c, repair_audit = _repair_transcript_with_audit(
-                title=candidate.title, transcript=transcript_text,
-                description=candidate.description, feedback=repair_feedback,
+            repair_key = _verified_stage_key(
+                "h0c", cfg, candidate.source_id, candidate.title, candidate.description,
+                transcript_text, (clip_transcript or {}).get("source_clip"),
             )
+            cached_repair = stage_cache.get("h0c")
+            if cached_repair and cached_repair["key"] == repair_key:
+                h0c, repair_audit = copy.deepcopy(cached_repair["value"])
+                logger.info("gold_story reuse verified H0c bvid=%s", candidate.source_id)
+            else:
+                h0c, repair_audit = _repair_transcript_with_audit(
+                    title=candidate.title, transcript=transcript_text,
+                    description=candidate.description, feedback=repair_feedback,
+                )
+                stage_cache["h0c"] = {"key": repair_key, "value": copy.deepcopy((h0c, repair_audit))}
             h0c_meta["transcript_repair_audit"] = repair_audit
             if resolution is not None:
                 h0c_meta["transcript_resolution_repair_audit"] = repair_audit
@@ -453,7 +477,7 @@ def process_candidate(
                     recovered = process_candidate(
                         candidate, config=recovery_cfg, overwrite_existing=overwrite_existing,
                         force_transcript=True, existing_row=existing_row, allow_collection=allow_collection,
-                        require_subtitles=True,
+                        require_subtitles=True, verified_stage_cache=stage_cache,
                     )
                     return {**recovered, "source_recovery": {"method": "subtitle_after_asr_rejection", "asr_rejection": str(exc)}}
             transcript_failure = str(exc)
@@ -478,24 +502,36 @@ def process_candidate(
     })
 
     try:
-        source_feedback = ""
-        for source_attempt in range(2):
-            h2 = llm_steps.extract_story_raw(
-                title=candidate.title, transcript=transcript_for_h2,
-                description=candidate.description, replies=list(candidate.top_replies),
-                source_feedback=source_feedback,
-                min_story_raw_chars=cfg.gold_story_audit_min_story_raw_chars,
-            )
+        summary_key = _verified_stage_key(
+            "h2", cfg, candidate.source_id, candidate.title, candidate.description,
+            list(candidate.top_replies), transcript_text, transcript_for_h2,
+            (clip_transcript or {}).get("source_clip"), cfg.gold_story_audit_min_story_raw_chars,
+        )
+        cached_summary = stage_cache.get("h2")
+        if cached_summary and cached_summary["key"] == summary_key:
+            h2, source_audit = copy.deepcopy(cached_summary["value"])
             story_raw_text = str(h2["story_raw"])
-            try:
-                source_audit = llm_steps.review_story_source(transcript=transcript_for_h2, story_raw=story_raw_text)
-                break
-            except llm_steps.SourceRejected:
-                raise
-            except ValueError as exc:
-                if source_attempt or not str(exc).startswith("H2 source_unfaithful:"):
+            logger.info("gold_story reuse verified H2 bvid=%s", candidate.source_id)
+        else:
+            source_feedback = ""
+            for source_attempt in range(2):
+                h2 = llm_steps.extract_story_raw(
+                    title=candidate.title, transcript=transcript_for_h2,
+                    description=candidate.description, replies=list(candidate.top_replies),
+                    source_feedback=source_feedback,
+                    min_story_raw_chars=cfg.gold_story_audit_min_story_raw_chars,
+                )
+                story_raw_text = str(h2["story_raw"])
+                try:
+                    source_audit = llm_steps.review_story_source(transcript=transcript_for_h2, story_raw=story_raw_text)
+                    break
+                except llm_steps.SourceRejected:
                     raise
-                source_feedback = str(exc)
+                except ValueError as exc:
+                    if source_attempt or not str(exc).startswith("H2 source_unfaithful:"):
+                        raise
+                    source_feedback = str(exc)
+            stage_cache["h2"] = {"key": summary_key, "value": copy.deepcopy((h2, source_audit))}
         self_id = int(existing_row["id"]) if existing_row and existing_row.get("id") else None
         near = repo_gold_story.find_near_duplicate(story_raw_text, exclude_id=self_id)
         if near:
@@ -809,6 +845,7 @@ def _run_reimport_attempts(
     refresh_transcript = force_transcript
     repair_feedback = ""
     resolution_cache: dict[str, Any] | None = None
+    verified_stage_cache: dict[str, Any] = {}
     for attempt in range(1, _COLLECT_MAX_ATTEMPTS + 1):
         if attempt > 1 and existing_row:
             fresh = repo_gold_story.get_story(int(existing_row["id"]), include_payload_snapshot=True)
@@ -825,7 +862,8 @@ def _run_reimport_attempts(
             outcome = process_candidate(
                 candidate, config=config, overwrite_existing=existing_row is not None,
                 force_transcript=refresh_transcript, existing_row=existing_row,
-                repair_feedback=repair_feedback, resolution_cache=resolution_cache, allow_collection=True,
+                repair_feedback=repair_feedback, resolution_cache=resolution_cache,
+                verified_stage_cache=verified_stage_cache, allow_collection=True,
             )
         except Exception as exc:
             from app.repositories import sql_exec as sql
@@ -1265,6 +1303,7 @@ def drain_pending_stories(
         source_id = str(row.get("source_id") or "")
         claim_id = str((row.get("payload") or {}).get("collect_claim_id") or "")
         refresh_transcript = force_transcript
+        verified_stage_cache: dict[str, Any] = {}
         while True:
             attempt_row = repo_gold_story.begin_collect_attempt(gid, max_attempts=_COLLECT_MAX_ATTEMPTS, claim_id=claim_id)
             if attempt_row is None:
@@ -1278,7 +1317,7 @@ def drain_pending_stories(
                     candidate = _build_candidate_from_bvid(source_id, config=cfg, existing_row=row)
                     outcome = process_candidate(candidate, config=cfg, skip_transcript=skip_transcript,
                                                 overwrite_existing=True, force_transcript=refresh_transcript, existing_row=row,
-                                                repair_feedback=repair_feedback)
+                                                repair_feedback=repair_feedback, verified_stage_cache=verified_stage_cache)
                 except Exception as exc:
                     outcome = _execution_failure(exc, "drain")
             if outcome.get("action") != "error":

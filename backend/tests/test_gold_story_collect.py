@@ -2308,3 +2308,205 @@ def test_repair_semantic_feedback_stays_local_and_does_not_hide_execution_errors
         assert repaired_path.read_text() == "previous verified text"
     if mode in {"protocol", "timeout"}:
         assert result["failure_kind"] == ("model_output" if mode == "protocol" else "execution")
+
+
+@pytest.mark.parametrize("change", ["none", "source", "source_id", "title", "description", "model", "min_chars", "clip_scope", "new_task"])
+def test_verified_upstream_stages_reuse_only_identical_task_inputs(tmp_path, monkeypatch, change):
+    from dataclasses import replace
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    source = "妈妈问孩子书是否收好了，孩子回答已经收好。" * 8
+    path = tmp_path / "source.txt"
+    path.write_text(source)
+    cfg = Config();cfg.gold_story_transcript_repair = True;cfg.gold_story_transcript_dir = tmp_path
+    candidate = VideoCandidate(source="bili", source_id="BV1CACHE0001", url="", title="收书", description="", view_count=1, reply_count=1, keyword="")
+    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
+    calls = {"repair": 0, "extract": 0, "mapping": 0, "dedupe": 0}
+    def repair(**kwargs):
+        calls["repair"] += 1
+        return {"lines": [{"speaker": "未知", "text": kwargs["transcript"]}], "repair_confidence": .9}
+    def extract(**kwargs):
+        calls["extract"] += 1
+        return {"story_raw": kwargs["transcript"], "extract_confidence": .9}
+    def mapping(**kwargs):
+        calls["mapping"] += 1
+        raise p.llm_steps.ModelOutputError("downstream mapping invalid")
+    def dedupe(*args, **kwargs):
+        calls["dedupe"] += 1
+        return None
+    monkeypatch.setattr(p.llm_steps, "repair_transcript", repair)
+    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", lambda **k: {"faithful": True, "event_complete": True})
+    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
+    monkeypatch.setattr(p.llm_steps, "review_story_source", lambda **k: {"faithful": True})
+    monkeypatch.setattr(p.llm_steps, "structurize_story", mapping)
+    monkeypatch.setattr(p.repo_gold_story, "find_near_duplicate", dedupe)
+    cache = {}
+    clip = {"transcript_path": str(path), "source_clip": {"start_sec": 0, "end_sec": 30}}
+    def run():
+        return p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
+            existing_row={"id": 1, "payload": {}}, clip_transcript=clip, verified_stage_cache=cache)
+    assert run()["action"] == "error"
+    if change == "source":path.write_text(source + "妈妈答应了。")
+    elif change == "source_id":candidate = replace(candidate, source_id="BV1CACHE0002")
+    elif change == "title":candidate = replace(candidate, title="整理书本")
+    elif change == "description":candidate = replace(candidate, description="新的简介")
+    elif change == "model":cfg.gold_story_transcript_repair_model = "different-model"
+    elif change == "min_chars":cfg.gold_story_audit_min_story_raw_chars += 20
+    elif change == "clip_scope":clip["source_clip"]["start_sec"] = 1
+    elif change == "new_task":cache = {}
+    assert run()["action"] == "error"
+    assert calls["mapping"] == calls["dedupe"] == 2
+    assert calls["repair"] == (1 if change in {"none", "min_chars"} else 2)
+    assert calls["extract"] == (1 if change == "none" else 2)
+
+
+@pytest.mark.parametrize("failed_stage", ["h0c", "h2"])
+def test_unverified_outputs_are_never_checkpointed(tmp_path, monkeypatch, failed_stage):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    source = "妈妈请孩子收书，孩子回应知道了。" * 10
+    path = tmp_path / "source.txt";path.write_text(source)
+    cfg = Config();cfg.gold_story_transcript_repair = True;cfg.gold_story_transcript_dir = tmp_path
+    candidate = VideoCandidate(source="bili", source_id="BV1CACHE0001", url="", title="收书", description="", view_count=1, reply_count=1, keyword="")
+    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
+    calls = {"repair": 0, "extract": 0}
+    def repair(**kwargs):
+        calls["repair"] += 1
+        return {"lines": [{"speaker": "未知", "text": source}], "repair_confidence": .9}
+    def repair_audit(**kwargs):
+        if failed_stage == "h0c":raise p.llm_steps.ModelOutputError("audit protocol invalid")
+        return {"faithful": True, "event_complete": True}
+    def extract(**kwargs):
+        calls["extract"] += 1
+        return {"story_raw": source}
+    def source_audit(**kwargs):
+        raise p.llm_steps.ModelOutputError("H2 source_unfaithful: unsupported fact")
+    monkeypatch.setattr(p.llm_steps, "repair_transcript", repair)
+    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", repair_audit)
+    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
+    monkeypatch.setattr(p.llm_steps, "review_story_source", source_audit)
+    cache = {}
+    for _ in range(2):
+        result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
+            existing_row={"id": 1, "payload": {}}, clip_transcript={"transcript_path": str(path), "source_clip": {}}, verified_stage_cache=cache)
+        assert result["action"] == "error"
+    assert failed_stage not in cache
+    assert calls["repair"] == (2 if failed_stage == "h0c" else 1)
+    assert calls["extract"] == (0 if failed_stage == "h0c" else 4)
+
+
+def test_manual_retry_keeps_verified_stage_checkpoint_in_same_task(monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    candidate = VideoCandidate(source="bili", source_id="BV1CACHE0001", url="", title="收书", description="", view_count=1, reply_count=1, keyword="")
+    monkeypatch.setattr(p, "_build_candidate_from_bvid", lambda *a, **k: candidate)
+    monkeypatch.setattr(p.time, "sleep", lambda *a: None)
+    seen = []
+    def process(*args, **kwargs):
+        cache = kwargs["verified_stage_cache"]
+        seen.append(cache)
+        if len(seen) == 1:
+            cache["verified"] = "same task"
+            return {"action": "error", "stage": "LLM", "retryable": True}
+        assert cache["verified"] == "same task"
+        return {"action": "reject", "reason": "unsuitable"}
+    monkeypatch.setattr(p, "process_candidate", process)
+    result, _ = p._run_reimport_attempts(candidate.source_id, config=Config(), force_transcript=False)
+    assert result["attempts"] == 2 and seen[0] is seen[1]
+
+
+
+def test_automatic_queue_checkpoints_are_scoped_to_one_claim(app_ctx, monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    sids = ["BV1CACHE0001", "BV1CACHE0002"]
+    ids = [_pending_source(sid) for sid in sids]
+    candidates = {sid: VideoCandidate(source="bili", source_id=sid, url="", title="收书", description="", view_count=1, reply_count=1, keyword="") for sid in sids}
+    monkeypatch.setattr(p, "_build_candidate_from_bvid", lambda sid, **k: candidates[sid])
+    monkeypatch.setattr(p.time, "sleep", lambda *a: None)
+    seen = {}
+    def process(candidate, **kwargs):
+        cache = kwargs["verified_stage_cache"]
+        calls = seen.setdefault(candidate.source_id, [])
+        if not calls:
+            assert cache == {}
+            cache["source"] = candidate.source_id
+        else:
+            assert cache["source"] == candidate.source_id
+        calls.append(cache)
+        if len(calls) == 1:
+            return {"action": "error", "stage": "LLM", "error": "invalid mapping", "retryable": True, "failure_kind": "model_output"}
+        return {"action": "reject", "stage": "LLM", "reason": "unsuitable"}
+    monkeypatch.setattr(p, "process_candidate", process)
+    result = p.drain_pending_stories(config=Config(), story_ids=ids)
+    assert result["failed"] == 0 and result["processed"] == 2
+    assert all(len(calls) == 2 and calls[0] is calls[1] for calls in seen.values())
+    assert seen[sids[0]][0] is not seen[sids[1]][0]
+
+
+@pytest.mark.parametrize("terminal", ["reject", "protocol"])
+def test_collection_retry_checkpoint_is_per_clip_and_content_rejects_stay_rejected(tmp_path, monkeypatch, terminal):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    from app.services.gold_story.transcript import transcript as tx
+    cfg = Config();cfg.gold_story_media_workspace = tmp_path
+    candidate = VideoCandidate(source="bili", source_id="BV1CACHE0001", url="", title="合集", description="", view_count=1, reply_count=1, keyword="", duration_sec=100)
+    clips = [{"start_sec": 0, "end_sec": 10}, {"start_sec": 20, "end_sec": 30}]
+    monkeypatch.setattr(tx, "collection_source", lambda *a: {"segments": [], "duration_sec": 100})
+    monkeypatch.setattr(p.llm_steps, "select_collection_clips", lambda *a, **k: clips)
+    monkeypatch.setattr(tx, "transcribe_collection_clip", lambda sid, media, clip, cfg: {"source_clip": clip})
+    monkeypatch.setattr(p.time, "sleep", lambda *a: None)
+    seen = {}
+    def process(*args, **kwargs):
+        start = kwargs["clip_transcript"]["source_clip"]["start_sec"]
+        cache = kwargs["verified_stage_cache"]
+        calls = seen.setdefault(start, [])
+        if not calls:
+            assert cache == {}
+            cache["clip"] = start
+        else:assert cache["clip"] == start
+        calls.append(cache)
+        if len(calls) == 1 or terminal == "protocol":
+            return {"action": "error", "stage": "LLM", "error": "invalid schema", "failure_kind": "model_output", "retryable": True}
+        return {"action": "reject", "reason": "unsuitable"}
+    monkeypatch.setattr(p, "process_candidate", process)
+    result = p._process_collection(candidate, config=cfg, existing_row=None, overwrite_existing=False)
+    assert result["action"] == ("reject" if terminal == "reject" else "error")
+    assert all(len(calls) == (2 if terminal == "reject" else 3) and calls[0] is calls[1] for calls in seen.values())
+    assert seen[0][0] is not seen[20][0]
+
+
+def test_verified_source_resolution_survives_later_stage_retry(tmp_path, monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    source = "妈妈问书是否收好，孩子回答收好了。" * 10
+    path = tmp_path/"source.txt";path.write_text(source)
+    cfg = Config();cfg.gold_story_transcript_repair = True;cfg.gold_story_transcript_dir = tmp_path
+    candidate = VideoCandidate(source="bili", source_id="BV1CACHE0001", url="", title="收书", description="", view_count=1, reply_count=1, keyword="")
+    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
+    previous = []
+    def reconcile(*args, **kwargs):
+        previous.append(kwargs["previous"])
+        return {"status": "resolved", "text": source, "marker": "verified source evidence"}
+    monkeypatch.setattr(p.llm_steps, "reconcile_transcripts", reconcile)
+    monkeypatch.setattr(p.llm_steps, "repair_transcript", lambda **k: {"lines": [{"speaker": "未知", "text": source}], "repair_confidence": .9})
+    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", lambda **k: {"faithful": True, "event_complete": True})
+    monkeypatch.setattr(p.llm_steps, "extract_story_raw", lambda **k: {"story_raw": source})
+    monkeypatch.setattr(p.llm_steps, "review_story_source", lambda **k: {"faithful": True})
+    monkeypatch.setattr(p.repo_gold_story, "find_near_duplicate", lambda *a, **k: None)
+    def mapping(**kwargs):raise p.llm_steps.ModelOutputError("invalid mapping")
+    monkeypatch.setattr(p.llm_steps, "structurize_story", mapping)
+    clip = {"transcript_path": str(path), "source_clip": {}, "cross_check": {"available": True, "passed": False},
+            "transcript_candidates": [{"source": "ocr", "text": source}, {"source": "asr", "text": source}]}
+    cache = {}
+    for _ in range(2):
+        assert p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
+            existing_row={"id": 1, "payload": {}}, clip_transcript=clip, verified_stage_cache=cache)["action"] == "error"
+    assert previous[0] is None
+    assert previous[1]["marker"] == "verified source evidence"
