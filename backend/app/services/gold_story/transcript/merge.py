@@ -19,7 +19,7 @@ _EMAIL_URL_RE = re.compile(
 )
 _LATIN_NOISE_RE = re.compile(r"^[A-Za-z0-9._%+\-]{2,}$")
 
-ASR_QUALITY_VERSION = "asr-language-v1"
+ASR_QUALITY_VERSION = "asr-language-v2"
 
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _GARBLED_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9，。！？、；：\"\"''（）…\\s]")
@@ -114,7 +114,10 @@ def score_transcript_text(
     cjk_ratio = (sum(ch.isalpha() for ch in compact) if is_asr else cjk_count) / total
     garbled_ratio = (sum(not (ch.isalnum() or unicodedata.category(ch).startswith("P")) for ch in compact)
                      if is_asr else len(_GARBLED_RE.findall(compact))) / total
-    repeat_penalty = 0.15 if _REPEAT_RE.search(compact) else 0.0
+    # 语音中的短词重复可能是孩子真实口吃；仅整句连续重复按 ASR 噪声扣分。
+    spoken_lines = [normalize_transcript_line(line) for line in _transcript_lines(raw)]
+    repeated_sentence = any(a == b == c for a, b, c in zip(spoken_lines, spoken_lines[1:], spoken_lines[2:]))
+    repeat_penalty = 0.15 if (repeated_sentence if is_asr else _REPEAT_RE.search(compact)) else 0.0
 
     title_chars = [c for c in str(title or "") if _CJK_RE.match(c)]
     keyword_hits = sum(1 for c in set(title_chars) if c in compact)

@@ -1380,7 +1380,7 @@ def structurize_story(
         data["structure_mapping_note"] = f"{note};{suffix}".strip(";") if note else suffix
     confidence = _response_score(data, "structure_confidence", "H3")
     if confidence < 0.5:
-        raise ModelOutputError(f"H3 low structure_confidence={confidence:.2f}")
+        raise SourceRejected(f"H3 rejected structure_confidence={confidence:.2f}")
     return data
 
 

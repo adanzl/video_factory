@@ -17,12 +17,17 @@ _BASE = "https://dashscope.aliyuncs.com/api/v1"
 _MODEL = "fun-asr"
 _PARAMETERS = {"channel_id": [0], "disfluency_removal_enabled": False}
 
-TEXT_FORMAT_VERSION = "sentence_lines_v1"
+TEXT_FORMAT_VERSION = "sentence_segments_v2"
 
 
-def format_asr_text(text: str) -> str:
-    """仅在原有句末插入换行，保留全部原文字词与标点。"""
-    return re.sub(r"(?<=[。！？!?；;])(?=[^\n])", "\n", str(text or "").strip())
+def format_asr_text(text: str, *, segments: list[dict[str, Any]] | None = None) -> str:
+    """优先复用真实句级边界；仅当全部字词标点一致时重排换行。"""
+    original = str(text or "").strip()
+    sentences = [str(row.get("text") or "") for row in (segments or []) if isinstance(row, dict)]
+    joined = "\n".join(sentences).strip()
+    if joined and re.sub(r"\s+", "", joined) == re.sub(r"\s+", "", original):
+        original = joined
+    return re.sub(r"(?<=[。！？!?；;])(?=[^\n])", "\n", original)
 
 
 class NoSpeechError(ValueError):
@@ -65,7 +70,7 @@ def _result(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         for track in payload.get("transcripts", []) for row in track.get("sentences", [])
     ]
     text = "\n".join(str(track.get("text") or "").strip() for track in payload.get("transcripts", [])).strip()
-    text = format_asr_text(text)
+    text = format_asr_text(text, segments=segments)
     if not text:
         raise NoSpeechError("Fun-ASR 未识别到可用语音")
     return {"text": text, "segments": segments, "engine": "aliyun-fun-asr", "model": _MODEL,

@@ -1669,3 +1669,12 @@ def test_uncertainty_evidence_is_taken_from_original_index(monkeypatch, index):
         with pytest.raises(llm_steps.ModelOutputError, match="invalid evidence index"):
             llm_steps._review_uncertain_lines("书包在这里\n书在那哩", rows)
         assert rows[0]["status"] == "vague"
+
+
+@pytest.mark.parametrize("confidence",[0.0,0.34,0.49,"invalid"])
+def test_structure_low_confidence_is_rejection_but_invalid_score_is_model_error(monkeypatch,confidence):
+    response={"title":"借书","mechanism":"M4","structure_type":"G","beat":["借书","追问旧书","回应追问","答应找书"],"structure_confidence":confidence}
+    monkeypatch.setattr(llm_steps,"_chat_json",lambda *a,**kw:response)
+    error=llm_steps.ModelOutputError if confidence=="invalid" else llm_steps.SourceRejected
+    with pytest.raises(error):
+        llm_steps.structurize_story(title="借书",story_raw="弟弟问姐姐借书，姐姐问旧书还没还，后来答应找一本。")

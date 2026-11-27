@@ -101,7 +101,7 @@ def _transcript_path(config: Config, ref: MediaRef) -> Path:
 
 def _asr_primary_result(asr: dict[str, Any], title: str, duration_sec: float) -> dict[str, Any]:
     row = {**asr, "source": "asr", "avg_confidence": None,
-           "text": gs_aliyun.format_asr_text(str(asr.get("text") or ""))}
+           "text": gs_aliyun.format_asr_text(str(asr.get("text") or ""), segments=asr.get("segments"))}
     row["quality_score"] = gs_transcript_merge.score_transcript_text(row["text"], title=title, duration_sec=duration_sec, source="asr")
     return row
 

@@ -896,3 +896,20 @@ def test_backup_cdn_uses_only_supplied_vendor_urls_without_mutating_input():
     assert out["dash"]["audio"][0]["baseUrl"]==backup
     assert source["dash"]["audio"][0]["baseUrl"]==url
     assert prefer_backup_cdn({"url":url,"backup_url":[]})["url"]==url
+
+
+def test_asr_uses_verified_sentence_boundaries_without_changing_words():
+    from app.services.gold_story.transcript import aliyun
+    raw="Dr. Smith is 3.5 years old. Yes. I don't know."
+    sentences=[{"text":"Dr. Smith is 3.5 years old."},{"text":" Yes."},{"text":" I don't know."}]
+    out=aliyun.format_asr_text(raw,segments=sentences)
+    assert out.splitlines()==[s["text"]for s in sentences]
+    assert aliyun.format_asr_text(raw,segments=[{"text":"invented words"}])==raw
+
+
+def test_english_asr_stutter_and_sentence_boundaries_are_not_ocr_noise():
+    from app.services.gold_story.transcript import transcript as tx
+    lines=["And and and she went to work.","Yeah.","What kind of mama does that?","You don't know.","Me neither.","Hi mama.","Hi baby.","Nana daddy me.","You wanted to give her a kiss."]
+    row=tx._asr_primary_result({"text":" ".join(lines),"segments":[{"text":s}for s in lines]},"",40)
+    assert row["quality_score"]>=0.55
+    assert len(row["text"].splitlines())>=9
