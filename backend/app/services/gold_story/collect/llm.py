@@ -662,6 +662,10 @@ class ModelOutputError(ValueError):
     retryable: bool = True
 
 
+class TranscriptRepairRejected(ModelOutputError):
+    """合法审核结论否定当前整理，允许在 H0c 内有限返修。"""
+
+
 class ContractBudgetReplanRequired(ModelOutputError):
     """忠实种子无法满足当前家长额度，需要局部重建契约。"""
 
@@ -1026,15 +1030,16 @@ def review_transcript_repair(*, transcript: str, repaired: str) -> dict[str, Any
         '"omitted_event_evidence":[],"reason":"核对事实依据"}。',
         "【来源全文（可能包含多个事件及口播）】\n" + transcript + "\n【待核对的单事件片段】\n" + repaired,
     )
-    if not isinstance(result.get("reason"), str) or not result["reason"].strip():
-        raise ModelOutputError("LLM transcript repair audit missing evidence")
-    if not _response_bool(result, "faithful", "transcript repair audit"):
-        raise ModelOutputError("transcript repair unfaithful: " + result["reason"])
+    reason = _response_reason(result, "reason", "transcript repair audit")
+    faithful = _response_bool(result, "faithful", "transcript repair audit")
+    complete = _response_bool(result, "event_complete", "transcript repair audit")
     omitted = result.get("omitted_event_evidence")
     if not isinstance(omitted, list) or any(not isinstance(item, str) or not item.strip() for item in omitted):
         raise ModelOutputError("LLM transcript repair audit invalid omitted evidence")
-    if not _response_bool(result, "event_complete", "transcript repair audit") or omitted:
-        raise ModelOutputError("transcript repair unfaithful: incomplete event: " + result["reason"])
+    if not faithful:
+        raise TranscriptRepairRejected("transcript repair unfaithful: " + reason)
+    if not complete or omitted:
+        raise TranscriptRepairRejected("transcript repair unfaithful: incomplete event: " + reason)
     return result
 
 

@@ -2254,3 +2254,57 @@ def test_source_age_hint_reaches_final_gate_without_approving_rejected_mapping(a
     assert payload["source_fidelity_audit"]["age_requires_mapping_review"] is True
     assert payload["audit"]["pass"] is final_age_pass
     assert result["status"] == stored["status"]
+
+
+@pytest.mark.parametrize("mode", ["recovered", "unverified", "protocol", "timeout"])
+def test_repair_semantic_feedback_stays_local_and_does_not_hide_execution_errors(tmp_path, monkeypatch, mode):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    source = "妈妈问书收好了没有，孩子回答收好了。" * 10
+    path = tmp_path / "source.txt"
+    path.write_text(source)
+    repaired_path = path.with_suffix(".repaired.txt")
+    repaired_path.write_text("previous verified text")
+    cfg = Config()
+    cfg.gold_story_transcript_repair = True
+    cfg.gold_story_transcript_dir = tmp_path
+    candidate = VideoCandidate(source="bili", source_id="BV1AUDIT001", url="", title="收书", description="", view_count=1, reply_count=1, keyword="")
+    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
+    repairs = []
+    def repair(**kwargs):
+        repairs.append(kwargs)
+        return {"lines": [{"speaker": "未知", "text": source}], "repair_confidence": .9}
+    monkeypatch.setattr(p.llm_steps, "repair_transcript", repair)
+    audits = []
+    def audit(**kwargs):
+        audits.append(kwargs)
+        if mode == "protocol":
+            raise p.llm_steps.ModelOutputError("invalid audit schema")
+        if mode == "timeout":
+            raise TimeoutError("cloud timeout")
+        if len(audits) == 1 or mode == "unverified":
+            raise p.llm_steps.TranscriptRepairRejected("遗漏同一事件后续回应")
+        return {"faithful": True, "event_complete": True}
+    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", audit)
+    extracted = []
+    def extract(**kwargs):
+        extracted.append(kwargs)
+        raise p.llm_steps.SourceRejected("stop after verified repair")
+    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
+    result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
+        existing_row={"id": 1, "payload": {}},
+        clip_transcript={"transcript_path": str(path), "source_clip": {}})
+    expected = 2 if mode in {"recovered", "unverified"} else 1
+    assert len(repairs) == len(audits) == expected
+    assert all(item["transcript"] == source for item in repairs)
+    assert len(extracted) == int(mode == "recovered")
+    if expected == 2:
+        assert "遗漏同一事件后续回应" in repairs[1]["feedback"]
+    assert result["action"] == ("reject" if mode in {"recovered", "unverified"} else "error")
+    if mode == "unverified":
+        assert "repair_unverified" in result["error"]
+    if mode != "recovered":
+        assert repaired_path.read_text() == "previous verified text"
+    if mode in {"protocol", "timeout"}:
+        assert result["failure_kind"] == ("model_output" if mode == "protocol" else "execution")

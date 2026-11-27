@@ -256,7 +256,7 @@ def test_reconcile_still_rejects_oversized_compact_evidence(monkeypatch):
 
 
 def test_repair_source_audit_rejects_unfaithful_output(monkeypatch):
-    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: {"faithful": False, "reason": "添加原文没有的动作"})
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: {"faithful": False, "event_complete": True, "omitted_event_evidence": [], "reason": "添加原文没有的动作"})
     with pytest.raises(llm_steps.ModelOutputError, match="unfaithful"):
         llm_steps.review_transcript_repair(transcript="妈妈让弟弟洗碗", repaired="弟弟把碗摔了")
 
@@ -1930,3 +1930,12 @@ def test_h0c_model_override_does_not_leak_to_story_extraction(monkeypatch, model
     assert [item.get("model") for item in calls] == [model, model, None]
     if model is None:
         assert all("model" not in item for item in calls)
+
+
+@pytest.mark.parametrize("changes", [{"event_complete": None}, {"omitted_event_evidence": None}, {"reason": ""}])
+def test_malformed_negative_repair_audit_is_not_semantic_rejection(monkeypatch, changes):
+    response = {"faithful": False, "event_complete": False, "omitted_event_evidence": [], "reason": "疑似遗漏", **changes}
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **k: response)
+    with pytest.raises(llm_steps.ModelOutputError) as caught:
+        llm_steps.review_transcript_repair(transcript="完整来源", repaired="候选")
+    assert not isinstance(caught.value, llm_steps.TranscriptRepairRejected)

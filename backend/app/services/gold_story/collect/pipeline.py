@@ -173,6 +173,32 @@ def _collection_usage(function):
     return wrapped
 
 
+def _repair_transcript_with_audit(*, title: str, transcript: str, description: str,
+                                  feedback: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """语义返修仅重做整理，已完成的下载、识别和来源裁决不重复。"""
+    for attempt in range(2):
+        repaired = llm_steps.repair_transcript(
+            title=title, transcript=transcript, description=description,
+            require_complete_scene=True, feedback=feedback,
+        )
+        try:
+            audit = llm_steps.review_transcript_repair(
+                transcript=transcript, repaired=format_dialogue_transcript(repaired["lines"]),
+            )
+            return repaired, audit
+        except llm_steps.TranscriptRepairRejected as exc:
+            if attempt:
+                raise llm_steps.SourceRejected(
+                    "H0c repair_unverified: 两次整理未通过独立来源审核：" + str(exc)
+                ) from exc
+            feedback = (
+                "上一版整理未通过独立审核：" + str(exc)
+                + "\n请对照完整原文重新确定所选事件及其边界，保留同一事项的后续回应和结果；"
+                "不同独立事件不必串联，不得为了满足审核补造事实。\n" + feedback
+            )
+    raise RuntimeError("H0c semantic repair budget invalid")
+
+
 @_collection_usage
 def process_candidate(
     candidate: VideoCandidate,
@@ -369,15 +395,9 @@ def process_candidate(
         transcript_for_h2 = transcript_text
     if transcript_for_h2 and cfg.gold_story_transcript_repair:
         try:
-            h0c = llm_steps.repair_transcript(
-                title=candidate.title,
-                transcript=transcript_text,
-                description=candidate.description,
-                require_complete_scene=True,
-                feedback=repair_feedback,
-            )
-            repair_audit = llm_steps.review_transcript_repair(
-                transcript=transcript_text, repaired=format_dialogue_transcript(h0c["lines"]),
+            h0c, repair_audit = _repair_transcript_with_audit(
+                title=candidate.title, transcript=transcript_text,
+                description=candidate.description, feedback=repair_feedback,
             )
             h0c_meta["transcript_repair_audit"] = repair_audit
             if resolution is not None:
