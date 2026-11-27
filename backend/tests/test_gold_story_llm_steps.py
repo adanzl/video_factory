@@ -1903,3 +1903,30 @@ def test_incomplete_scene_retains_uncertain_followup_outside_proposed_range(monk
     with pytest.raises(llm_steps.SourceRejected) as caught:
         llm_steps.repair_transcript(title="", transcript=source, require_complete_scene=True)
     assert caught.value.recognition_uncertain is unclear
+
+
+@pytest.mark.parametrize("model", [None, "qwen3.8-max"])
+def test_h0c_model_override_does_not_leak_to_story_extraction(monkeypatch, model):
+    from types import SimpleNamespace
+    monkeypatch.setattr(llm_steps, "get_settings", lambda: SimpleNamespace(gold_story_transcript_repair_model=model))
+    calls = []
+    def chat(system, user, **kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return {"repair_confidence": .9, "lines": [
+                {"start_line": 1, "end_line": 1, "text": "先收书", "status": "ok"},
+                {"start_line": 2, "end_line": 2, "text": "收好了", "status": "ok"},
+            ]}, "stop"
+        if len(calls) == 2:
+            return {"has_complete_scene": True, "start_index": 1, "end_index": 2,
+                    "scene_evidence": "要求收书并确认收好，形成问答收束"}, "stop"
+        return {"story_raw": "有人要求收书，随后得到已经收好的回应。" * 10,
+                "has_complete_arc": True, "extract_confidence": .9}, "stop"
+    monkeypatch.setattr(llm_steps, "_client", lambda: SimpleNamespace(_chat_json=chat))
+    result = llm_steps.repair_transcript(title="", transcript="先收书\n收好了", require_complete_scene=True)
+    assert len(result["lines"]) == 2
+    llm_steps.extract_story_raw(title="", transcript="先收书，回答已经收好。")
+    assert len(calls) == 3
+    assert [item.get("model") for item in calls] == [model, model, None]
+    if model is None:
+        assert all("model" not in item for item in calls)

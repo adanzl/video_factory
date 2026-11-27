@@ -470,6 +470,9 @@ class Config:
         self.gold_story_transcript_repair: bool = _bool(
             "GOLD_STORY_TRANSCRIPT_REPAIR", True
         )
+        self.gold_story_transcript_repair_model: str | None = _opt(
+            "GOLD_STORY_TRANSCRIPT_REPAIR_MODEL"
+        )
         # 控制四维适配评分；来源与映射角色的年龄兼容审核始终执行。
         self.gold_story_audit_enabled: bool = _bool("GOLD_STORY_AUDIT_ENABLED", True)
         self.gold_story_audit_min_story_raw_chars: int = int(
