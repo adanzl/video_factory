@@ -2184,6 +2184,7 @@ def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | Non
     # 后续重掷失败不能覆盖已定点修过的较完整版本；只取同源同契约的最近修稿。
     payload = row.get("payload") or {}
     history = (payload.get("gold_chat_last_timing") or {}).get("attempts") or []
+    protected_lines: set[int] = set()
     for attempt in reversed(history):
         if not isinstance(attempt, dict):
             continue
@@ -2200,6 +2201,8 @@ def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | Non
                    for i,item in enumerate(revised["dialogue"],1)):
             continue
         candidate = deepcopy(revised)
+        protected_lines = {i for i in attempt.get("changed_lines") or []
+                           if type(i) is int and 1 <= i <= len(candidate["dialogue"])}
         logger.info("[GOLD_CHAT] recover revised source candidate id=%s chars=%s", row.get("id"), dialogue_total_chars(candidate))
         candidate["fill_failures"] = [(0,"全文", "正文总字数须≥" + str(gold_chat_effective_min_chars(candidate["dialogue"])))]
         break
@@ -2228,14 +2231,15 @@ def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | Non
             for slot, spoken in zip(candidate["gold_source_line_plan"], candidate["dialogue"]):
                 address = str(slot.get("addressee") or "").strip()
                 prefix = address + "，"
-                if (address and address in cast_names and address != spoken["speaker"]
+                if (slot.get("line") not in protected_lines
+                        and address and address in cast_names and address != spoken["speaker"]
                         and address not in spoken["line"] and len(prefix) == deficit
                         and 8 <= len(prefix + spoken["line"]) <= 24):
                     spoken["line"] = prefix + spoken["line"]
                     candidate.pop("fill_failures", None)
                     logger.info("[GOLD_CHAT] clarify planned addressee id=%s line=%s chars=%s", row.get("id"), slot.get("line"), dialogue_total_chars(candidate))
                     return candidate
-            choices = sorted(range(1, len(candidate["dialogue"]) + 1),
+            choices = sorted((i for i in range(1, len(candidate["dialogue"]) + 1) if i not in protected_lines),
                              key=lambda i: len(candidate["dialogue"][i-1]["line"]))[:_REVISE_MAX_LINES]
             if sum(24-len(candidate["dialogue"][i-1]["line"]) for i in choices) < deficit:
                 return None

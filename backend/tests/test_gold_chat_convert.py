@@ -6864,3 +6864,26 @@ def test_source_near_miss_can_only_clarify_existing_planned_addressee(monkeypatc
         assert out["dialogue"][1:]==before["dialogue"][1:]
     else:
         assert out is None
+
+
+def test_source_length_recovery_does_not_reexpand_previously_repaired_lines(monkeypatch):
+    from copy import deepcopy
+    from app.services.gold_story.gold_chat import status
+    rows=[{"speaker":"灿灿" if i%2 else "昭昭","line":"原"*17+"。"} for i in range(1,13)]
+    for i in [7,12]:rows[i-1]["line"]="原"*11+"。"
+    plan=[{"line":i,"role":"content","speaker":r["speaker"],"source_seed_ids":[i]} for i,r in enumerate(rows,1)]
+    revised={"gold_source_grounded":True,"source_raw":"固定原文","gold_beat_chain":[{"speaker":"灿灿","intent":"问原事"}],"dialogue":rows,"gold_source_line_plan":plan}
+    failed=deepcopy(revised);failed["dialogue"][0]["line"]="原"*26+"。";failed["fill_failures"]=[[1,"坏句","缺少关键来源事实"]]
+    row={"payload":{"gold_chat_last_timing":{"attempts":[{"stage":"revise","status":"candidate","changed_lines":[7,12],"candidate":revised}]}}}
+    monkeypatch.setattr(status,"gold_chat_recovery",lambda r:{"revision":"bound","candidate":failed})
+    calls=[]
+    def repair(chat,exc,**kwargs):
+        targets=gc._revise_line_indices(exc,len(chat["dialogue"]));calls.append(targets)
+        assert not {7,12}.intersection(targets)
+        out=deepcopy(chat)
+        for i in targets[:2]:out["dialogue"][i-1]["line"]="原"*23+"。"
+        return out,targets[:2]
+    monkeypatch.setattr(gc,"_try_revise_draft",repair)
+    out=gc._recover_source_shape_candidate(row)
+    assert gc.dialogue_total_chars(out)>=216 and len(calls)==1
+    for i in [7,12]:assert out["dialogue"][i-1]==revised["dialogue"][i-1]
