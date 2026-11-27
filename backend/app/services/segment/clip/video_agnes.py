@@ -50,6 +50,11 @@ from app.utils.job_cancel import JobCancelledError, job_cancel
 
 logger = logging.getLogger(__name__)
 
+
+class AgnesInvalidRequest(AgnesI2VError):
+    """参数不被接口接受；相同载荷不可重试或切换密钥。"""
+
+
 # 含 Cloudflare 源站错误 52x（如 520 unknown error）
 _RETRYABLE_HTTP = frozenset({500, 502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 527})
 # Agnes 视频 RPM（官方 wiki tokenplan）：default 实际 1 RPM；TokenPlan 实际 5 RPM。
@@ -1207,6 +1212,8 @@ class AgnesClipProvider(ClipProvider):
                         raise AgnesSourceUnavailable(
                             "agnes source_unavailable: " + _body_summary_for_log(body)
                         )
+                    raise_if_agnes_quota(status_code=resp.status_code, body=body)
+                    raise AgnesInvalidRequest("agnes i2v invalid request: " + _body_summary_for_log(body))
                 if resp.status_code == 429:
                     body = _response_body(resp)
                     # 429=RPM 窗口：冻结该池并立刻换下一把 key，不在同 key 上睡满窗口
@@ -1231,7 +1238,7 @@ class AgnesClipProvider(ClipProvider):
                 return resp
             except AgnesQuotaExceeded:
                 raise
-            except AgnesSourceUnavailable:
+            except (AgnesSourceUnavailable, AgnesInvalidRequest):
                 raise
             except requests.Timeout as exc:
                 last_exc = exc
@@ -1327,7 +1334,6 @@ class AgnesClipProvider(ClipProvider):
             "mode": _I2V_MODE,
             "seconds": seconds,
             "size": _FLASH_SIZE,
-            "aspect_ratio": aspect_ratio,
             "first_frame": image_ref,
             "n": 1,
         }
@@ -1377,7 +1383,7 @@ class AgnesClipProvider(ClipProvider):
                     result = operation(key)
                     self._note_upstream_success()
                     return result
-                except AgnesContentPolicyError:
+                except (AgnesContentPolicyError, AgnesInvalidRequest):
                     raise
                 except AgnesUpstreamUnavailable as exc:
                     last_exc = exc
@@ -1481,7 +1487,7 @@ class AgnesClipProvider(ClipProvider):
         )
         logger.info(
             "agnes i2v submit (%s key): model=%s mode=%s seconds=%s size=%s "
-            "aspect_ratio=%s image=%s prompt_chars=%s",
+            "canvas_ratio=%s (follows first frame) image=%s prompt_chars=%s",
             api_key.label,
             self._model,
             _I2V_MODE,
@@ -1505,7 +1511,7 @@ class AgnesClipProvider(ClipProvider):
                 )
             except AgnesQuotaExceeded:
                 raise
-            except AgnesSourceUnavailable:
+            except (AgnesSourceUnavailable, AgnesInvalidRequest):
                 raise
             except RuntimeError as exc:
                 last_exc = exc

@@ -408,7 +408,7 @@ def test_build_i2v_payload_flash_keyframe() -> None:
     assert payload["mode"] == "keyframe"
     assert payload["seconds"] == "5"
     assert payload["size"] == "720P"
-    assert payload["aspect_ratio"] == "16:9"
+    assert "aspect_ratio" not in payload
     assert payload["first_frame"] == "https://example.com/a.png"
     assert payload["n"] == 1
     assert "image" not in payload
@@ -792,7 +792,7 @@ def test_agnes_clip_provider_submits_i2v_payload(tmp_path: Path) -> None:
     assert payload["mode"] == "keyframe"
     assert payload["seconds"] == "5"  # 5.3 四舍五入
     assert payload["size"] == "720P"
-    assert payload["aspect_ratio"] == "9:16"  # 720x1280 约分
+    assert "aspect_ratio" not in payload  # keyframe 画幅跟随首帧
     assert payload["first_frame"].startswith("data:image/png;base64,")
     assert "num_frames" not in payload
     assert "slow zoom" not in payload["prompt"].lower()
@@ -2301,3 +2301,25 @@ def test_existing_free_queue_cooldown_keeps_upstream_wait_budget():
     assert calls == ['primary', 'free']
     assert clock['now'] == 1120
     _upstream_reset()
+
+
+def test_i2v_invalid_request_is_not_retried_or_rotated() -> None:
+    from app.services.segment.clip.video_agnes import AgnesInvalidRequest
+    provider = AgnesClipProvider()
+    response = MagicMock()
+    response.status_code = 400
+    response.ok = False
+    response.json.return_value = {"code":"invalid_request", "message":"keyframe mode cannot set aspect_ratio", "data":{"param":"aspect_ratio"}}
+    keys = [AgnesApiKey("primary","test-one"), AgnesApiKey("free","test-two")]
+    with (
+        patch("app.services.segment.clip.video_agnes.agnes_api_keys",return_value=keys),
+        patch("app.services.segment.clip.video_agnes.requests.request",return_value=response) as request,
+        patch.object(provider,"_wait_for_upstream"),
+        patch.object(provider,"_pool_cooldown_left",return_value=0),
+        patch.object(provider,"_throttle_submit"),
+        patch("app.services.segment.clip.video_agnes.time.sleep") as sleep,
+        pytest.raises(AgnesInvalidRequest,match="aspect_ratio"),
+    ):
+        provider._with_api_key_fallback(lambda key:provider._request("POST","https://example.com/videos",label="submit",key_label=key.label))
+    assert request.call_count == 1
+    sleep.assert_not_called()
