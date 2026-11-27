@@ -187,6 +187,7 @@ def process_candidate(
     resolution_cache: dict[str, Any] | None = None,
     allow_collection: bool = False,
     clip_transcript: dict[str, Any] | None = None,
+    require_subtitles: bool = False,
 ) -> dict[str, Any]:
     """单条 BV：H0b → H0c → H2 → H3 → H3a → H3b → H4a → H4。
 
@@ -279,6 +280,7 @@ def process_candidate(
                 candidate.source_id,
                 config=cfg,
                 skip_existing=not force_transcript,
+                **({"require_subtitles": True} if require_subtitles else {}),
             )
             if tx.get("action") in {"ok", "skip"}:
                 transcript_path = Path(str(tx.get("transcript_path") or transcript_path))
@@ -411,11 +413,11 @@ def process_candidate(
                     and cfg.gold_story_asr_provider == "fun-asr" and not cfg.gold_story_transcript_cross_check
                     and isinstance(cross_check, dict)
                     and cross_check.get("reason") == "asr_primary_subtitle_check_not_requested"):
-                from app.services.gold_story.transcript.ocr import should_try_ocr
+                from app.services.gold_story.transcript.ocr import ocr_models_ready
 
                 video = cfg.gold_story_media_workspace / "downloads" / f"{candidate.source_id}.mp4"
-                if video.is_file() and should_try_ocr(video, config=cfg, workspace=cfg.gold_story_media_workspace):
-                    # 机读质量高不代表语义完整。只对已有字幕的 ASR 语义拒收补一次双路证据；
+                if video.is_file() and ocr_models_ready(cfg):
+                    # 机读质量高不代表语义完整。只对识别含混的 ASR 补一次真实字幕证据，避免几何漏检；
                     # 任务内启用双路，防止递归补救，不改正式配置，也不跳过来源裁决或审核。
                     recovery_cfg = copy.copy(cfg)
                     recovery_cfg.gold_story_transcript_cross_check = True
@@ -423,6 +425,7 @@ def process_candidate(
                     recovered = process_candidate(
                         candidate, config=recovery_cfg, overwrite_existing=overwrite_existing,
                         force_transcript=True, existing_row=existing_row, allow_collection=allow_collection,
+                        require_subtitles=True,
                     )
                     return {**recovered, "source_recovery": {"method": "subtitle_after_asr_rejection", "asr_rejection": str(exc)}}
             transcript_failure = str(exc)

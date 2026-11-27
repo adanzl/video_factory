@@ -913,3 +913,62 @@ def test_english_asr_stutter_and_sentence_boundaries_are_not_ocr_noise():
     row=tx._asr_primary_result({"text":" ".join(lines),"segments":[{"text":s}for s in lines]},"",40)
     assert row["quality_score"]>=0.55
     assert len(row["text"].splitlines())>=9
+
+
+@pytest.mark.parametrize("cross_check", [False, True])
+def test_semantic_recovery_forces_ocr_after_geometry_miss_without_second_asr(tmp_path, monkeypatch, cross_check):
+    from app.config import Config
+    from app.services.gold_story.transcript import transcript as tx
+    cfg = Config();cfg.gold_story_asr_provider = "fun-asr";cfg.gold_story_transcript_cross_check = cross_check
+    seen = []
+    def cloud(*a, **k):
+        seen.append("asr")
+        return {"text": _FUN_SPEECH, "segments": [], "engine": "aliyun-fun-asr", "model": "fun-asr"}
+    def captions(*a, **k):
+        seen.append("ocr")
+        return {"text": _FUN_SPEECH, "segments": [], "engine": "rapidocr", "source": "ocr", "quality_score": .9}
+    monkeypatch.setattr(tx.gs_aliyun, "transcribe_audio", cloud)
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "should_try_ocr", lambda *a, **k: pytest.fail("explicit recovery must not depend on geometry"))
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "transcribe_video_ocr_subprocess", captions)
+    result = tx._resolve_transcription(video_path=tmp_path/'v.mp4', audio_path=tmp_path/'a.wav', ref=parse_media_ref('BV1pA4m1378V'), cfg=cfg, workspace=tmp_path, prompt=None, duration_sec=44, require_subtitles=True)
+    assert sorted(seen) == ["asr", "ocr"]
+    assert {row["source"] for row in result["candidates"]} == {"asr", "ocr"}
+    assert result["cross_check"]["available"] is True
+
+
+def test_bilibili_forwards_explicit_subtitle_recovery(monkeypatch):
+    from app.services.gold_story.transcript import transcript as tx
+    seen = []
+    monkeypatch.setattr(tx, "transcribe_media", lambda *a, **k: seen.append(k) or {"action": "ok"})
+    tx.transcribe_bilibili('BV1pA4m1378V', require_subtitles=True)
+    assert seen[0]["require_subtitles"] is True
+
+
+
+def test_explicit_subtitle_recovery_reuses_media_and_replaces_asr_only_cache(tmp_path, monkeypatch):
+    import json
+    from app.config import Config
+    from app.services.gold_story.transcript import transcript as tx
+    from app.services.gold_story.transcript import detect
+    cfg = Config();cfg.gold_story_asr_provider = "fun-asr";cfg.gold_story_transcript_cross_check = False
+    cfg.gold_story_media_workspace = tmp_path/'media';cfg.gold_story_transcript_dir = tmp_path/'transcripts'
+    cfg.gold_story_transcript_dir.mkdir()
+    sid = 'BV1pA4m1378V';out = cfg.gold_story_transcript_dir/(sid+'.txt');out.write_text('旧ASR')
+    meta = cfg.gold_story_media_workspace/'metadata'/(sid+'.json');meta.parent.mkdir(parents=True)
+    old = {'source': 'asr', 'text': '旧ASR'}
+    meta.write_text(json.dumps({'transcript_path': str(out), 'asr_provider': 'fun-asr', 'download': {'title': '来源标题', 'duration': 44}, 'transcript_candidates': [old]}))
+    video = cfg.gold_story_media_workspace/'downloads'/(sid+'.mp4');video.parent.mkdir();video.write_bytes(b'existing media')
+    audio = tmp_path/'audio.wav';audio.write_bytes(b'existing audio')
+    monkeypatch.setattr(tx, 'download_media', lambda *a, **k: pytest.fail('must reuse existing media'))
+    monkeypatch.setattr(tx, 'extract_audio_wav', lambda *a, **k: audio)
+    monkeypatch.setattr(detect, 'probe_duration', lambda *a: 44)
+    seen = []
+    def resolve(**kwargs):
+        seen.append(kwargs)
+        return {'text': '完整字幕', 'segments': [], 'engine': 'rapidocr', 'model': 'local', 'source': 'ocr',
+                'cross_check': {'available': True, 'passed': False}, 'candidates': [old, {'source': 'ocr', 'text': '完整字幕'}]}
+    monkeypatch.setattr(tx, '_resolve_transcription', resolve)
+    result = tx.transcribe_bilibili(sid, config=cfg, skip_existing=True, require_subtitles=True)
+    assert result['action'] == 'ok' and len(seen) == 1 and seen[0]['require_subtitles'] is True
+    assert out.read_text().strip() == '完整字幕'
+    assert {row['source'] for row in json.loads(meta.read_text())['transcript_candidates']} == {'asr', 'ocr'}

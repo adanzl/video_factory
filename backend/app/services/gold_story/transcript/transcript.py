@@ -124,8 +124,9 @@ def _resolve_transcription(
     prompt: str | None,
     title: str = "",
     duration_sec: float | None = None,
+    require_subtitles: bool = False,
 ) -> dict[str, Any]:
-    """Fun-ASR 主路；低机读质量或要求双路时才运行字幕 OCR。"""
+    """Fun-ASR 主路；低质量或语义恢复时补字幕 OCR。"""
     candidates: list[dict[str, Any]] = []
     ocr_result: dict[str, Any] | None = None
     asr_result: dict[str, Any] | None = None
@@ -139,14 +140,14 @@ def _resolve_transcription(
         try:
             asr_result = _asr_primary_result(gs_aliyun.transcribe_audio(audio_path, cfg), title, float(duration_sec or 0))
             candidates.append(asr_result)
-            if asr_result["quality_score"] >= cfg.gold_story_ocr_quality_min:
+            if asr_result["quality_score"] >= cfg.gold_story_ocr_quality_min and not require_subtitles:
                 logger.info("gold_story Fun-ASR primary accepted bvid=%s quality=%.3f OCR=not_required", ref.source_id, asr_result["quality_score"])
                 return _asr_only_transcription(asr_result, cfg)
         except gs_aliyun.NoSpeechError as exc:
             no_speech_error = exc
             asr_failure = {"error": str(exc), "provider": "fun-asr"}
 
-    try_ocr = gs_subtitle_ocr.should_try_ocr(video_path, config=cfg, workspace=workspace)
+    try_ocr = require_subtitles or gs_subtitle_ocr.should_try_ocr(video_path, config=cfg, workspace=workspace)
     if try_ocr:
         try:
             ocr_result = gs_subtitle_ocr.transcribe_video_ocr_subprocess(
@@ -408,9 +409,11 @@ def transcribe_media(
     config: Config | None = None,
     skip_existing: bool = True,
     prompt: str | None = None,
+    require_subtitles: bool = False,
 ) -> dict[str, Any]:
     """下载 + 转写单条，输出 `{source_id}.txt`。"""
     cfg = config or Config()
+    skip_existing = skip_existing and not require_subtitles
     ref = parse_media_ref(source, platform=platform)
     out_path = output or _transcript_path(cfg, ref)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -483,6 +486,7 @@ def transcribe_media(
         prompt=prompt,
         title=str(downloaded.metadata.get("title") or ""),
         duration_sec=duration_sec,
+        **({"require_subtitles": True} if require_subtitles else {}),
     )
     out_path.write_text(transcription["text"] + "\n", encoding="utf-8")
 
@@ -571,6 +575,7 @@ def transcribe_bilibili(
     output: Path | None = None,
     config: Config | None = None,
     skip_existing: bool = True,
+    require_subtitles: bool = False,
 ) -> dict[str, Any]:
     return transcribe_media(
         source,
@@ -578,6 +583,7 @@ def transcribe_bilibili(
         output=output,
         config=config,
         skip_existing=skip_existing,
+        **({"require_subtitles": True} if require_subtitles else {}),
     )
 
 

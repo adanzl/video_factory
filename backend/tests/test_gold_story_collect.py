@@ -2004,7 +2004,7 @@ def test_collect_asr_quality_version_change_invokes_cached_migration(tmp_path,mo
     assert result["reason"]=="source_unusable:no_speech"
 
 
-@pytest.mark.parametrize("mode", ["recovered", "still_uncertain", "no_subtitles", "ocr_disabled", "dual_already", "protocol_error", "skip_transcript", "no_event"])
+@pytest.mark.parametrize("mode", ["recovered", "still_uncertain", "models_missing", "ocr_disabled", "dual_already", "protocol_error", "skip_transcript", "no_event"])
 def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tmp_path, monkeypatch, mode):
     import json
     from app.config import Config
@@ -2034,12 +2034,13 @@ def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tm
     video.parent.mkdir();video.write_bytes(b"existing media")
     candidate = VideoCandidate(source="bili", source_id=sid, url="", title="姐弟买奶茶", description="", view_count=200000, reply_count=100, keyword="姐弟")
     monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *_a: None)
-    monkeypatch.setattr(ocr, "should_try_ocr", lambda *_a, **_k: mode != "no_subtitles")
+    monkeypatch.setattr(ocr, "ocr_models_ready", lambda *_a, **_k: mode != "models_missing")
     transcribed = []
     def transcribe(*_a, **kwargs):
         transcribed.append(kwargs)
         assert kwargs["config"].gold_story_transcript_cross_check is True
         assert kwargs["skip_existing"] is False
+        assert kwargs["require_subtitles"] is True
         tx.write_text("完整字幕")
         return {"action": "ok", "transcript_path": str(tx), "cross_check": {"available": True, "passed": True}}
     monkeypatch.setattr(p, "transcribe_bilibili", transcribe)

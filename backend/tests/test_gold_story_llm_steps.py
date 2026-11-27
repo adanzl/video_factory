@@ -354,8 +354,11 @@ def test_trim_exhaustion_does_not_return_unverified_text(monkeypatch, failure):
             return {"faithful": False, "complete": True, "reason": "承诺被改成已经完成"}
         return {"story_raw": "字" * (500 if failure == "length" else 200)}
     monkeypatch.setattr(llm_steps, "_chat_json", chat)
-    with pytest.raises(llm_steps.ModelOutputError, match="exhausted"):
+    error = llm_steps.ModelOutputError if failure == "length" else llm_steps.SourceRejected
+    with pytest.raises(error, match="exhausted" if failure == "length" else "faithful_summary_unavailable") as caught:
         llm_steps.trim_story_raw("原" * 700)
+    if failure == "length":
+        assert caught.value.retryable is False
     assert len(calls) == (3 if failure == "length" else 6)
 
 
@@ -1715,3 +1718,16 @@ def test_uncertainty_review_cannot_attach_source_not_in_original(monkeypatch):
     with pytest.raises(llm_steps.ModelOutputError, match="invalid evidence"):
         llm_steps._review_uncertain_lines("实际原文", rows)
     assert rows[0]["status"] == "vague"
+
+
+@pytest.mark.parametrize("failure", ["timeout", "protocol"])
+def test_trim_service_and_protocol_faults_remain_execution_errors(monkeypatch, failure):
+    def chat(system, user):
+        if "摘要压缩事实审核员" not in system:
+            return {"story_raw": "字" * 200}
+        if failure == "timeout":
+            raise TimeoutError("upstream unavailable")
+        return {"faithful": "false", "complete": True, "reason": "wrong JSON type"}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    with pytest.raises(TimeoutError if failure == "timeout" else llm_steps.ModelOutputError):
+        llm_steps.trim_story_raw("原" * 700)

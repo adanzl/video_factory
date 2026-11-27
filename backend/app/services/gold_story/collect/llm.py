@@ -2100,6 +2100,7 @@ def trim_story_raw(story_raw: str, *, max_chars: int = 380) -> str:
     if len(text) > 12000:
         raise ModelOutputError("trim_story_raw input_budget_exceeded")
     feedback = ""
+    audited_attempts = 0
     for _ in range(3):
         user = _TRIM_STORY_RAW_USER.format(story_raw=text, max_chars=max_chars)
         if feedback:
@@ -2125,8 +2126,13 @@ def trim_story_raw(story_raw: str, *, max_chars: int = 380) -> str:
         reason = _response_reason(audit, "reason", "trim audit")
         if faithful and complete:
             return trimmed
+        audited_attempts += 1
         feedback = "上轮压缩的事实审核未通过：" + reason
-    raise ModelOutputError("trim_story_raw exhausted: " + feedback)
+    if audited_attempts == 3:
+        raise SourceRejected("H2 faithful_summary_unavailable: 三次长度合格的摘要均未通过事实审核，需保留原稿整理；" + feedback)
+    error = ModelOutputError("trim_story_raw exhausted: " + feedback)
+    error.retryable = False  # 已做三次局部纠正，不再重跑完整采集来碰长度。
+    raise error
 
 
 def _audit_story_fit_once(
