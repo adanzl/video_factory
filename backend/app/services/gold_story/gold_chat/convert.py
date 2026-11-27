@@ -2185,6 +2185,7 @@ def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | Non
     payload = row.get("payload") or {}
     history = (payload.get("gold_chat_last_timing") or {}).get("attempts") or []
     protected_lines: set[int] = set()
+    restored = False
     for attempt in reversed(history):
         if not isinstance(attempt, dict):
             continue
@@ -2200,12 +2201,17 @@ def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | Non
         if not all(not _perbeat_check({**revised["gold_source_line_plan"][i-1],"source_plan":True},item["line"],[])
                    for i,item in enumerate(revised["dialogue"],1)):
             continue
+        if restored:
+            protected_lines.update(i for i in attempt.get("changed_lines") or []
+                                   if type(i) is int and 1 <= i <= len(candidate["dialogue"])
+                                   and candidate["dialogue"][i-1] == revised["dialogue"][i-1])
+            continue
         candidate = deepcopy(revised)
+        restored = True
         protected_lines = {i for i in attempt.get("changed_lines") or []
                            if type(i) is int and 1 <= i <= len(candidate["dialogue"])}
         logger.info("[GOLD_CHAT] recover revised source candidate id=%s chars=%s", row.get("id"), dialogue_total_chars(candidate))
         candidate["fill_failures"] = [(0,"全文", "正文总字数须≥" + str(gold_chat_effective_min_chars(candidate["dialogue"])))]
-        break
     failures = candidate.get("fill_failures") or []
     current_shape_ok = all(not _perbeat_check(
         {**candidate["gold_source_line_plan"][i-1], "source_plan": True}, item["line"], [])

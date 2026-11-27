@@ -844,3 +844,54 @@ def test_cloud_no_words_failure_is_no_speech_without_resubmission(tmp_path, monk
         aliyun.transcribe_audio(audio, cfg)
     assert len(calls) == (0 if cached else 1)
     assert json.loads(cache.read_text())["task_id"] == "no-words"
+
+
+@pytest.mark.parametrize("recover", [True, False])
+def test_download_refreshes_transient_bili_url_and_preserves_tracks(tmp_path, monkeypatch, recover):
+    from types import SimpleNamespace
+    from app.services.gold_story.transcript import download as d
+    ref=d.parse_media_ref("BV1rnsS6uEq2")
+    folder=tmp_path/"downloads";folder.mkdir()
+    track=folder/(ref.source_id+".f100029.mp4");track.write_bytes(b"video-track")
+    partial=folder/(ref.source_id+".f30280.m4a.part");partial.write_bytes(b"audio-part")
+    calls=[]
+    def run(cmd,**kwargs):
+        calls.append(cmd)
+        assert track.read_bytes()==b"video-track" and partial.read_bytes()==b"audio-part"
+        if len(calls)==1 or not recover:
+            return 1,"","Connection refused"
+        (folder/(ref.source_id+".mp4")).write_bytes(b"merged")
+        (folder/(ref.source_id+".info.json")).write_text('{"duration":30}')
+        return 0,"",""
+    monkeypatch.setattr(d,"run_subprocess_cmd",run)
+    cfg=SimpleNamespace(gold_story_media_workspace=tmp_path,gold_story_use_proxy=False)
+    if recover:
+        result=d._download_with_ytdlp(ref,cfg,cookie_path=None)
+        assert result.video_path.name==ref.source_id+".mp4"
+    else:
+        with pytest.raises(ConnectionError):d._download_with_ytdlp(ref,cfg,cookie_path=None)
+    assert len(calls)==2
+    assert "url!*=mcdn.bilivideo" in calls[1][calls[1].index("-f")+1]
+
+
+def test_download_permanent_error_does_not_retry(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.services.gold_story.transcript import download as d
+    calls=[]
+    def run(cmd,**kwargs):calls.append(cmd);return 1,"","HTTP Error 403: Forbidden"
+    monkeypatch.setattr(d,"run_subprocess_cmd",run)
+    cfg=SimpleNamespace(gold_story_media_workspace=tmp_path,gold_story_use_proxy=False)
+    with pytest.raises(RuntimeError):
+        d._download_with_ytdlp(d.parse_media_ref("BV1rnsS6uEq2"),cfg,cookie_path=None)
+    assert len(calls)==1
+
+
+def test_backup_cdn_uses_only_supplied_vendor_urls_without_mutating_input():
+    from app.services.gold_story.transcript.ytdlp_fallback import prefer_backup_cdn
+    url="https://xy.mcdn.bilivideo.cn/audio.m4s?token=original"
+    backup="https://upos.bilivideo.com/audio.m4s?token=backup"
+    source={"dash":{"audio":[{"baseUrl":url,"backupUrl":["https://evil.example/a",backup]}]}}
+    out=prefer_backup_cdn(source)
+    assert out["dash"]["audio"][0]["baseUrl"]==backup
+    assert source["dash"]["audio"][0]["baseUrl"]==url
+    assert prefer_backup_cdn({"url":url,"backup_url":[]})["url"]==url

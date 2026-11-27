@@ -6866,7 +6866,8 @@ def test_source_near_miss_can_only_clarify_existing_planned_addressee(monkeypatc
         assert out is None
 
 
-def test_source_length_recovery_does_not_reexpand_previously_repaired_lines(monkeypatch):
+@pytest.mark.parametrize("later_revision", [False, True])
+def test_source_length_recovery_does_not_reexpand_previously_repaired_lines(monkeypatch, later_revision):
     from copy import deepcopy
     from app.services.gold_story.gold_chat import status
     rows=[{"speaker":"灿灿" if i%2 else "昭昭","line":"原"*17+"。"} for i in range(1,13)]
@@ -6875,6 +6876,9 @@ def test_source_length_recovery_does_not_reexpand_previously_repaired_lines(monk
     revised={"gold_source_grounded":True,"source_raw":"固定原文","gold_beat_chain":[{"speaker":"灿灿","intent":"问原事"}],"dialogue":rows,"gold_source_line_plan":plan}
     failed=deepcopy(revised);failed["dialogue"][0]["line"]="原"*26+"。";failed["fill_failures"]=[[1,"坏句","缺少关键来源事实"]]
     row={"payload":{"gold_chat_last_timing":{"attempts":[{"stage":"revise","status":"candidate","changed_lines":[7,12],"candidate":revised}]}}}
+    if later_revision:
+        row["payload"]["gold_chat_last_timing"]["attempts"].append(
+            {"stage":"revise","status":"candidate","changed_lines":[3,11],"candidate":deepcopy(revised)})
     monkeypatch.setattr(status,"gold_chat_recovery",lambda r:{"revision":"bound","candidate":failed})
     calls=[]
     def repair(chat,exc,**kwargs):

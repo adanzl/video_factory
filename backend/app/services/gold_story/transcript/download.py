@@ -202,6 +202,10 @@ def _download_with_ytdlp(
         "mp4",
         "--no-playlist",
         "--no-progress",
+        "--retries",
+        "2",
+        "--socket-timeout",
+        "15",
         "--no-warnings",
         "--write-info-json",
         "-o",
@@ -218,15 +222,24 @@ def _download_with_ytdlp(
         cmd.extend(["--proxy", ""])
     cmd.append(ref.url)
 
-    # 清理同 stem 旧产物，避免读到过期 info.json
-    for old in downloads_dir.glob(f"{ref.source_id}.*"):
-        try:
-            old.unlink()
-        except OSError:
-            pass
+    # 只刷新元数据；保留完整分轨和 .part，yt-dlp 可复用/续传。
+    for old in downloads_dir.glob(f"{ref.source_id}*.info.json"):
+        old.unlink(missing_ok=True)
 
     code, stdout, stderr = run_subprocess_cmd(cmd, timeout=900.0, check=False)
     output = f"{stdout}\n{stderr}"
+    if code != 0 and ref.source == "bili" and _transient_download_failure(output):
+        # 刷新播放地址，并优先绕过失败的 P2P mcdn；仅重取一次。
+        retry_cmd = list(cmd)
+        runner = ("import sys;sys.path.insert(0," + repr(str(Path(__file__).resolve().parents[4]))
+                  + ");from app.services.gold_story.transcript.ytdlp_fallback import main;main()")
+        retry_cmd[1:3] = ["-c", runner]
+        retry_cmd[retry_cmd.index("-f") + 1] = (
+            "bv*[url!*=mcdn.bilivideo]+ba[url!*=mcdn.bilivideo]/"
+            "b[url!*=mcdn.bilivideo]/bv*+ba/b"
+        )
+        code, stdout, stderr = run_subprocess_cmd(retry_cmd, timeout=900.0, check=False)
+        output = f"{stdout}\n{stderr}"
     filter_note = f" (yt-dlp: {output.strip()[:200]})" if output.strip() else ""
 
     video_path = _resolve_downloaded_video(downloads_dir, ref.source_id)
@@ -236,6 +249,8 @@ def _download_with_ytdlp(
                 f"{ref.source_id} skipped by yt-dlp: duration > {max_duration_sec}s"
             )
         detail = output.strip() or f"exit {code}"
+        if _transient_download_failure(output):
+            raise ConnectionError(f"media download temporarily unavailable: {detail}")
         raise RuntimeError(f"command failed: {detail}")
     if not video_path.exists():
         # 带时长过滤时，yt-dlp 命中过滤是「正常退出 + 不产出文件」；
@@ -270,6 +285,15 @@ def _download_with_ytdlp(
         "downloaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     return DownloadResult(ref=ref, video_path=video_path, metadata=metadata)
+
+
+def _transient_download_failure(output: str) -> bool:
+    text = output.lower()
+    return any(marker in text for marker in (
+        "connection reset", "connection refused", "connection aborted", "timed out",
+        "temporary failure in name resolution", "http error 429", "http error 500",
+        "http error 502", "http error 503", "http error 504",
+    ))
 
 
 def _cleanup_downloads(downloads_dir: Path, source_id: str) -> None:
