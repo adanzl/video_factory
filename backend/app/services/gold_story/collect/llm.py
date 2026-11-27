@@ -190,7 +190,8 @@ _H0C_USER = """视频标题（仅供理解主题，不能作为对白或身份�
   不确定是否杂质时标 vague，不得为了通过删掉可能的关键对白，也不得虚构画面位置来证明它是水印。
   局部不可恢复时保留可确定部分，碎片处写 [听不清]、status 写 vague。禁止把乱码改编成通顺对白。
 - 可合并原文连续碎句、去掉相邻重复识别的同一短语，但 source_quote 必须包含对应完整原文。
-- lines 至少 2 条；repair_confidence 表示原文断句和语义恢复把握，不因 speaker=未知而降低分数。
+- lines 按实际来源整理，不足两条不得凑行；无可恢复内容时返回空数组并在 repair_notes 引用原文说明。
+- repair_confidence 表示原文断句和语义恢复把握，不因 speaker=未知而降低分数。
   repair_confidence<0.35 视为失败；text 不重复 speaker 前缀。
 - vague 表示事实仍不确定，不能仅为通过检查改成 ok；完整故事阶段不会使用 vague 行。
 - 本轮只整理，不选故事。按原文顺序保留全部有效对白和旁白结果，不因为没有笑点或不适合儿童而删行。
@@ -1028,9 +1029,13 @@ def repair_transcript(
         user += ("\n【上次校验失败】\n" + feedback[:2000]
                  + "\n重新对照完整原文整理，不得为通过校验编造对白；选段由后续独立步骤完成。")
     data = _chat_json(_H0C_SYSTEM, user)
-    lines = data.get("lines") or []
-    if not isinstance(lines, list) or len(lines) < 2:
+    lines = data.get("lines")
+    if not isinstance(lines, list):
         raise ModelOutputError("LLM H0c lines must have at least 2 entries")
+    if not lines:
+        _response_score(data, "repair_confidence", "H0c")
+        notes = _response_reason(data, "repair_notes", "H0c")
+        raise SourceRejected("H0c source_unusable: no recoverable source lines: " + notes)
     cleaned: list[dict[str, str]] = []
     unusable_lines = 0
     source_cursor = 0
@@ -1074,7 +1079,7 @@ def repair_transcript(
                 {"speaker": speaker, "text": text, "status": status, "source_quote": quote}
             )
     if len(cleaned) < 2:
-        raise ModelOutputError("LLM H0c cleaned lines too short")
+        raise SourceRejected("H0c source_unusable: fewer than two source lines")
     if all(row["text"] == UNINTELLIGIBLE_MARKER for row in cleaned):
         raise SourceRejected("H0c no usable transcript lines")
     confidence = _response_score(data, "repair_confidence", "H0c")
@@ -1115,10 +1120,10 @@ def repair_transcript(
         selected = [cleaned[i - 1] for i in indices]
         uncertain = [row["source_quote"] for row in selected if row["status"] != "ok"]
         if uncertain:
-            raise ModelOutputError("H0c source_unusable: scene contains uncertain lines: "
+            raise SourceRejected("H0c source_unusable: scene contains uncertain lines: "
                                    + json.dumps(uncertain, ensure_ascii=False)[:1200])
         if len(selected) < 2 or any(UNINTELLIGIBLE_MARKER in row["text"] for row in selected):
-            raise ModelOutputError("H0c source_unusable: scene contains unintelligible lines")
+            raise SourceRejected("H0c source_unusable: scene contains unintelligible lines")
         cleaned = selected
     return {
         "lines": cleaned,

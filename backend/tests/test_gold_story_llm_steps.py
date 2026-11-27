@@ -1097,7 +1097,7 @@ def test_complete_scene_cannot_admit_vague_without_marker(monkeypatch, text):
                                  'reason': '内容仍不能确定', 'evidence_quote': text}]}
         return next(answers)
     monkeypatch.setattr(llm_steps, '_chat_json', chat)
-    with pytest.raises(llm_steps.ModelOutputError, match='uncertain lines') as exc:
+    with pytest.raises(llm_steps.SourceRejected, match='uncertain lines') as exc:
         llm_steps.repair_transcript(title='', transcript='提问\n'+text+'\n回答', require_complete_scene=True)
     assert text in str(exc.value)
 
@@ -1556,3 +1556,11 @@ def test_extract_story_uses_audit_minimum_in_both_prompts(monkeypatch):
     assert '145–400' in captured['system']
     assert '145–400' in captured['user']
     assert '不补场景、动作或心理凑字' in captured['user']
+
+
+@pytest.mark.parametrize("lines", [[], [{"speaker": "未知", "text": "比赛", "source_quote": "比赛", "status": "ok"}]])
+def test_h0c_insufficient_source_is_not_retryable_format_error(monkeypatch, lines):
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **k: {
+        "lines": lines, "repair_confidence": .5, "repair_notes": "原文只有比赛，未有完整问答"})
+    with pytest.raises(llm_steps.SourceRejected, match="source_unusable"):
+        llm_steps.repair_transcript(title="", transcript="比赛", require_complete_scene=True)

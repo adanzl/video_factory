@@ -1914,3 +1914,36 @@ def test_pipeline_does_not_count_score_rejection_as_success(monkeypatch):
     assert result["reason"] == "auto_score_below_threshold"
     assert result["audit_pass"] is False
     assert not p._stops_collection(result)
+
+
+@pytest.mark.parametrize("signals,expected", [
+    ({"source_kind": "compilation"}, "metadata_source_kind:compilation"),
+    ({"child_dialogue": "no"}, "metadata_no_child_dialogue"),
+    ({"single_event": "no"}, "metadata_multiple_events"),
+    ({"source_kind": "unknown", "child_dialogue": "unknown"}, ""),
+])
+def test_automatic_metadata_gate_runs_before_transcription(monkeypatch, signals, expected):
+    from app.services.gold_story.collect import pipeline as p, search
+    from dataclasses import replace
+    c = search.VideoCandidate(source="bili", source_id="BVmeta", url="", title="萌娃日常",
+        description="", view_count=1, reply_count=1, keyword="", selection_signals=signals)
+    assert search.automatic_candidate_reject_reason(c) == expected
+    if expected:
+        monkeypatch.setattr(p, "_existing_source", lambda *a: False)
+        monkeypatch.setattr(p, "transcribe_bilibili", lambda *a, **k: pytest.fail("should not transcribe"))
+        assert p.process_candidate(c)["reason"] == expected
+        assert search.automatic_candidate_reject_reason(replace(c, selection_signals={})) == ""
+
+
+def test_queue_rebuild_preserves_screening_only_for_same_title(monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    monkeypatch.setattr(p, 'fetch_video_meta', lambda *a, **k: {'title': '合集', 'aid': 1})
+    monkeypatch.setattr(p, 'fetch_top_replies', lambda *a, **k: [])
+    monkeypatch.setattr(p, '_bili_http', lambda *a: None)
+    monkeypatch.setattr(p, 'compute_audience_funny_metrics', lambda **k: None)
+    monkeypatch.setattr(p, 'metrics_to_payload', lambda *a: {})
+    row = {'payload': {'bili_title': '合集', 'candidate_screening': {'source_kind': 'compilation'}}}
+    assert p._build_candidate_from_bvid('BVmeta', config=Config(), existing_row=row).selection_signals == {'source_kind': 'compilation'}
+    row['payload']['bili_title'] = '旧标题'
+    assert p._build_candidate_from_bvid('BVmeta', config=Config(), existing_row=row).selection_signals == {}

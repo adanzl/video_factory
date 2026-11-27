@@ -98,6 +98,19 @@ def candidate_priority(candidate: VideoCandidate) -> tuple[int, int, int, int, f
             short_event, funny, engagement_norm(candidate.view_count, candidate.reply_count))
 
 
+def automatic_candidate_reject_reason(candidate: VideoCandidate) -> str:
+    """自动补采只接收单事件候选；未知保留，手动合集另走选段。"""
+    signals = candidate.selection_signals or {}
+    kind = signals.get("source_kind")
+    if kind in {"compilation", "music", "explanation"}:
+        return "metadata_source_kind:" + str(kind)
+    if signals.get("child_dialogue") == "no":
+        return "metadata_no_child_dialogue"
+    if signals.get("single_event") == "no":
+        return "metadata_multiple_events"
+    return ""
+
+
 def rank_candidates(candidates: list[VideoCandidate]) -> list[VideoCandidate]:
     """元数据只能提供选材优先级；所有候选保留，未知信息不得当成事实。"""
     from app.services.gold_story.collect import llm
@@ -514,7 +527,7 @@ def collect_candidates(
     # 排序完成（含保守未知排序）后推进；站外获取故障时保留位置，下次补采。
     if advance_cursor and not search_failed and candidate_failure is None:
         repo_gold_story.search_cursor(cursor_key, advance_from=cursor)
-    selected = ranked[:cap]
+    selected = [row for row in ranked if not automatic_candidate_reject_reason(row)][:cap]
     logger.info("gold_story candidate ranking pool=%s selected=%s", len(results), len(selected))
     return selected
 

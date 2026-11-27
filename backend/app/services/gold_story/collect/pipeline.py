@@ -22,6 +22,7 @@ from app.services.gold_story.collect.funny import (
 )
 from app.services.gold_story.collect.search import (
     VideoCandidate,
+    automatic_candidate_reject_reason,
     _bili_http,
     collect_candidates,
     engagement_norm,
@@ -209,6 +210,10 @@ def process_candidate(
 
     if dry_run:
         return {**base, "action": "dry_run"}
+
+    metadata_reason = automatic_candidate_reject_reason(candidate)
+    if metadata_reason and not allow_collection and clip_transcript is None:
+        return {**base, "action": "reject", "stage": "H1", "reason": metadata_reason}
 
     # H1 标题门控：孕产/分娩、育儿课、游戏 IP 这类题材，标题就能判死。
     # 队列里早已入队（或手工重导）的 BV 也走这里，避免继续白下载+转写。
@@ -703,6 +708,8 @@ def _build_candidate_from_bvid(
         cid=int(meta.get("cid") or 0),
         funny_metrics=metrics_to_payload(funny),
         duration_sec=int(meta.get("duration") or 0),
+        selection_signals=((existing_row or {}).get("payload") or {}).get("candidate_screening", {})
+        if str(meta.get("title") or "") == str(((existing_row or {}).get("payload") or {}).get("bili_title") or "") else {},
     )
 
 
