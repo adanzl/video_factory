@@ -4639,3 +4639,12 @@ def test_source_question_chain_uses_bound_source_stages_not_keyword_count():
     assert collect_n_humor_issues(texts,story=story)==[]
     plan[2]["speaker"]="妈妈"
     assert source_question_chain_stages(story)==()
+
+
+def test_source_question_clause_can_be_followed_by_spoken_statement():
+    from app.services.daily_story.story_types.n.validate import source_question_chain_stages
+    texts=["你怎么啦？我就是问问。","有点不开心。","哪里不一样呀？我想听听。","一个好看，一个好笑。","那我呢？","你有点好笑。"]
+    rows=[{"speaker":"灿灿" if i%2==0 else "昭昭","line":t} for i,t in enumerate(texts)]
+    plan=[{"line":i,"role":"content","speaker":r["speaker"],"source_seed_ids":[i],"intent":r["line"]} for i,r in enumerate(rows,1)]
+    story={"source_raw":"".join(texts),"gold_source_grounded":True,"dialogue":rows,"gold_source_line_plan":plan}
+    assert source_question_chain_stages(story)==(1,3,4,6)

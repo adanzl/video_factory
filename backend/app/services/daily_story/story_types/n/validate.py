@@ -180,8 +180,8 @@ def source_question_chain_stages(story: dict) -> tuple[int, ...]:
     for question, answer in zip(content, content[1:]):
         q, a = question["line"], answer["line"]
         if (question.get("speaker") != answer.get("speaker")
-                and re.search(r"[？?]\s*$", story["dialogue"][q-1]["line"])
-                and not re.search(r"[？?]\s*$", story["dialogue"][a-1]["line"])):
+                and re.search(r"[？?]", story["dialogue"][q-1]["line"])
+                and not re.search(r"[？?]", story["dialogue"][a-1]["line"])):
             pairs.append((q, a))
     if not pairs:
         return ()
