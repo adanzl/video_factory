@@ -348,6 +348,9 @@ def test_trim_retries_locally_and_never_uses_lossy_summary_as_source(monkeypatch
     assert "没有实际执行" in result
     assert len(prompts) == 3 and len(audits) == 2
     assert "433" in prompts[1] and "遗漏尚未执行" in prompts[2]
+    assert "本轮生成目标约304字" in prompts[0]
+    assert "长" * 433 in prompts[1] and "丢失结局" * 30 in prompts[2]
+    assert "不是事实来源" in prompts[1] and "关键回应和最终收束" in prompts[1]
 
 
 @pytest.mark.parametrize("failure", ["length", "facts"])

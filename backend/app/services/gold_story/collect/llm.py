@@ -2246,7 +2246,8 @@ def trim_story_raw(story_raw: str, *, max_chars: int = 380, min_chars: int = 80)
         raise ModelOutputError("trim_story_raw input_budget_exceeded")
     feedback = ""
     feedback_notes: list[str] = []
-    target_chars = max_chars
+    target_chars = max(min_chars, int(max_chars * 0.8))
+    previous_draft = ""
     audited_attempts = 0
     last_was_audited = False
     for _ in range(3):
@@ -2254,12 +2255,15 @@ def trim_story_raw(story_raw: str, *, max_chars: int = 380, min_chars: int = 80)
         user = _TRIM_STORY_RAW_USER.format(story_raw=text, max_chars=max_chars, min_chars=min_chars)
         if feedback_notes:
             user += "\n【前轮未通过，重新从完整原摘要精简，兼顾全部反馈】\n" + "\n".join(feedback_notes)
-            user += f"\n本轮生成目标约{target_chars}字，硬上限仍是{max_chars + 40}字；用紧凑叙述合并同义重复，不抄成长对白，不省略已有独立事实。"
+            user += "\n【待修改草稿；不是事实来源，遗漏或错误以完整原摘要纠正】\n" + previous_draft[:12000]
+        user += f"\n本轮生成目标约{target_chars}字，硬上限仍是{max_chars + 40}字；用紧凑叙述合并同义重复，不抄成长对白。"
+        user += "可删除重复语言和不影响事件含义的背景，须保留人物与行为归属、否定、关键数量、因果、关键回应和最终收束。"
         data = _chat_json(_TRIM_STORY_RAW_SYSTEM, user)
         raw = data.get("story_raw")
         if not isinstance(raw, str):
             raise ModelOutputError("trim_story_raw missing text")
         trimmed = raw.strip()
+        previous_draft = trimmed
         if not min_chars <= len(trimmed) <= max_chars + 40:
             feedback = f"实际字符数={len(trimmed)}（含标点），要求{min_chars}–{max_chars}字符；保留人物、否定、数字、因果及收束，不截句。"
             feedback_notes.append(feedback)
