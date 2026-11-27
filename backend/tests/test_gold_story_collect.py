@@ -2002,3 +2002,77 @@ def test_collect_asr_quality_version_change_invokes_cached_migration(tmp_path,mo
     result=p.process_candidate(candidate,config=cfg,existing_row={"id":1,"payload":{}},overwrite_existing=True)
     assert len(calls)==1 and calls[0]["skip_existing"] is True
     assert result["reason"]=="source_unusable:no_speech"
+
+
+@pytest.mark.parametrize("mode", ["recovered", "still_uncertain", "no_subtitles", "ocr_disabled", "dual_already", "protocol_error", "skip_transcript", "no_event"])
+def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tmp_path, monkeypatch, mode):
+    import json
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    from app.services.gold_story.transcript import ocr
+    from app.services.gold_story.transcript.aliyun import TEXT_FORMAT_VERSION
+    from app.services.gold_story.transcript.merge import ASR_QUALITY_VERSION
+
+    cfg = Config()
+    cfg.gold_story_asr_provider = "fun-asr"
+    cfg.gold_story_transcript_cross_check = mode == "dual_already"
+    cfg.gold_story_ocr_enabled = mode != "ocr_disabled"
+    cfg.gold_story_transcript_repair = True
+    cfg.gold_story_transcript_dir = tmp_path / "transcripts"
+    cfg.gold_story_media_workspace = tmp_path / "media"
+    cfg.gold_story_transcript_dir.mkdir()
+    sid = "BV1pA4m1378V"
+    tx = cfg.gold_story_transcript_dir / f"{sid}.txt"
+    tx.write_text("含混语音")
+    meta = cfg.gold_story_media_workspace / "metadata"
+    meta.mkdir(parents=True)
+    cross = {"available": False, "reason": "asr_primary_subtitle_check_not_requested"}
+    (meta / f"{sid}.json").write_text(json.dumps({"transcript_path": str(tx), "cross_check": cross,
+        "asr_provider": "fun-asr", "asr_text_format": TEXT_FORMAT_VERSION, "asr_quality_version": ASR_QUALITY_VERSION}))
+    video = cfg.gold_story_media_workspace / "downloads" / f"{sid}.mp4"
+    video.parent.mkdir();video.write_bytes(b"existing media")
+    candidate = VideoCandidate(source="bili", source_id=sid, url="", title="姐弟买奶茶", description="", view_count=200000, reply_count=100, keyword="姐弟")
+    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *_a: None)
+    monkeypatch.setattr(ocr, "should_try_ocr", lambda *_a, **_k: mode != "no_subtitles")
+    transcribed = []
+    def transcribe(*_a, **kwargs):
+        transcribed.append(kwargs)
+        assert kwargs["config"].gold_story_transcript_cross_check is True
+        assert kwargs["skip_existing"] is False
+        tx.write_text("完整字幕")
+        return {"action": "ok", "transcript_path": str(tx), "cross_check": {"available": True, "passed": True}}
+    monkeypatch.setattr(p, "transcribe_bilibili", transcribe)
+    repaired = []
+    def repair(**kwargs):
+        repaired.append(kwargs["transcript"])
+        if mode == "protocol_error":
+            raise p.llm_steps.ModelOutputError("invalid protocol")
+        if mode == "no_event":
+            raise p.llm_steps.SourceRejected("H0c source_unusable: no complete source scene")
+        if kwargs["transcript"] == "含混语音" or mode == "still_uncertain":
+            raise p.llm_steps.SourceRejected("H0c source_unusable: scene contains uncertain lines")
+        return {"lines": [{"speaker": "昭昭", "text": "完整字幕"}], "repair_confidence": .9}
+    monkeypatch.setattr(p.llm_steps, "repair_transcript", repair)
+    audited = []
+    def audit(**kwargs):
+        audited.append(kwargs)
+        return {"faithful": True, "event_complete": True}
+    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", audit)
+    extracted = []
+    def extract(**kwargs):
+        extracted.append(kwargs)
+        raise p.llm_steps.SourceRejected("H2 not suitable")
+    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
+    result = p.process_candidate(candidate, config=cfg, existing_row={"id": 1, "payload": {}}, overwrite_existing=True, skip_transcript=mode == "skip_transcript")
+    recovery = mode in {"recovered", "still_uncertain"}
+    assert len(transcribed) == int(recovery)
+    assert len(repaired) == (2 if recovery else 1)
+    assert cfg.gold_story_transcript_cross_check == (mode == "dual_already")
+    assert result["action"] == ("error" if mode == "protocol_error" else "reject")
+    if mode == "recovered":
+        assert len(audited) == 1 and len(extracted) == 1
+        assert extracted[0]["transcript"] == "昭昭：完整字幕"
+        assert result["reason"] == "H2 not suitable"
+    else:
+        assert not audited and not extracted

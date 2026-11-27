@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import copy
 import json
 import time
 from pathlib import Path
@@ -401,6 +402,29 @@ def process_candidate(
             if not isinstance(exc, llm_steps.SourceRejected):
                 return {**base, **_execution_failure(exc, "H0c"), "transcript_resolution": resolution,
                         "transcript_cross_check": cross_check}
+            recognition_uncertain = str(exc).startswith((
+                "H0c low repair_confidence=", "H0c no usable transcript lines",
+                "H0c source_unusable: scene contains uncertain lines",
+                "H0c source_unusable: scene contains unintelligible lines",
+            ))
+            if (recognition_uncertain and not skip_transcript and clip_transcript is None and cfg.gold_story_ocr_enabled
+                    and cfg.gold_story_asr_provider == "fun-asr" and not cfg.gold_story_transcript_cross_check
+                    and isinstance(cross_check, dict)
+                    and cross_check.get("reason") == "asr_primary_subtitle_check_not_requested"):
+                from app.services.gold_story.transcript.ocr import should_try_ocr
+
+                video = cfg.gold_story_media_workspace / "downloads" / f"{candidate.source_id}.mp4"
+                if video.is_file() and should_try_ocr(video, config=cfg, workspace=cfg.gold_story_media_workspace):
+                    # 机读质量高不代表语义完整。只对已有字幕的 ASR 语义拒收补一次双路证据；
+                    # 任务内启用双路，防止递归补救，不改正式配置，也不跳过来源裁决或审核。
+                    recovery_cfg = copy.copy(cfg)
+                    recovery_cfg.gold_story_transcript_cross_check = True
+                    logger.info("gold_story semantic ASR rejection retries subtitle evidence bvid=%s", candidate.source_id)
+                    recovered = process_candidate(
+                        candidate, config=recovery_cfg, overwrite_existing=overwrite_existing,
+                        force_transcript=True, existing_row=existing_row, allow_collection=allow_collection,
+                    )
+                    return {**recovered, "source_recovery": {"method": "subtitle_after_asr_rejection", "asr_rejection": str(exc)}}
             transcript_failure = str(exc)
             transcript_failure_stage = "H0c"
             transcript_for_h2 = ""
