@@ -216,7 +216,8 @@ class JobMgr:
                 job = repo_job.get_job(job_id)
                 if job['status'] in {'running', 'queued'}:
                     raise JobBusyError(f'job {job_id} is {job["status"]}')
-                if method in {'continue_job', 'resume_job'} and job_abort_hold(job):
+                explicit_resume = method == 'resume_job' and kwargs.get('resume_after_abort') is True
+                if method in {'continue_job', 'resume_job'} and job_abort_hold(job) and not explicit_resume:
                     return job
                 from app.core.pipelines import stages_for
                 stage = _QUEUE_STAGES[method] or job['stage']
@@ -963,16 +964,16 @@ class JobMgr:
         )
 
     @_queue_full_pipeline
-    def resume_job(self, job_id: int, *, sync: bool=False) -> dict:
+    def resume_job(self, job_id: int, *, sync: bool=False, resume_after_abort: bool=False) -> dict:
         """续跑当前 stage 且**不清理**已有产物（只补缺口）。
 
         与 ``run_segment_*`` 等重跑入口的区别：重跑会 ``prepare``（先清空该
         stage 产物再重建），中途失败续跑时会把已完成的片段一并删掉重做。
-        本入口等价于服务重启后的自动恢复路径（``prepare=False``）。
+        显式操作可设置 resume_after_abort=True 解除暂停；自动恢复默认仍尊重暂停。
         """
         from worker.loop import run_job
         job = self.get_job(job_id)
-        if job_abort_hold(job):
+        if job_abort_hold(job) and not resume_after_abort:
             logger.warning('resume skipped job %s: abort_hold', job_id)
             return job
         return self.submit_action(
@@ -982,7 +983,7 @@ class JobMgr:
             prepare=False,
             sync=sync,
             allow_running=False,
-            resume_after_abort=False,
+            resume_after_abort=resume_after_abort,
         )
 
     def _persist_image_provider(self, job_id: int, image_provider: str | None) -> None:

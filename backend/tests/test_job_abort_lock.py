@@ -1184,3 +1184,23 @@ def test_pipeline_queue_preserves_explicit_publish_resume(pipeline_queue, monkey
     consumers.pop()()
     assert ran == ['publish']
     assert not prepared
+
+
+def test_explicit_resume_api_unpauses_and_keeps_artifacts(pipeline_queue, app_ctx, monkeypatch):
+    import app.api.api_jobs as api
+    from app.utils.job_info import merge_job_info, job_abort_hold
+    mgr, consumers, prepared, repo, loop = pipeline_queue
+    monkeypatch.setattr(api,"job_mgr",mgr)
+    jid=repo.create_job("paused resume",pipeline="chat",stage="segment",info=merge_job_info(None,abort_hold=True))["id"]
+    assert mgr.resume_job(jid)["status"]=="pending"
+    assert job_abort_hold(repo.get_job(jid))
+    ran=[]
+    def run(job_id,**kwargs):
+        ran.append(job_id)
+        repo.update_job(job_id,status="pending",stage="publish")
+    monkeypatch.setattr(loop,"run_job",run)
+    response=app_ctx.test_client().post("/v_factory/api/jobs/resume",json={"id":jid})
+    assert response.status_code==202 and response.get_json()["status"]=="queued"
+    assert not job_abort_hold(repo.get_job(jid))
+    consumers.pop()()
+    assert ran==[jid] and not prepared

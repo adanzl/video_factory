@@ -467,7 +467,7 @@ def resume_job_route():
     """
     data = get_json_body()
     job_id = parse_id(data)
-    return _accept_stage(job_id, lambda: job_mgr.resume_job(job_id))
+    return _accept_stage(job_id, lambda: job_mgr.resume_job(job_id, resume_after_abort=True))
 
 
 @bp.post("/merge")
