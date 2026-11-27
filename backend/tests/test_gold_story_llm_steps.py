@@ -1678,3 +1678,19 @@ def test_structure_low_confidence_is_rejection_but_invalid_score_is_model_error(
     error=llm_steps.ModelOutputError if confidence=="invalid" else llm_steps.SourceRejected
     with pytest.raises(error):
         llm_steps.structurize_story(title="借书",story_raw="弟弟问姐姐借书，姐姐问旧书还没还，后来答应找一本。")
+
+
+def test_source_witness_reactions_are_programmatically_marked_as_adaptation(monkeypatch):
+    from copy import deepcopy
+    contract=_grounded_contract()
+    contract["source_grounded"]=True
+    contract["beat_chain"][2]["witness_only"]=True
+    contract["beat_chain"][2]["intent"]="你说的分享，是把吃的拿出来吗？"
+    seed=[{"speaker":row["speaker"],"intent":row["intent"]}for row in contract["beat_chain"]]
+    monkeypatch.setattr(llm_steps,"_chat_json",lambda *a,**kw:{"dialogue_seed":deepcopy(seed),"dialogue_confidence":.9,"closing_intent":contract["closing_intent"]})
+    result=llm_steps.build_dialogue_seed(story_raw="妈妈问昭昭，昭昭回答，最后说没有那么多。",h3={"structure_type":"N"},scene_contract=contract)
+    actual=result["dialogue_seed"]
+    witness=[r for r in actual if r["speaker"]=="灿灿"]
+    assert witness and all(r.get("source_origin")=="synthetic"for r in witness)
+    assert [(r["speaker"],r["intent"])for r in actual]==[(r["speaker"],r["intent"])for r in seed]
+    assert "witness_only"in llm_steps._SOURCE_ADAPTATION_RULES and "不能作为来源事实证据"in llm_steps._SOURCE_ADAPTATION_RULES

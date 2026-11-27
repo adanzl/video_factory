@@ -1322,6 +1322,11 @@ _SOURCE_ADAPTATION_RULES = (
     "按完整原文语义判断功能角色：缺姓名标签或speaker为未知本身不是否决理由；"
     "只有上下文唯一约束了谁问谁答、谁要求谁、谁拥有或实施，并且亲属权限未变时才能映射。"
     "方向或行为归属仍有多种解释时不得猜，不能仅按相邻句轮流分配或把家长训导交给孩子。"
+    "单孩与家长的完整事件可为双孩拍摄增加一名旁观孩子，其所有拍必须标witness_only=true，"
+    "只对前面已经交代的具体内容作自然反应；这属于改编接话，不声称原文存在该角色或发言。"
+    "不得让旁观者承担源事件的提问者、所有者、实施者或结局，也不得新增经历、理由、物件或改变原问答方向。"
+    "witness_only拍和source_origin=synthetic的seed只按改编边界审核，不能作为来源事实证据；"
+    "若删去这些接话，来源的所有关键事实、不同问答与收束仍须完整，不得借标记漏掉真实内容。"
 )
 
 
@@ -1451,7 +1456,7 @@ def build_scene_contract(
         DAILY_STORY_RELATION_RULE + "\n你是来源约束的金故事场景契约师。只输出契约JSON。"
         "保留原文关键事实、所有权、否定、问答方向和收束，禁止为套结构或双孩出场补事件。"
         "原文家长承担的实际问答和权限保留家长，不能交给孩子；旁白评论不变成角色。"
-        "依据原文规划两孩真实发声功能，不能用固定旁观套话补齐。"
+        "依据原文规划真实发声功能；单孩源的第二孩仅允许按改编边界作具体听后反应并标witness_only，不用固定旁观套话补齐。"
         "角色表、remap_note、beat_chain、facts须一致，源稿称谓和映射后称谓须明确区分。"
         "H3是待核实的分类草案，不是新增事实的依据；不能因草案提到家长就安排家长出场。"
         + _SOURCE_ADAPTATION_RULES
@@ -1558,7 +1563,7 @@ def build_scene_contract(
                 for error in errors
             ):
                 planning_feedback = (
-                    "; ".join(errors) + "。回到完整来源重新规划；两孩都须有来源支持的功能，"
+                    "; ".join(errors) + "。回到完整来源重新规划；原事件角色保持来源支持，第二孩可以仅承担明确标记witness_only的听后反应，"
                     "只合并同一说话人的相邻重复信息，不删不同事实/否定/因果/收束，不插空话或改结局。"
                     "上一版契约：" + json.dumps(data, ensure_ascii=False)
                 )
@@ -1768,6 +1773,14 @@ def build_dialogue_seed(
     from app.services.gold_story.scene import mark_seed_source_origins
 
     seed = mark_seed_source_origins(seed, story_raw)
+    if source_grounded:
+        # 只由契约中整组 witness_only 拍确定改编身份，不信任模型给 seed 自贴来源标签。
+        for kid in ("昭昭", "灿灿"):
+            own = [beat for beat in contract.get("beat_chain", [])
+                   if isinstance(beat, dict) and beat.get("speaker") == kid]
+            if own and all(beat.get("witness_only") is True for beat in own):
+                seed = [{**row, "source_origin": "synthetic"} if row.get("speaker") == kid else row
+                        for row in seed]
     if source_grounded and not {"昭昭", "灿灿"}.issubset(
         {row.get("speaker") for row in seed if isinstance(row, dict)}
     ):
