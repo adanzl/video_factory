@@ -4576,3 +4576,29 @@ def test_source_grounded_flag_invalidates_previous_review_hash():
     before=story_review_content_hash(story)
     story["gold_source_grounded"]=True
     assert story_review_content_hash(story)!=before
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_source_closing_score_requires_original_ending_not_type_catchphrase(changed):
+    from app.services.daily_story.story_types.n.quality import score_punchline
+    from app.services.daily_story.story_types.n.validate import source_closing_preserved
+    rows=[{"speaker":"妈妈","line":"那我呢？"},{"speaker":"灿灿","line":"你看着有点好笑。"}]
+    plan=[{"line":i,"speaker":r["speaker"],"role":"content","intent":r["line"],"source_seed_ids":[i]} for i,r in enumerate(rows,1)]
+    story={"gold_source_grounded":True,"source_raw":"妈妈问那我呢？答你看着有点好笑。", "gold_source_line_plan":plan,"dialogue":rows}
+    if changed:
+        rows[-1]["line"]="那我可就不说了。"
+    assert source_closing_preserved(story) is (not changed)
+    bonus,details=score_punchline([r["line"] for r in rows],[],"","",story=story)
+    assert bonus == (0 if changed else 8)
+    assert ("来源收束保留" in details) is (not changed)
+
+
+def test_character_addresses_are_not_content_repetition():
+    from app.services.daily_story.quality import _score_redundancy
+    distinct=["妈妈，你怎么了？", "妈妈，我看到书包了。", "妈妈，今天有美术课。", "妈妈，钥匙放在哪里？",
+              "姐姐，我先去收拾。", "弟弟已经回家了。", "我把事情说清楚。", "那就这样吧。"]
+    score,reasons=_score_redundancy(distinct)
+    assert score>=0 and not any("妈妈" in r for r in reasons)
+    repeated=["作业没写。"]*8
+    score,_=_score_redundancy(repeated)
+    assert score<0

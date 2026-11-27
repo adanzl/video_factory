@@ -2523,3 +2523,14 @@ def test_source_grounded_n_preserves_whole_foreign_questions_and_answers():
     out, notes = split_n_token_from_explanation(seed, contract={"story_type": "N", "source_grounded": True})
     assert out == before and seed == before
     assert len(out) == 4 and notes == []
+
+
+@pytest.mark.parametrize("text,narration", [
+    ("你刚说三岁，怎么又冒出个Three呀？", False),
+    ("你嘴里怎么又冒出个新名字呀？", False),
+    ("突然冒出个奇怪的单词。", True),
+    ("冒出一句英语，低头不说话。", True),
+])
+def test_narrative_word_emergence_is_not_spoken_question(text, narration):
+    from app.services.gold_story.scene import looks_like_narration_line
+    assert looks_like_narration_line(text) is narration

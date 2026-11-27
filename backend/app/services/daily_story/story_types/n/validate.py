@@ -155,6 +155,21 @@ def source_grounded_plan_valid(story: dict) -> bool:
     return len(refs) >= 2 and refs == sorted(set(refs))
 
 
+def source_closing_preserved(story: dict) -> bool:
+    """来源计划的末句原意逐字保留在收束窗；不据此判定好笑或保真。"""
+    if not source_grounded_plan_valid(story):
+        return False
+    content = [s for s in story["gold_source_line_plan"] if s.get("role") == "content"]
+    final = content[-1]
+    index = final["line"]
+    if index < len(story["dialogue"]) - 3:
+        return False
+    normalize = lambda text: re.sub(r"[\W_]+", "", str(text or "")).casefold()
+    intent = normalize(final.get("intent"))
+    return bool(intent and intent in normalize(story["source_raw"])
+                and intent in normalize(story["dialogue"][index - 1].get("line")))
+
+
 def append_n_body_errors(story: dict, errors: list[str]) -> None:
     punch = str(story.get("punchline_explain") or "")
     code = parse_story_type_code(

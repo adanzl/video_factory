@@ -8,6 +8,7 @@ from app.services.daily_story.story_types.n.validate import (
     RE_A_BACKFIRE,
     n_structure_hits,
     source_rhetorical_contract,
+    source_closing_preserved,
     stun_close_hit,
 )
 from app.services.daily_story.story_types.quality import (
@@ -35,6 +36,9 @@ def score_punchline(
     *, story: dict | None = None,
 ) -> tuple[int, list[str]]:
     del speakers, prev2, last
+    if isinstance(story, dict) and source_closing_preserved(story):
+        # 来源收束不必改写为「服了」；好笑程度仍交独立审读。
+        return 8, ["来源收束保留"]
     n = len(lines)
     if n < 4:
         return 0, []
