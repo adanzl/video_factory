@@ -2125,3 +2125,61 @@ def test_mapping_rebuild_preserves_source_rejection_vs_execution_errors(tmp_path
     else:
         assert result['retryable'] is True
         assert result['failure_kind'] == ('model_output' if failure == 'protocol' else 'execution')
+
+
+@pytest.mark.parametrize("failure", ["recovered", "budget", "protocol", "timeout"])
+def test_parent_budget_replans_locally_once_without_reextracting(tmp_path, monkeypatch, failure):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    source = "妈妈问孩子书收好了吗，孩子答已经收好，妈妈确认后同意出去玩。" * 8
+    path = tmp_path / "source.txt"
+    path.write_text(source)
+    cfg = Config()
+    cfg.gold_story_transcript_repair = False
+    cfg.gold_story_transcript_dir = tmp_path
+    candidate = VideoCandidate(source="bili", source_id="BV1BUDGET001", url="", title="收书", description="", view_count=200000, reply_count=100, keyword="")
+    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
+    extracted = []
+    def extract(**kwargs):
+        extracted.append(kwargs)
+        return {"story_raw": source}
+    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
+    monkeypatch.setattr(p.llm_steps, "review_story_source", lambda **k: {"faithful": True})
+    monkeypatch.setattr(p.repo_gold_story, "find_near_duplicate", lambda *a, **k: None)
+    plans = []
+    def structure(**kwargs):
+        plans.append(kwargs)
+        return {"mechanism": "M4", "structure_type": "G"}
+    monkeypatch.setattr(p.llm_steps, "structurize_story", structure)
+    monkeypatch.setattr(p.llm_steps, "build_scene_contract", lambda **k: {})
+    monkeypatch.setattr(p, "sync_h3_from_scene_contract", lambda h3, *a, **k: (h3, []))
+    seeds = []
+    def seed(**kwargs):
+        seeds.append(kwargs)
+        if failure == "protocol":
+            raise p.llm_steps.ModelOutputError("invalid schema")
+        if failure == "timeout":
+            raise TimeoutError("upstream unavailable")
+        if len(seeds) == 1 or failure == "budget":
+            raise p.llm_steps.ContractBudgetReplanRequired("parent budget")
+        return {}
+    monkeypatch.setattr(p.llm_steps, "build_dialogue_seed", seed)
+    audits = []
+    def audit(**kwargs):
+        audits.append(kwargs)
+        raise p.llm_steps.SourceRejected("audit reached")
+    monkeypatch.setattr(p.gs_review, "audit_story", audit)
+    result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
+        existing_row={"id": 123, "payload": {}}, clip_transcript={"transcript_path": str(path), "source_clip": {}})
+    assert len(extracted) == 1
+    assert len(seeds) == len(plans) == (2 if failure in {"recovered", "budget"} else 1)
+    assert len(audits) == int(failure == "recovered")
+    assert result["action"] == ("reject" if failure in {"recovered", "budget"} else "error")
+    if failure in {"recovered", "budget"}:
+        assert "家长额度返修失败" in plans[1]["source_feedback"]
+        assert seeds[1]["source_transcript"] == seeds[0]["source_transcript"]
+    if failure == "budget":
+        assert "source_budget_unavailable" in result["reason"]
+    if failure in {"protocol", "timeout"}:
+        assert result["retryable"] is True

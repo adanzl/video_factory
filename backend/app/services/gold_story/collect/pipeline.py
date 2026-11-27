@@ -490,7 +490,7 @@ def process_candidate(
                 "similar_lcs": near["lcs"],
             }
         source_type = str(h2.get("source_type") or "field").strip().lower()
-        def build_mapping(source_feedback: str = ""):
+        def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False):
             h3 = llm_steps.structurize_story(
                 title=candidate.title,
                 story_raw=h2["story_raw"],
@@ -518,14 +518,27 @@ def process_candidate(
                 # 契约字母与列对齐
                 h3a = dict(h3a)
                 h3a["story_type"] = str(h3.get("structure_type") or h3a.get("story_type"))
-            h3b = llm_steps.build_dialogue_seed(
-                story_raw=h2["story_raw"],
-                h3=h3,
-                scene_contract=h3a,
-                video_title=candidate.title,
-                source_feedback=source_feedback,
-                source_transcript=transcript_for_h2,
-            )
+            try:
+                h3b = llm_steps.build_dialogue_seed(
+                    story_raw=h2["story_raw"],
+                    h3=h3,
+                    scene_contract=h3a,
+                    video_title=candidate.title,
+                    source_feedback=source_feedback,
+                    source_transcript=transcript_for_h2,
+                )
+            except llm_steps.ContractBudgetReplanRequired as exc:
+                if budget_replanned:
+                    raise llm_steps.SourceRejected(
+                        "H3b source_budget_unavailable: 局部重建后仍无法在契约预算内保留完整来源事件"
+                    ) from exc
+                logger.info("gold_story rebuilding contract budget bvid=%s", candidate.source_id)
+                feedback = source_feedback + (
+                    "\n家长额度返修失败：请依据完整来源重新分配契约节拍与家长台词预算。"
+                    "必须保留独立问答、事实和收束，不能仅抬高额度来接纳旧种子。"
+                    "保持行为所有者，不得把家长权威移给孩子，也不得把旁白或评论改成家长现场台词。"
+                )
+                return build_mapping(feedback, budget_replanned=True)
             return h3, h3a, h3b
 
         h3, h3a, h3b = build_mapping()

@@ -659,6 +659,10 @@ class ModelOutputError(ValueError):
     retryable: bool = True
 
 
+class ContractBudgetReplanRequired(ModelOutputError):
+    """忠实种子无法满足当前家长额度，需要局部重建契约。"""
+
+
 def _chat_json(system: str, user: str, *, thinking_enabled: bool = False) -> dict[str, Any]:
     try:
         raw, _finish = _client()._chat_json(  # type: ignore[attr-defined]
@@ -1825,7 +1829,7 @@ def build_dialogue_seed(
         if len(revised) < SEED_MIN or not preserved or parent_count > mom_max:
             logger.warning("H3b parent budget repair rejected: rows=%s parent=%s/%s closing_preserved=%s",
                            len(revised), parent_count, mom_max, preserved)
-            raise ModelOutputError("H3b 家长台词超额且无法保留完整收束，须重建契约预算")
+            raise ContractBudgetReplanRequired("H3b 家长台词超额且无法保留完整收束，须重建契约预算")
         revised, conflicts = filter_fact_bound_rows(revised, facts)
         if conflicts:
             raise ModelOutputError("H3b 家长额度返修改变了素材事实角色")
