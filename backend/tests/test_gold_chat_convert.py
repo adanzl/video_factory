@@ -6806,3 +6806,14 @@ def test_saved_complete_short_source_uses_local_length_repair_without_lowering_f
     assert out["dialogue"][3:]==before["dialogue"][3:]
     assert candidate==before and len(calls)==1
     assert "总字数须≥216" in calls[0]
+
+
+def test_source_candidate_already_valid_under_fixed_rules_needs_no_regeneration(monkeypatch):
+    from app.services.gold_story.gold_chat import status
+    rows=[{"speaker":"灿灿" if i%2 else "昭昭","line":"继续核对原文里已有的问答内容与人物称呼。"} for i in range(1,13)]
+    candidate={"gold_source_grounded":True,"source_raw":"固定原文", "dialogue":rows,
+               "gold_source_line_plan":[{"line":i,"speaker":r["speaker"],"role":"content","source_seed_ids":[i]} for i,r in enumerate(rows,1)]}
+    monkeypatch.setattr(status,"gold_chat_recovery",lambda r:{"revision":"unchanged","candidate":candidate})
+    monkeypatch.setattr(gc,"_try_revise_draft",lambda *a,**k:pytest.fail("valid candidate must continue to final audit without rewrite"))
+    out=gc._recover_source_shape_candidate({})
+    assert out==candidate and out is not candidate

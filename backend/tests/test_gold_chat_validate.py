@@ -2854,3 +2854,15 @@ def test_opening_source_compound_event_allows_multiple_speakers_but_keeps_owner(
     story['gold_source_line_plan'][0]['speaker'] = '灿灿'
     issues = collect_opening_causality_issues(story, chain, mom_lines_max=2)
     assert any(issue.get('missing_beat', {}).get('beat') == 1 for issue in issues)
+
+
+@pytest.mark.parametrize("line,speaker,expected", [
+    ("What's your name?","灿灿",True),
+    ("What’s your name？","灿灿",True),
+    ("How old are you?","灿灿",False),
+    ("What's your name?","昭昭",False),
+])
+def test_foreign_question_fulfills_its_own_source_beat(line,speaker,expected):
+    from app.services.gold_story.gold_chat.validate import _line_fulfills_beat
+    entry={"speaker":"灿灿","intent":"用英文再问一遍「What's your name?」"}
+    assert _line_fulfills_beat(speaker,line,entry) is expected

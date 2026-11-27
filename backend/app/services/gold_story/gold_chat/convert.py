@@ -2181,7 +2181,13 @@ def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | Non
     if (not isinstance(candidate, dict) or not source_grounded_plan_valid(candidate)
             or len(candidate["dialogue"]) < CHAT_LINE_COUNT_MIN):
         return None
-    failures = candidate.get("fill_failures")
+    failures = candidate.get("fill_failures") or []
+    current_shape_ok = all(not _perbeat_check(
+        {**candidate["gold_source_line_plan"][i-1], "source_plan": True}, item["line"], [])
+        for i, item in enumerate(candidate["dialogue"], 1))
+    if current_shape_ok and dialogue_total_chars(candidate) >= gold_chat_effective_min_chars(candidate["dialogue"]):
+        candidate.pop("fill_failures", None)
+        return candidate
     if not isinstance(failures, list) or not 1 <= len(failures) <= _REVISE_MAX_LINES:
         return None
     if any(not isinstance(f, (list, tuple)) or len(f) != 3 for f in failures):

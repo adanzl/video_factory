@@ -112,6 +112,13 @@ _SPOKEN_SILENCE_DENIAL = re.compile(
 )
 
 
+_SPOKEN_SILENCE_QUESTION = re.compile(
+    r"(?:^|[，,。！？!?])(?:你们|我们|他们|她们|你|您|他|她)?"
+    r"(?:刚才|刚刚|怎么|为什么|为啥|突然|一直|又|还|都|就)*"
+    r"(?:不|没|没有)(?:说话|接话|回话|顶嘴|回嘴)(?:了|呢|呀|啊|啦|吗)?[？?]"
+)
+
+
 def is_terminal_no_reply_intent(intent: str) -> bool:
     """是否是只能作为表演结果、不能再生成一条对白的末拍。"""
     text = str(intent or "").strip()
@@ -4448,6 +4455,7 @@ def looks_like_narration_line(text: str) -> bool:
     """对白/seed 是否像分镜动作说明而非可说出口的话。"""
     line = str(text or "").strip()
     line = _SPOKEN_SILENCE_DENIAL.sub("", line)
+    line = _SPOKEN_SILENCE_QUESTION.sub("", line)
     # 制止对方嘟囔是现场指令，不是说话人自述动作。
     line = re.sub(r"(?:^|[，,。！？])(?:你)?(?:别|不要|不许)(?:再|在那儿|在那里|小声|一直|老是)*嘟囔(?:了|着)?", "", line)
     # 明确祈使句中的趋向动词不等于动作旁白；仅遮蔽该词，其他分句仍检查。

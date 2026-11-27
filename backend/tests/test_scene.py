@@ -2534,3 +2534,14 @@ def test_source_grounded_n_preserves_whole_foreign_questions_and_answers():
 def test_narrative_word_emergence_is_not_spoken_question(text, narration):
     from app.services.gold_story.scene import looks_like_narration_line
     assert looks_like_narration_line(text) is narration
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("妈妈，你刚才怎么不说话了？",False),
+    ("妈妈你怎么了，怎么突然不说话了？",False),
+    ("为什么他们没回话？",False),
+    ("昭昭突然不说话了。",True),
+])
+def test_asking_about_silence_is_spoken_question_not_narration(text, expected):
+    from app.services.gold_story.scene import looks_like_narration_line
+    assert looks_like_narration_line(text) is expected

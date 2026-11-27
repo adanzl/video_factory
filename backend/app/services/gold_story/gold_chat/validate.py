@@ -2588,7 +2588,8 @@ def _intent_speech_acts(intent: str) -> set[str]:
 def _intent_anchor_tokens(intent: str) -> list[str]:
     body = str(intent or "").split("：", 1)[-1].strip()
     parts = re.findall(r"[\u4e00-\u9fff]{2,}", body)
-    return [p for p in parts if p not in _OPENING_INTENT_STOP][:6]
+    foreign = re.findall(r"[A-Za-z][A-Za-z0-9'’]*(?:[ -]+[A-Za-z][A-Za-z0-9'’]*)*[?？]?", body)
+    return (foreign + [p for p in parts if p not in _OPENING_INTENT_STOP])[:6]
 
 
 _RE_ECHO_QUOTED = re.compile(r"[「『“\"']\s*([^」』”\"']{1,12}?)\s*[」』”\"']")
@@ -2726,6 +2727,9 @@ def _anchor_matches_line(anchor: str, line: str) -> bool:
         return False
     if anchor in line:
         return True
+    if re.search(r"[A-Za-z]", anchor):
+        normalize = lambda text: re.sub(r"[？?！!。，,.]", "", str(text)).replace("’", "'").casefold().strip()
+        return bool(re.search(r"(?<![a-z0-9])" + re.escape(normalize(anchor)) + r"(?![a-z0-9])", normalize(line)))
     han = "".join(re.findall(r"[\u4e00-\u9fff]", line))
     if not han:
         return False
