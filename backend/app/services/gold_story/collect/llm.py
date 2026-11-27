@@ -1159,6 +1159,20 @@ def _repair_transcript_once(
         _response_score(data, "repair_confidence", "H0c")
         notes = _response_reason(data, "repair_notes", "H0c")
         raise SourceRejected("H0c source_unusable: no recoverable source lines: " + notes)
+    source_order_notes = ""
+    # 来源位置由有效索引确定，恢复原文顺序不需要重新生成正文。
+    # 混用旧引用协议时无法可靠比较位置，仍使用下方严格校验。
+    if all(isinstance(row, dict) and "start_line" in row and "end_line" in row for row in lines):
+        for row in lines:
+            start, end = row["start_line"], row["end_line"]
+            if (type(start) is not int or type(end) is not int
+                    or not 1 <= start <= end <= len(source_lines)):
+                raise ModelOutputError("LLM H0c invalid source line range")
+        original_order = [(row["start_line"], row["end_line"]) for row in lines]
+        ordered = sorted(lines, key=lambda row: row["start_line"])
+        if ordered != lines:
+            lines = ordered
+            source_order_notes = "按原文索引稳定恢复来源顺序，原始范围顺序：" + json.dumps(original_order)
     cleaned: list[dict[str, str]] = []
     unusable_lines = 0
     source_cursor = 0
@@ -1260,7 +1274,7 @@ def _repair_transcript_once(
         "lines": cleaned,
         "speakers": list(dict.fromkeys(row["speaker"] for row in cleaned)),
         "repair_confidence": confidence,
-        "repair_notes": "\n".join(note for note in [str(data.get("repair_notes") or "").strip(), uncertainty_notes] if note),
+        "repair_notes": "\n".join(note for note in [str(data.get("repair_notes") or "").strip(), source_order_notes, uncertainty_notes] if note),
         "unusable_lines": unusable_lines,
         "scene_line_indices": indices,
         "scene_evidence": evidence,

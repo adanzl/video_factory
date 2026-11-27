@@ -1544,14 +1544,21 @@ def test_repair_bad_source_indices_never_fall_back_to_valid_quote(monkeypatch, s
         llm_steps.repair_transcript(title='', transcript='甲\n乙\n丙')
 
 
-@pytest.mark.parametrize('ranges', [[(3, 3), (1, 1)]])
-def test_repair_indexed_ranges_reject_overlap_and_reordering(monkeypatch, ranges):
-    monkeypatch.setattr(llm_steps, '_chat_json', lambda *a, **k: {
-        'repair_confidence': 0.9, 'lines': [
-            {'start_line': start, 'end_line': end, 'source_quote': '重复', 'text': '重复', 'status': 'ok'}
-            for start, end in ranges]})
-    with pytest.raises(llm_steps.ModelOutputError, match='out of order'):
-        llm_steps.repair_transcript(title='', transcript='重复\n重复\n重复')
+def test_repair_indexed_ranges_restore_source_order_without_rewriting(monkeypatch):
+    calls = []
+    def chat(*args, **kwargs):
+        calls.append(args)
+        return {"repair_confidence": .9, "lines": [
+            {"start_line": 3, "end_line": 3, "text": "原答", "status": "ok"},
+            {"start_line": 1, "end_line": 1, "text": "原问", "status": "ok"},
+            {"start_line": 1, "end_line": 2, "text": "同处补充", "status": "ok"},
+        ]}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    result = llm_steps.repair_transcript(title="", transcript="原问\n同处补充\n原答")
+    assert len(calls) == 1
+    assert [r["text"] for r in result["lines"]] == ["原问", "同处补充", "原答"]
+    assert [r["source_quote"] for r in result["lines"]] == ["原问\n", "原问\n同处补充\n", "原答"]
+    assert "原始范围顺序" in result["repair_notes"]
 
 
 def test_extract_story_uses_audit_minimum_in_both_prompts(monkeypatch):
@@ -1601,8 +1608,8 @@ def test_h0c_range_correction_stays_local_and_bounded(monkeypatch, recovers):
         calls.append(user)
         valid = recovers and len(calls) == 2
         return {"repair_confidence": .9, "lines": [
-            {"start_line": 1 if valid else 2, "end_line": 1 if valid else 2, "text": "原问", "status": "ok"},
-            {"start_line": 2 if valid else 1, "end_line": 2 if valid else 1, "text": "原答", "status": "ok"},
+            {"start_line": 1 if valid else 0, "end_line": 1, "text": "原问", "status": "ok"},
+            {"start_line": 2, "end_line": 2, "text": "原答", "status": "ok"},
         ]}
     monkeypatch.setattr(llm_steps, "_chat_json", chat)
     if recovers:
