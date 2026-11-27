@@ -1000,3 +1000,47 @@ def test_semantic_recovery_does_not_pick_the_rejected_asr_again(tmp_path, monkey
     assert result["quality_score"] < cfg.gold_story_ocr_quality_min
     assert {row["source"] for row in result["candidates"]} == {"asr", "ocr"}
     assert result["cross_check"]["passed"] is False
+
+
+@pytest.mark.parametrize("mode", ["recovered", "empty", "disabled", "models_missing", "ocr_error", "network_error", "detected"])
+def test_cloud_no_speech_recovers_subtitles_without_geometry_gate(tmp_path, monkeypatch, mode):
+    from app.config import Config
+    from app.services.gold_story.transcript import transcript as tx
+    cfg = Config()
+    cfg.gold_story_asr_provider = "fun-asr"
+    cfg.gold_story_transcript_cross_check = False
+    cfg.gold_story_ocr_enabled = mode != "disabled"
+    calls = {"asr": 0, "ocr": 0}
+    def asr(*args, **kwargs):
+        calls["asr"] += 1
+        if mode == "network_error":
+            raise TimeoutError("cloud unavailable")
+        raise tx.gs_aliyun.NoSpeechError("no words")
+    def ocr(*args, **kwargs):
+        calls["ocr"] += 1
+        if mode == "ocr_error":
+            raise RuntimeError("OCR engine unavailable")
+        return {"source": "ocr", "text": "" if mode == "empty" else "妈妈问作业收好了吗，孩子答应收好。", "quality_score": .9, "segments": []}
+    monkeypatch.setattr(tx.gs_aliyun, "transcribe_audio", asr)
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "ocr_models_ready", lambda *a: mode != "models_missing")
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "should_try_ocr", lambda *a, **k: mode == "detected")
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "transcribe_video_ocr_subprocess", ocr)
+    def resolve():
+        return tx._resolve_transcription(video_path=tmp_path/"v.mp4", audio_path=tmp_path/"a.wav",
+            ref=parse_media_ref("BV1pA4m1378V"), cfg=cfg, workspace=tmp_path, prompt=None)
+    if mode in {"recovered", "detected"}:
+        result = resolve()
+        assert result["source"] == "ocr"
+        assert [row["source"] for row in result["candidates"]] == ["ocr"]
+        assert result["cross_check"]["available"] is False
+    elif mode == "ocr_error":
+        with pytest.raises(RuntimeError, match="OCR engine unavailable"):
+            resolve()
+    elif mode == "network_error":
+        with pytest.raises(TimeoutError, match="cloud unavailable"):
+            resolve()
+    else:
+        with pytest.raises(tx.gs_aliyun.NoSpeechError):
+            resolve()
+    assert calls["asr"] == 1
+    assert calls["ocr"] == int(mode in {"recovered", "empty", "ocr_error", "detected"})

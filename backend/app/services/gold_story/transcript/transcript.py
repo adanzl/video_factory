@@ -147,7 +147,9 @@ def _resolve_transcription(
             no_speech_error = exc
             asr_failure = {"error": str(exc), "provider": "fun-asr"}
 
-    try_ocr = require_subtitles or gs_subtitle_ocr.should_try_ocr(video_path, config=cfg, workspace=workspace)
+    recover_no_speech = (no_speech_error is not None and cfg.gold_story_ocr_enabled
+                         and gs_subtitle_ocr.ocr_models_ready(cfg))
+    try_ocr = require_subtitles or recover_no_speech or gs_subtitle_ocr.should_try_ocr(video_path, config=cfg, workspace=workspace)
     if try_ocr:
         try:
             ocr_result = gs_subtitle_ocr.transcribe_video_ocr_subprocess(
@@ -181,8 +183,8 @@ def _resolve_transcription(
                             float(ocr_result.get("quality_score") or 0.0),
                         )
         except Exception as exc:
-            if require_subtitles:
-                raise  # ASR 已被语义拒收，显式补救失败不能静默退回同一份 ASR。
+            if require_subtitles or recover_no_speech:
+                raise  # 显式补救或无语音恢复失败不能伪装成素材无可用内容。
             logger.warning(
                 "gold_story OCR failed bvid=%s: %s",
                 ref.source_id,
