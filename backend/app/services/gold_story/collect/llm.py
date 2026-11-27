@@ -922,7 +922,8 @@ def review_transcript_repair(*, transcript: str, repaired: str) -> dict[str, Any
         "2 event_complete：候选所选的那件事是否包含起因、回应、实际已有的收束，且没有跨事件拼接。"
         "同一件事中的追问、反驳、揭穿、改口仍属该事件，不能截成不同场景删掉；口头回应可以收束，不要求承诺实际执行。\n"
         "末句以揭示、双关或反问回应前文明确的问题，也可以形成语义收束，不要求事后行动、和解或他人再回应。"
-        "此时reason须引用末句和它回应的原文命题；只有口号、答非所问或无法确认关联仍不完整。不能据此遗漏实际已有的后续追问和结果。\n"
+        "此时reason须引用末句和它回应的原文命题；有意拒绝前提、跳出给定选项或转移比较对象的回答，只要与前文问题有可追溯的语义关联，也可以是反转收束；不能仅因未按选项回答或身份标签未知而判不完整。"
+        "必须引用实际问答解释关联，不能为无关语句补造笑点；只有口号、确实无关或缺少关键回应仍不完整。不能据此遗漏实际已有的后续追问和结果。\n"
         "不属于所选事件的另一完整事件、引流评论、识别杂质、已覆盖事实的重复总结，省略它们合法，不得列为遗漏或因此判失败。"
         "同一人物说话也可能转入新的独立主题；按事件事实而非视频是否连续划界。\n"
         "omitted_event_evidence只列导致所选事件关键新事实丢失的原文，reason说明具体丢失什么新事实。"
@@ -994,6 +995,34 @@ def _review_uncertain_lines(transcript: str, lines: list[dict[str, str]]) -> str
 
 
 def repair_transcript(
+    *,
+    title: str,
+    transcript: str,
+    description: str = "",
+    require_complete_scene: bool = False,
+    feedback: str = "",
+) -> dict[str, Any]:
+    """行号协议错误在当前阶段纠正一次，不重跑下载、转写和其他阶段。"""
+    for attempt in range(2):
+        try:
+            return _repair_transcript_once(
+                title=title, transcript=transcript, description=description,
+                require_complete_scene=require_complete_scene, feedback=feedback,
+            )
+        except ModelOutputError as exc:
+            if not str(exc).startswith(("LLM H0c invalid source line range",
+                                        "LLM H0c source line range out of order or overlapping")):
+                raise
+            if attempt:
+                exc.retryable = False
+                raise
+            feedback = (feedback + "\n行号协议错误：" + str(exc)
+                        + "。同一来源行内的多句话必须合并为一个整理条目；"
+                        "各范围依原文顺序互不重叠，禁止重用行号或改写来源来修复格式。")
+    raise AssertionError("unreachable")
+
+
+def _repair_transcript_once(
     *,
     title: str,
     transcript: str,
@@ -1101,7 +1130,8 @@ def repair_transcript(
             "选同一组人物围绕同一件事已有起因、回应和收束的完整事件；不要按儿童适配或是否好笑删行。"
             "有回应的口头承诺、拒绝、反问或反转可以收束问答，不要求承诺实际执行，不能补成已经做了。"
             "末句以揭示、双关或反问回应前文明确的问题，也可以形成语义收束，不要求事后行动、和解或他人再回应。"
-            "此时scene_evidence须引用末句和它回应的原文命题；只有口号、答非所问或无法确认关联仍不完整。不能据此遗漏实际已有的后续追问和结果。"
+            "此时scene_evidence须引用末句和它回应的原文命题；有意拒绝前提、跳出给定选项或转移比较对象的回答，只要与前文问题有可追溯的语义关联，也可以是反转收束；不能仅因未按选项回答或身份标签未知而判不完整。"
+            "必须引用实际问答解释关联，不能为无关语句补造笑点；只有口号、确实无关或缺少关键回应仍不完整。不能据此遗漏实际已有的后续追问和结果。"
             "孤立提问、语录拼盘、跨场景问答、缺关键结果不能通过。"
             "范围须覆盖事件的全部有效对白和明确结果，不能为了找到笑点截断后续。"
             "引流评论、重复总结不影响事实覆盖；同一人物转入独立主题不等于同一事件。"

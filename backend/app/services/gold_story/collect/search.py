@@ -26,14 +26,14 @@ from app.services.publish.bilibili.session import BiliSession, USER_AGENT
 logger = logging.getLogger(__name__)
 
 DEFAULT_SEARCH_KEYWORDS: tuple[str, ...] = (
-    "姐弟吵架",
-    "兄妹抢",
-    "二胎抢东西",
-    "童言无忌",
-    "萌娃语录",
-    "萌娃名场面",
+    "萌娃和妈妈斗嘴",
+    "萌娃姐弟斗嘴",
+    "萌娃兄妹抢玩具",
     "萌娃讲道理",
-    "二胎日常",
+    "萌娃神回复",
+    "萌娃和爸爸对话",
+    "萌娃讨价还价",
+    "萌娃二胎日常对话",
 )
 
 _INCLUDE_TITLE = re.compile(

@@ -1586,3 +1586,37 @@ def test_h2_short_draft_gets_feedback_without_restarting_upstream(monkeypatch, r
     assert "完整原文事实" in calls[1]
     assert "实际字符数=78" in calls[1]
     assert "不补场景、动作或心理凑字" in calls[1]
+
+
+@pytest.mark.parametrize("recovers", [True, False])
+def test_h0c_range_correction_stays_local_and_bounded(monkeypatch, recovers):
+    calls = []
+    def chat(system, user):
+        calls.append(user)
+        valid = recovers and len(calls) == 2
+        return {"repair_confidence": .9, "lines": [
+            {"start_line": 1, "end_line": 1 if valid else 2, "text": "原问", "status": "ok"},
+            {"start_line": 2, "end_line": 2, "text": "原答", "status": "ok"},
+        ]}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    if recovers:
+        result = llm_steps.repair_transcript(title="", transcript="原问\n原答")
+        assert [row["source_quote"].strip() for row in result["lines"]] == ["原问", "原答"]
+    else:
+        with pytest.raises(llm_steps.ModelOutputError) as caught:
+            llm_steps.repair_transcript(title="", transcript="原问\n原答")
+        assert caught.value.retryable is False
+    assert len(calls) == 2
+    assert "行号协议错误" in calls[1]
+    assert "原问" in calls[1] and "原答" in calls[1]
+
+
+def test_h0c_does_not_retry_content_rejection(monkeypatch):
+    calls = []
+    def chat(*args):
+        calls.append(args)
+        return {"lines": [], "repair_confidence": .2, "repair_notes": "只有无关碎片"}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    with pytest.raises(llm_steps.SourceRejected):
+        llm_steps.repair_transcript(title="", transcript="无关碎片")
+    assert len(calls) == 1
