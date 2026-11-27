@@ -2136,7 +2136,7 @@ def test_failed_primary_has_only_one_independent_recheck(rechecked, expected):
                 provider._verify_mouth_motion([(0, 3, "左侧男孩", frames)], segment_index=1)
         else:
             assert provider._verify_mouth_motion([(0, 3, "左侧男孩", frames)], segment_index=1) is expected
-    recheck.assert_called_once_with(frames)
+    recheck.assert_called_once_with(frames, expected_side="左侧")
     assert recheck.call_args.args[0] is frames
     sample.assert_not_called()
 
@@ -2323,3 +2323,39 @@ def test_i2v_invalid_request_is_not_retried_or_rotated() -> None:
         provider._with_api_key_fallback(lambda key:provider._request("POST","https://example.com/videos",label="submit",key_label=key.label))
     assert request.call_count == 1
     sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("expected_side,first_speaking,last_speaking,expected", [
+    ("左侧", (), (), set()),
+    ("右侧", (), (), None),
+    ("左侧", (), ("左侧",), None),
+    ("左侧", ("中间",), (), {"中间"}),
+    (None, (), (), None),
+])
+def test_partial_mouth_evidence_only_proves_failure_across_all_batches(
+    expected_side, first_speaking, last_speaking, expected,
+):
+    from app.services.llm.llm_opencode_go import OpenCodeGoClient
+
+    replies = []
+    for speaking in (first_speaking, last_speaking):
+        body = json.loads(_mouth_review(positions=("左侧", "中间", "右侧"), speaking=speaking))
+        body["people"][2].update(mouth_states=["遮挡"] * 4, speaking_motion=None, evidence="手部遮挡嘴部")
+        replies.append((json.dumps(body, ensure_ascii=False), "stop"))
+    provider = AgnesClipProvider()
+    with (
+        patch("app.services.segment.clip.video_agnes.get_settings", return_value=SimpleNamespace(opencode_go_api_key="configured")),
+        patch.object(OpenCodeGoClient, "__init__", return_value=None),
+        patch.object(OpenCodeGoClient, "chat_messages", side_effect=replies) as chat,
+    ):
+        assert provider._recheck_mouth_motion([f"frame{i}" for i in range(5)], expected_side=expected_side) == expected
+    assert chat.call_count == 2
+
+
+def test_speaking_windows_require_visible_mouth_only_during_speech():
+    plain = _stabilize_motion_prompt("男孩抬手，女孩捂嘴笑。")
+    speaking = _stabilize_motion_prompt("0.0-2.5秒左侧男孩开口说话，口型自然开合。女孩捂嘴笑。")
+    assert "发言前先移开" not in plain
+    assert "发言前先移开" in speaking
+    assert "非发言者保持原有动作和闭嘴" in speaking
+    assert "女孩捂嘴笑" in speaking

@@ -321,17 +321,20 @@ def _parse_speaking_sides(content: str) -> set[str] | None:
     return None
 
 
-def _parse_mouth_recheck(content: str, frame_count: int) -> tuple[set[str], set[str]] | None:
-    """完整逐帧证据才可复核；未知、矛盾或缺人不能放行。"""
+def _parse_mouth_observations(
+    content: str, frame_count: int,
+) -> tuple[set[str], set[str], set[str], bool] | None:
+    """保留逐人未知状态，供明确负面证据判断；未知仍不能放行。"""
     try:
         body = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip()))
-        if not isinstance(body, dict) or body.get("can_see_images") is not True or body.get("complete") is not True:
+        if not isinstance(body, dict) or body.get("can_see_images") is not True or type(body.get("complete")) is not bool:
             return None
         people = body.get("people")
         if not isinstance(people, list) or not 1 <= len(people) <= 3:
             return None
         cast: set[str] = set()
         speaking: set[str] = set()
+        unknown: set[str] = set()
         for person in people:
             if not isinstance(person, dict):
                 return None
@@ -343,19 +346,33 @@ def _parse_mouth_recheck(content: str, frame_count: int) -> tuple[set[str], set[
             evidence = person.get("evidence")
             if (
                 not isinstance(states, list) or len(states) != frame_count
-                or any(not isinstance(state, str) or state not in {"闭合", "微张", "张开", "露齿"} for state in states)
-                or type(motion) is not bool or not isinstance(evidence, str) or not evidence.strip()
-                or motion != (len(set(states)) > 1)
+                or any(not isinstance(state, str) or state not in {"闭合", "微张", "张开", "露齿", "遮挡", "不清晰", "无法判断"} for state in states)
+                or not isinstance(evidence, str) or not evidence.strip()
             ):
                 return None
             cast.add(side)
-            if motion:
+            if any(state in {"遮挡", "不清晰", "无法判断"} for state in states):
+                if motion is not None:
+                    return None
+                unknown.add(side)
+            elif type(motion) is not bool or motion != (len(set(states)) > 1):
+                return None
+            elif motion:
                 speaking.add(side)
         if len(cast) == 2 and cast != {"左侧", "右侧"}:
             return None
-        return speaking, cast
+        return speaking, cast, unknown, body["complete"]
     except (ValueError, TypeError):
         return None
+
+
+def _parse_mouth_recheck(content: str, frame_count: int) -> tuple[set[str], set[str]] | None:
+    """完整逐帧证据才可放行；未知、矛盾或缺人不能放行。"""
+    parsed = _parse_mouth_observations(content, frame_count)
+    if parsed is None:
+        return None
+    speaking, cast, unknown, complete = parsed
+    return (speaking, cast) if complete and not unknown else None
 
 
 def _vl_frame_batches(frames: list[str]) -> list[list[str]]:
@@ -641,6 +658,11 @@ def _stabilize_motion_prompt(
         word in text for word in ("镜头固定", "不推近", "不拉远", "不放大")
     ):
         extras.append(_CAMERA_LOCK_HINT)
+    if _MOUTH_SPEAK_WINDOW_RE.search(text):
+        extras.append(
+            "各说话窗口内，仅当前发言者须露出口部并自然开合，"
+            "若手或道具遮嘴，发言前先移开，发言时不捂嘴；非发言者保持原有动作和闭嘴"
+        )
     cast_hint = _cast_lock_hint(text, image_prompt, speakers)
     chunks: list[str] = []
     if not _has_clean_visual_prefix(text):
@@ -1832,7 +1854,9 @@ class AgnesClipProvider(ClipProvider):
             sides.update(observed)
         return sides
 
-    def _recheck_mouth_motion(self, frames: list[str]) -> set[str] | None:
+    def _recheck_mouth_motion(
+        self, frames: list[str], *, expected_side: str | None = None,
+    ) -> set[str] | None:
         """OpenCode Go 独立复检一次；不用直连 DeepSeek，也不循环问到通过。"""
         if len(frames) < 2 or not get_settings().opencode_go_api_key:
             return None
@@ -1841,6 +1865,8 @@ class AgnesClipProvider(ClipProvider):
         client = OpenCodeGoClient()
         speaking: set[str] = set()
         cast: set[str] | None = None
+        uncertain = False
+        expected_known_all = expected_side is not None
         for batch in _vl_frame_batches(frames):
             self._raise_if_job_cancelled()
             try:
@@ -1861,17 +1887,26 @@ class AgnesClipProvider(ClipProvider):
                 logger.warning("mouth recheck OpenCode Go unavailable (%s)", type(exc).__name__)
                 return None
             self._raise_if_job_cancelled()
-            parsed = _parse_mouth_recheck(reply, len(batch)) if finish == "stop" else None
+            parsed = _parse_mouth_observations(reply, len(batch)) if finish == "stop" else None
             if parsed is None:
                 logger.warning("mouth recheck OpenCode Go evidence incomplete: %s", reply[:500])
                 return None
-            observed, people = parsed
+            observed, people, unknown, complete = parsed
+            uncertain |= not complete or bool(unknown)
+            expected_known_all &= expected_side in people and expected_side not in unknown
             if cast is not None and people != cast:
                 logger.warning("mouth recheck OpenCode Go cast changed across batches")
                 return None
             cast = people
             speaking.update(observed)
             logger.info("mouth recheck OpenCode Go evidence: %s", reply)
+        if uncertain:
+            # 不完整观察只能证明不合格，不能证明通过。须覆盖全部批次，
+            # 避免把前半段闭嘴、后半段说话误判为全程未开口。
+            wrong_speaker = expected_side is not None and bool(speaking - {expected_side})
+            missing_speech = expected_known_all and expected_side not in speaking
+            if not (wrong_speaker or missing_speech):
+                return None
         return speaking
 
     def _verify_mouth_motion(
@@ -1912,7 +1947,7 @@ class AgnesClipProvider(ClipProvider):
                 # 原样复用初检的 640px 抽帧，仅换独立模型，不放大、不重新抽帧。
                 # 不增加生成次数；未知复检结果停止，不能触发付费重抽或当成通过。
                 with llm_call_context(resource=f"segment:{segment_index} window:{start:g}-{end:g}"):
-                    rechecked = self._recheck_mouth_motion(frames)
+                    rechecked = self._recheck_mouth_motion(frames, expected_side=expected_side)
                 if rechecked is None:
                     raise AgnesI2VError(f"clip {segment_index}: 口型复检未完成，未取得完整有效证据")
                 ok = rechecked == {expected_side}
