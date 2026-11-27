@@ -96,6 +96,8 @@ def transcribe_audio(audio_path: Path, config: Config) -> dict[str, Any]:
         if state.get("result") is not None:
             return _result(state["result"], state)
         if state.get("status") in {"FAILED", "CANCELED"}:
+            if state.get("code") == "ASR_RESPONSE_HAVE_NO_WORDS":
+                raise NoSpeechError("Fun-ASR 未识别到可用语音")
             raise RuntimeError("Fun-ASR 任务已失败：" + str(state.get("code") or state["status"]))
         if state.get("status") == "SUBMITTING" and not state.get("task_id"):
             raise RuntimeError("Fun-ASR 上次提交结果未知，需核对云端任务，禁止自动重复付费提交")
@@ -146,6 +148,8 @@ def transcribe_audio(audio_path: Path, config: Config) -> dict[str, Any]:
                 _save(path, state)
                 return _result(state["result"], state)
             if state["status"] in {"FAILED", "CANCELED"}:
+                if state.get("code") == "ASR_RESPONSE_HAVE_NO_WORDS":
+                    raise NoSpeechError("Fun-ASR 未识别到可用语音")
                 raise RuntimeError("Fun-ASR 识别失败：" + str(state.get("code") or state["status"]))
             time.sleep(2)
         raise TimeoutError("Fun-ASR 等待超时，已保存任务ID，下次继续查询")

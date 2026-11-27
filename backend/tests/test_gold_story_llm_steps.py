@@ -792,7 +792,7 @@ def test_repair_rejects_reordered_or_reused_source(monkeypatch, quotes):
     monkeypatch.setattr(llm_steps, '_chat_json', lambda *a: {
         'repair_confidence': .9, 'lines': [
             {'speaker': '未知', 'text': t, 'source_quote': t, 'status': 'ok'} for t in quotes]})
-    with pytest.raises(llm_steps.ModelOutputError, match='out of order or overlapping'):
+    with pytest.raises(llm_steps.ModelOutputError, match='out of order'):
         llm_steps.repair_transcript(title='', transcript='先说\n后说')
 
 
@@ -1536,13 +1536,13 @@ def test_repair_bad_source_indices_never_fall_back_to_valid_quote(monkeypatch, s
         llm_steps.repair_transcript(title='', transcript='甲\n乙\n丙')
 
 
-@pytest.mark.parametrize('ranges', [[(1, 2), (2, 3)], [(3, 3), (1, 1)]])
+@pytest.mark.parametrize('ranges', [[(3, 3), (1, 1)]])
 def test_repair_indexed_ranges_reject_overlap_and_reordering(monkeypatch, ranges):
     monkeypatch.setattr(llm_steps, '_chat_json', lambda *a, **k: {
         'repair_confidence': 0.9, 'lines': [
             {'start_line': start, 'end_line': end, 'source_quote': '重复', 'text': '重复', 'status': 'ok'}
             for start, end in ranges]})
-    with pytest.raises(llm_steps.ModelOutputError, match='out of order or overlapping'):
+    with pytest.raises(llm_steps.ModelOutputError, match='out of order'):
         llm_steps.repair_transcript(title='', transcript='重复\n重复\n重复')
 
 
@@ -1578,10 +1578,8 @@ def test_h2_short_draft_gets_feedback_without_restarting_upstream(monkeypatch, r
     if recovered:
         assert len(llm_steps.extract_story_raw(title="", transcript="完整原文事实")["story_raw"]) >= 80
     else:
-        with pytest.raises(llm_steps.ModelOutputError) as exc:
+        with pytest.raises(llm_steps.SourceRejected, match="source_too_short"):
             llm_steps.extract_story_raw(title="", transcript="完整原文事实")
-        assert _execution_failure(exc.value, "LLM")["retryable"] is False
-        assert _execution_failure(exc.value, "LLM")["failure_kind"] == "model_output"
     assert len(calls) == 2
     assert "完整原文事实" in calls[1]
     assert "实际字符数=78" in calls[1]
@@ -1595,8 +1593,8 @@ def test_h0c_range_correction_stays_local_and_bounded(monkeypatch, recovers):
         calls.append(user)
         valid = recovers and len(calls) == 2
         return {"repair_confidence": .9, "lines": [
-            {"start_line": 1, "end_line": 1 if valid else 2, "text": "原问", "status": "ok"},
-            {"start_line": 2, "end_line": 2, "text": "原答", "status": "ok"},
+            {"start_line": 1 if valid else 2, "end_line": 1 if valid else 2, "text": "原问", "status": "ok"},
+            {"start_line": 2 if valid else 1, "end_line": 2 if valid else 1, "text": "原答", "status": "ok"},
         ]}
     monkeypatch.setattr(llm_steps, "_chat_json", chat)
     if recovers:
@@ -1620,3 +1618,54 @@ def test_h0c_does_not_retry_content_rejection(monkeypatch):
     with pytest.raises(llm_steps.SourceRejected):
         llm_steps.repair_transcript(title="", transcript="无关碎片")
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("ranges", [[(1, 1), (1, 1)], [(1, 2), (2, 2)]])
+def test_h0c_shared_context_is_not_a_source_order_error(monkeypatch, ranges):
+    calls = []
+    def chat(system, user):
+        calls.append(user)
+        return {"repair_confidence": .9, "lines": [
+            {"start_line": a, "end_line": b, "text": text, "status": "ok"}
+            for (a, b), text in zip(ranges, ["谁弄的？", "杯子自己跳下来。"])]}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    source = "谁弄的？杯子自己跳下来。\n杯子自己跳下来。"
+    out = llm_steps.repair_transcript(title="", transcript=source)
+    assert len(calls) == 1
+    assert [r["text"] for r in out["lines"]] == ["谁弄的？", "杯子自己跳下来。"]
+    raw_lines = source.splitlines(keepends=True)
+    assert [r["source_quote"] for r in out["lines"]] == ["".join(raw_lines[a-1:b]) for a,b in ranges]
+
+
+@pytest.mark.parametrize("minimum,chars,passes", [(100, 87, False), (120, 110, False), (100, 105, True)])
+def test_h2_enforces_actual_admission_minimum_before_downstream(monkeypatch, minimum, chars, passes):
+    calls = []
+    def chat(system, user):
+        calls.append(user)
+        return {"story_raw": "字" * chars, "has_complete_arc": True, "extract_confidence": .9}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    if passes:
+        assert len(llm_steps.extract_story_raw(title="", transcript="来源", min_story_raw_chars=minimum)["story_raw"]) == chars
+        assert len(calls) == 1
+    else:
+        with pytest.raises(llm_steps.SourceRejected, match=f"{chars}<{minimum}"):
+            llm_steps.extract_story_raw(title="", transcript="来源", min_story_raw_chars=minimum)
+        assert len(calls) == 2
+        assert f"低于{minimum}字入库门槛" in calls[1]
+
+
+@pytest.mark.parametrize("index", [2, 0, True, 4])
+def test_uncertainty_evidence_is_taken_from_original_index(monkeypatch, index):
+    rows = [{"status": "vague", "source_quote": "书在那哩", "text": "书在那哩"}]
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **k: {"reviews": [
+        {"index": 1, "meaning_supported": True, "uncertain_facts": [], "reason": "指向已明确的书包",
+         "evidence_quote_index": index, "evidence_quote": "模型抄错的内容"}]})
+    if index == 2 and type(index) is int:
+        note = llm_steps._review_uncertain_lines("书包在这里\n书在那哩", rows)
+        assert rows[0]["status"] == "ok"
+        assert "模型抄错的内容" not in note
+        assert "书在那哩" in note
+    else:
+        with pytest.raises(llm_steps.ModelOutputError, match="invalid evidence index"):
+            llm_steps._review_uncertain_lines("书包在这里\n书在那哩", rows)
+        assert rows[0]["status"] == "vague"

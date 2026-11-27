@@ -822,3 +822,25 @@ def test_cached_fun_layout_migrates_without_inference_or_download(tmp_path, monk
     assert refreshed['transcript_quality_score']>=cfg.gold_story_ocr_quality_min
     assert refreshed['cross_check']['available'] is False
     assert out.read_text().strip().replace('\n','')==_FUN_SPEECH
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_cloud_no_words_failure_is_no_speech_without_resubmission(tmp_path, monkeypatch, cached):
+    import json
+    from types import SimpleNamespace
+    from app.services.gold_story.transcript import aliyun
+    cfg, audio, cache, _ = _cloud_setup(tmp_path)
+    state = {"task_id": "no-words", "status": "FAILED" if cached else "RUNNING"}
+    if cached:
+        state["code"] = "ASR_RESPONSE_HAVE_NO_WORDS"
+    cache.write_text(json.dumps(state))
+    calls = []
+    def request(method, url, **kwargs):
+        calls.append((method, url))
+        assert method == "GET" and url.endswith("/tasks/no-words")
+        return SimpleNamespace(json=lambda: {"output": {"task_status": "FAILED", "code": "ASR_RESPONSE_HAVE_NO_WORDS"}})
+    monkeypatch.setattr(aliyun, "_request", request)
+    with pytest.raises(aliyun.NoSpeechError):
+        aliyun.transcribe_audio(audio, cfg)
+    assert len(calls) == (0 if cached else 1)
+    assert json.loads(cache.read_text())["task_id"] == "no-words"
