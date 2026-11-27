@@ -99,6 +99,21 @@ def _transcript_path(config: Config, ref: MediaRef) -> Path:
     return config.gold_story_transcript_dir / f"{ref.source_id}.txt"
 
 
+def _asr_primary_result(asr: dict[str, Any], title: str, duration_sec: float) -> dict[str, Any]:
+    row = {**asr, "source": "asr", "avg_confidence": None,
+           "text": gs_aliyun.format_asr_text(str(asr.get("text") or ""))}
+    row["quality_score"] = gs_transcript_merge.score_transcript_text(row["text"], title=title, duration_sec=duration_sec)
+    return row
+
+
+def _asr_only_transcription(row: dict[str, Any], cfg: Config) -> dict[str, Any]:
+    cross = gs_transcript_merge.cross_check_transcripts(None, row, min_agreement=cfg.gold_story_transcript_cross_check_min_agreement)
+    cross["reason"] = "asr_primary_subtitle_check_not_requested"
+    return {**row, "ocr_attempted": False, "asr_attempted": True, "asr_skipped": False,
+            "diagnostics": {"ocr": None, "asr": row.get("diagnostics"), "asr_failure": None},
+            "cross_check": cross, "candidates": [row]}
+
+
 def _resolve_transcription(
     *,
     video_path: Path,
@@ -118,6 +133,19 @@ def _resolve_transcription(
     asr_attempted = False
     skip_asr = False
 
+    no_speech_error: gs_aliyun.NoSpeechError | None = None
+    if cfg.gold_story_asr_provider == "fun-asr" and not cfg.gold_story_transcript_cross_check:
+        asr_attempted = True
+        try:
+            asr_result = _asr_primary_result(gs_aliyun.transcribe_audio(audio_path, cfg), title, float(duration_sec or 0))
+            candidates.append(asr_result)
+            if asr_result["quality_score"] >= cfg.gold_story_ocr_quality_min:
+                logger.info("gold_story Fun-ASR primary accepted bvid=%s quality=%.3f OCR=not_required", ref.source_id, asr_result["quality_score"])
+                return _asr_only_transcription(asr_result, cfg)
+        except gs_aliyun.NoSpeechError as exc:
+            no_speech_error = exc
+            asr_failure = {"error": str(exc), "provider": "fun-asr"}
+
     try_ocr = gs_subtitle_ocr.should_try_ocr(video_path, config=cfg, workspace=workspace)
     if try_ocr:
         try:
@@ -131,7 +159,7 @@ def _resolve_transcription(
             )
             if str(ocr_result.get("text") or "").strip():
                 candidates.append(ocr_result)
-                skip_asr = gs_subtitle_ocr.should_skip_asr_after_ocr(ocr_result, cfg)
+                skip_asr = not asr_attempted and gs_subtitle_ocr.should_skip_asr_after_ocr(ocr_result, cfg)
                 if skip_asr:
                     # 允许跳过 ASR 节省时间，但交叉验证需要第二路：
                     # 用 `GOLD_STORY_TRANSCRIPT_CROSS_CHECK` 控制是否强制跑两路。
@@ -158,7 +186,7 @@ def _resolve_transcription(
                 exc,
             )
 
-    if not skip_asr:
+    if not skip_asr and not asr_attempted:
         try:
             asr_attempted = True
             if cfg.gold_story_asr_provider == "fun-asr":
@@ -217,6 +245,8 @@ def _resolve_transcription(
             logger.warning("gold_story recovery OCR failed bvid=%s: %s", ref.source_id, exc)
 
     if not candidates:
+        if no_speech_error is not None:
+            raise no_speech_error
         raise RuntimeError("both OCR and ASR returned empty transcript")
 
     picked = gs_transcript_merge.pick_transcript_candidate(
@@ -386,6 +416,27 @@ def transcribe_media(
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     metadata = read_transcript_metadata(cfg, ref.source_id, out_path)
+    if (skip_existing and out_path.exists() and metadata.get("asr_provider") == "fun-asr"
+            and cfg.gold_story_asr_provider == "fun-asr" and not cfg.gold_story_transcript_cross_check
+            and metadata.get("asr_text_format") != gs_aliyun.TEXT_FORMAT_VERSION):
+        old_asr = next((row for row in metadata.get("transcript_candidates", [])
+                        if row.get("source") == "asr" and row.get("engine") == "aliyun-fun-asr"), None)
+        if old_asr:
+            download = metadata.get("download") or {}
+            diagnostic = (metadata.get("transcript_diagnostics") or {}).get("asr") or {}
+            old_asr = {**old_asr, "diagnostics": {**diagnostic, "text_format": gs_aliyun.TEXT_FORMAT_VERSION}}
+            row = _asr_primary_result(old_asr, str(download.get("title") or ""), float(download.get("duration") or 0))
+            if row["quality_score"] >= cfg.gold_story_ocr_quality_min:
+                refreshed = _asr_only_transcription(row, cfg)
+                metadata["previous_transcript_candidates"] = metadata.get("transcript_candidates")
+                metadata["previous_transcript_diagnostics"] = metadata.get("transcript_diagnostics")
+                metadata.update(engine=row.get("engine"), model=row.get("model"), transcript_backend="asr",
+                    transcript_candidates=refreshed["candidates"], transcript_quality_score=row["quality_score"],
+                    cross_check=refreshed["cross_check"], transcript_diagnostics=refreshed["diagnostics"],
+                    asr_text_format=gs_aliyun.TEXT_FORMAT_VERSION)
+                out_path.write_text(row["text"] + "\n", encoding="utf-8")
+                write_metadata(ref=ref, metadata_dir=cfg.gold_story_media_workspace / "metadata", payload=metadata)
+
     provider_matches = (metadata.get("asr_provider", "whisper") == cfg.gold_story_asr_provider)
     if skip_existing and provider_matches and out_path.exists() and out_path.stat().st_size > 0:
         return {
@@ -447,6 +498,7 @@ def transcribe_media(
             "model": transcription["model"],
             "language": transcription.get("language"),
             "asr_provider": cfg.gold_story_asr_provider,
+            "asr_text_format": gs_aliyun.TEXT_FORMAT_VERSION if cfg.gold_story_asr_provider == "fun-asr" else None,
             "transcript_backend": transcription.get("source"),
             "transcript_quality_score": transcription.get("quality_score"),
             "cross_check": transcription.get("cross_check"),

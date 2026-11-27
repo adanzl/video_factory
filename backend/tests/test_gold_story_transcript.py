@@ -760,3 +760,65 @@ def test_completed_ocr_survives_parent_restart(tmp_path, monkeypatch, interrupte
     assert ocr._ocr_cache_path(video, cfg, tmp_path, source_id="BVcache", title="", duration_sec=None) != old
     video.write_bytes(b"first video");cfg.gold_story_ocr_fps += 1
     assert ocr._ocr_cache_path(video, cfg, tmp_path, source_id="BVcache", title="", duration_sec=None) != old
+
+
+_FUN_SPEECH = "想不想吃？想吃。给姐拿个玩具。摸摸头。蹲下。拍手。这样一小口就行。全世界最爱谁？冰激凌。最爱姐姐。只能选一个。爱妈妈。"
+
+
+def test_fun_format_preserves_original_and_avoids_long_line_penalty():
+    from app.services.gold_story.transcript.aliyun import format_asr_text
+    from app.services.gold_story.transcript.merge import score_transcript_text
+    formatted = format_asr_text(_FUN_SPEECH)
+    assert formatted.replace("\n", "") == _FUN_SPEECH
+    assert score_transcript_text(formatted, duration_sec=44) > score_transcript_text(_FUN_SPEECH, duration_sec=44)
+
+
+def test_fun_primary_skips_ocr_and_detection_for_readable_speech(tmp_path, monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.transcript import transcript as tx
+    cfg = Config();cfg.gold_story_asr_provider='fun-asr';cfg.gold_story_transcript_cross_check=False
+    monkeypatch.setattr(tx.gs_aliyun,'transcribe_audio',lambda *a,**k:{'text':_FUN_SPEECH,'segments':[],'engine':'aliyun-fun-asr','model':'fun-asr'})
+    monkeypatch.setattr(tx.gs_subtitle_ocr,'should_try_ocr',lambda *a,**k:pytest.fail('readable ASR must not detect/recognize captions'))
+    result=tx._resolve_transcription(video_path=tmp_path/'v.mp4',audio_path=tmp_path/'a.wav',ref=parse_media_ref('BV1pA4m1378V'),cfg=cfg,workspace=tmp_path,prompt=None,duration_sec=44)
+    assert result['quality_score']>=cfg.gold_story_ocr_quality_min
+    assert result['ocr_attempted'] is False
+    assert result['cross_check']['available'] is False
+    assert result['text'].replace('\n','')==_FUN_SPEECH
+
+
+def test_fun_weak_speech_still_gets_one_ocr_fallback(tmp_path, monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.transcript import transcript as tx
+    cfg=Config();cfg.gold_story_asr_provider='fun-asr';cfg.gold_story_transcript_cross_check=False
+    seen=[]
+    def cloud(*a,**k):seen.append('asr');return {'text':'啊。','segments':[],'engine':'aliyun-fun-asr','model':'fun-asr'}
+    def captions(*a,**k):seen.append('ocr');return {'text':_FUN_SPEECH,'segments':[],'engine':'rapidocr','source':'ocr','quality_score':.9}
+    monkeypatch.setattr(tx.gs_aliyun,'transcribe_audio',cloud)
+    monkeypatch.setattr(tx.gs_subtitle_ocr,'should_try_ocr',lambda *a,**k:False)
+    monkeypatch.setattr(tx.gs_subtitle_ocr,'ocr_models_ready',lambda *a:True)
+    monkeypatch.setattr(tx.gs_subtitle_ocr,'transcribe_video_ocr_subprocess',captions)
+    tx._resolve_transcription(video_path=tmp_path/'v.mp4',audio_path=tmp_path/'a.wav',ref=parse_media_ref('BV1pA4m1378V'),cfg=cfg,workspace=tmp_path,prompt=None,duration_sec=44)
+    assert seen==['asr','ocr']
+
+
+def test_cached_fun_layout_migrates_without_inference_or_download(tmp_path, monkeypatch):
+    import json
+    from app.config import Config
+    from app.services.gold_story.transcript import transcript as tx
+    cfg=Config();cfg.gold_story_asr_provider='fun-asr';cfg.gold_story_transcript_cross_check=False
+    cfg.gold_story_media_workspace=tmp_path/'media';cfg.gold_story_transcript_dir=tmp_path/'transcripts';cfg.gold_story_transcript_dir.mkdir()
+    sid='BV1pA4m1378V';out=cfg.gold_story_transcript_dir/(sid+'.txt');out.write_text(_FUN_SPEECH)
+    meta=cfg.gold_story_media_workspace/'metadata'/(sid+'.json');meta.parent.mkdir(parents=True)
+    old=[{'source':'ocr','text':'原字幕','quality_score':.6},{'source':'asr','engine':'aliyun-fun-asr','model':'fun-asr','text':_FUN_SPEECH,'quality_score':.1,'segments':[]}]
+    meta.write_text(json.dumps({'source_id':sid,'source':'bili','transcript_path':str(out),'asr_provider':'fun-asr','transcript_candidates':old,'download':{'duration':44},'transcript_diagnostics':{'asr':{'task_id':'existing-task'},'ocr':{'frame_count':10}}}))
+    monkeypatch.setattr(tx,'download_media',lambda *a,**k:pytest.fail('layout refresh must reuse stored result'))
+    monkeypatch.setattr(tx.gs_aliyun,'transcribe_audio',lambda *a,**k:pytest.fail('layout refresh must not pay again'))
+    result=tx.transcribe_media(sid,config=cfg)
+    assert result['action']=='skip'
+    refreshed=json.loads(meta.read_text())
+    assert refreshed['previous_transcript_candidates']==old
+    assert refreshed['previous_transcript_diagnostics']['ocr']['frame_count']==10
+    assert refreshed['transcript_diagnostics']['asr']['task_id']=='existing-task'
+    assert refreshed['transcript_quality_score']>=cfg.gold_story_ocr_quality_min
+    assert refreshed['cross_check']['available'] is False
+    assert out.read_text().strip().replace('\n','')==_FUN_SPEECH

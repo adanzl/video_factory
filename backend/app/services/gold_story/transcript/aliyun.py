@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,13 @@ from app.config import Config
 _BASE = "https://dashscope.aliyuncs.com/api/v1"
 _MODEL = "fun-asr"
 _PARAMETERS = {"channel_id": [0], "disfluency_removal_enabled": False}
+
+TEXT_FORMAT_VERSION = "sentence_lines_v1"
+
+
+def format_asr_text(text: str) -> str:
+    """仅在原有句末插入换行，保留全部原文字词与标点。"""
+    return re.sub(r"(?<=[。！？!?；;])(?=[^\n])", "\n", str(text or "").strip())
 
 
 class NoSpeechError(ValueError):
@@ -57,11 +65,12 @@ def _result(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         for track in payload.get("transcripts", []) for row in track.get("sentences", [])
     ]
     text = "\n".join(str(track.get("text") or "").strip() for track in payload.get("transcripts", [])).strip()
+    text = format_asr_text(text)
     if not text:
         raise NoSpeechError("Fun-ASR 未识别到可用语音")
     return {"text": text, "segments": segments, "engine": "aliyun-fun-asr", "model": _MODEL,
             "diagnostics": {"task_id": state.get("task_id"), "usage": state.get("usage"),
-                            "properties": payload.get("properties"), "provider": "fun-asr"}}
+                            "properties": payload.get("properties"), "provider": "fun-asr", "text_format": TEXT_FORMAT_VERSION}}
 
 
 def transcribe_audio(audio_path: Path, config: Config) -> dict[str, Any]:

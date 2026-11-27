@@ -41,7 +41,7 @@ from app.services.gold_story.transcript import (
     transcribe_bilibili,
 )
 from app.services.gold_story.transcript.download import VideoTooLongError, normalize_bv
-from app.services.gold_story.transcript.aliyun import NoSpeechError
+from app.services.gold_story.transcript.aliyun import NoSpeechError, TEXT_FORMAT_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -265,7 +265,9 @@ def process_candidate(
     need_transcript = tx is None and (force_transcript or (not transcript_text and not skip_transcript))
     if tx is None and transcript_text and not skip_transcript and cfg.gold_story_asr_provider == "fun-asr":
         from app.services.gold_story.transcript.transcript import read_transcript_metadata
-        if read_transcript_metadata(cfg, candidate.source_id, transcript_path).get("asr_provider") != "fun-asr":
+        cached = read_transcript_metadata(cfg, candidate.source_id, transcript_path)
+        if (cached.get("asr_provider") != "fun-asr" or
+                (not cfg.gold_story_transcript_cross_check and cached.get("asr_text_format") != TEXT_FORMAT_VERSION)):
             need_transcript = True
     if need_transcript:
         try:
