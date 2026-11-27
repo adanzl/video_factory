@@ -1,3 +1,4 @@
+import pytest
 """金故事 H0b 多源逐字稿融合测试。"""
 
 from app.config import Config
@@ -270,3 +271,19 @@ def test_score_transcript_penalizes_stroke_ocr_confusions():
         {"text": clean, "quality_score": clean_score},
         cfg,
     )
+
+
+def test_asr_english_is_not_scored_as_chinese_ocr_noise():
+    text="What's your name?\nMy name is Paul.\nHow old are you?\nI am three.\nWhen is your birthday?\nI don't know."
+    assert tm.score_transcript_text(text,source="asr",duration_sec=30)>=0.55
+    assert tm.score_transcript_text(text,source="ocr",duration_sec=30)<0.55
+
+
+def test_asr_chinese_does_not_get_ocr_shape_confusion_penalty():
+    text="你怎么告诉我的？\n我告诉过你呀。\n你说的是什么意思？\n我说不能拿扇子。\n那我就把扇子收起来。\n好，这次我记住了。"
+    assert tm.score_transcript_text(text,source="asr",duration_sec=30)>tm.score_transcript_text(text,source="ocr",duration_sec=30)
+
+
+@pytest.mark.parametrize("text",["", "!!!", "12345", "https://bilibili.com\nhttps://bilibili.com"])
+def test_asr_empty_nonlinguistic_or_link_noise_stays_low_quality(text):
+    assert tm.score_transcript_text(text,source="asr",duration_sec=30)<0.55

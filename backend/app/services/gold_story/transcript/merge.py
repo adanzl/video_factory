@@ -19,6 +19,8 @@ _EMAIL_URL_RE = re.compile(
 )
 _LATIN_NOISE_RE = re.compile(r"^[A-Za-z0-9._%+\-]{2,}$")
 
+ASR_QUALITY_VERSION = "asr-language-v1"
+
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _GARBLED_RE = re.compile(r"[^\u4e00-\u9fffA-Za-z0-9，。！？、；：\"\"''（）…\\s]")
 _REPEAT_RE = re.compile(r"(.{2,8})\1{2,}")
@@ -98,6 +100,7 @@ def score_transcript_text(
     title: str = "",
     duration_sec: float = 0.0,
     avg_confidence: float | None = None,
+    source: str = "ocr",
 ) -> float:
     """机读质量分 0–1，用于 OCR / ASR 选主稿。"""
     raw = str(text or "").strip()
@@ -107,8 +110,10 @@ def score_transcript_text(
 
     total = len(compact)
     cjk_count = len(_CJK_RE.findall(compact))
-    cjk_ratio = cjk_count / total
-    garbled_ratio = len(_GARBLED_RE.findall(compact)) / total
+    is_asr = source == "asr"
+    cjk_ratio = (sum(ch.isalpha() for ch in compact) if is_asr else cjk_count) / total
+    garbled_ratio = (sum(not (ch.isalnum() or unicodedata.category(ch).startswith("P")) for ch in compact)
+                     if is_asr else len(_GARBLED_RE.findall(compact))) / total
     repeat_penalty = 0.15 if _REPEAT_RE.search(compact) else 0.0
 
     title_chars = [c for c in str(title or "") if _CJK_RE.match(c)]
@@ -127,9 +132,11 @@ def score_transcript_text(
     if avg_confidence is not None:
         conf_bonus = max(0.0, min(float(avg_confidence), 1.0)) * 0.15
 
-    overlay_penalty = _overlay_line_ratio(raw) * 0.25
-    noise_penalty = _noise_line_ratio(raw) * 0.45
-    variant_ratio = _near_variant_line_ratio(raw)
+    # OCR 水印、纯拉丁词、形近字和跨帧变体规则不能用于语音识别结果。
+    overlay_penalty = 0.0 if is_asr else _overlay_line_ratio(raw) * 0.25
+    noise_penalty = (sum(bool(_EMAIL_URL_RE.search(ln)) for ln in lines) / len(lines) if is_asr
+                     else _noise_line_ratio(raw)) * 0.45
+    variant_ratio = 0.0 if is_asr else _near_variant_line_ratio(raw)
     # 变体簇 ≥35%：典型无字幕误 OCR，重罚到跳过 ASR 阈值以下
     variant_penalty = 0.0
     if variant_ratio >= 0.35:
@@ -141,7 +148,7 @@ def score_transcript_text(
         # 保留其他噪声、形近字检测，质量分本身不用于放行交叉验证。
         variant_penalty *= max(0.1, min(1.0, (1.0 - float(avg_confidence)) / 0.1))
 
-    confusion_ratio = _ocr_confusion_char_ratio(raw)
+    confusion_ratio = 0.0 if is_asr else _ocr_confusion_char_ratio(raw)
     confusion_penalty = 0.0
     if confusion_ratio >= 0.12:
         confusion_penalty = 0.18 + min(confusion_ratio, 0.35) * 0.55
@@ -250,6 +257,7 @@ def pick_transcript_candidate(
             title=title,
             duration_sec=duration_sec,
             avg_confidence=row.get("avg_confidence"),
+            source=str(row.get("source") or "ocr"),
         )
         scored.append({**row, "quality_score": quality})
 

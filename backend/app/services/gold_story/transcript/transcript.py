@@ -102,7 +102,7 @@ def _transcript_path(config: Config, ref: MediaRef) -> Path:
 def _asr_primary_result(asr: dict[str, Any], title: str, duration_sec: float) -> dict[str, Any]:
     row = {**asr, "source": "asr", "avg_confidence": None,
            "text": gs_aliyun.format_asr_text(str(asr.get("text") or ""))}
-    row["quality_score"] = gs_transcript_merge.score_transcript_text(row["text"], title=title, duration_sec=duration_sec)
+    row["quality_score"] = gs_transcript_merge.score_transcript_text(row["text"], title=title, duration_sec=duration_sec, source="asr")
     return row
 
 
@@ -125,7 +125,7 @@ def _resolve_transcription(
     title: str = "",
     duration_sec: float | None = None,
 ) -> dict[str, Any]:
-    """OCR 优先（烧录字幕，子进程隔离）→ 必要时 Whisper ASR 兜底。"""
+    """Fun-ASR 主路；低机读质量或要求双路时才运行字幕 OCR。"""
     candidates: list[dict[str, Any]] = []
     ocr_result: dict[str, Any] | None = None
     asr_result: dict[str, Any] | None = None
@@ -418,7 +418,8 @@ def transcribe_media(
     metadata = read_transcript_metadata(cfg, ref.source_id, out_path)
     if (skip_existing and out_path.exists() and metadata.get("asr_provider") == "fun-asr"
             and cfg.gold_story_asr_provider == "fun-asr" and not cfg.gold_story_transcript_cross_check
-            and metadata.get("asr_text_format") != gs_aliyun.TEXT_FORMAT_VERSION):
+            and (metadata.get("asr_text_format") != gs_aliyun.TEXT_FORMAT_VERSION
+                 or metadata.get("asr_quality_version") != gs_transcript_merge.ASR_QUALITY_VERSION)):
         old_asr = next((row for row in metadata.get("transcript_candidates", [])
                         if row.get("source") == "asr" and row.get("engine") == "aliyun-fun-asr"), None)
         if old_asr:
@@ -433,7 +434,8 @@ def transcribe_media(
                 metadata.update(engine=row.get("engine"), model=row.get("model"), transcript_backend="asr",
                     transcript_candidates=refreshed["candidates"], transcript_quality_score=row["quality_score"],
                     cross_check=refreshed["cross_check"], transcript_diagnostics=refreshed["diagnostics"],
-                    asr_text_format=gs_aliyun.TEXT_FORMAT_VERSION)
+                    asr_text_format=gs_aliyun.TEXT_FORMAT_VERSION,
+                    asr_quality_version=gs_transcript_merge.ASR_QUALITY_VERSION)
                 out_path.write_text(row["text"] + "\n", encoding="utf-8")
                 write_metadata(ref=ref, metadata_dir=cfg.gold_story_media_workspace / "metadata", payload=metadata)
 
@@ -499,6 +501,7 @@ def transcribe_media(
             "language": transcription.get("language"),
             "asr_provider": cfg.gold_story_asr_provider,
             "asr_text_format": gs_aliyun.TEXT_FORMAT_VERSION if cfg.gold_story_asr_provider == "fun-asr" else None,
+            "asr_quality_version": gs_transcript_merge.ASR_QUALITY_VERSION if cfg.gold_story_asr_provider == "fun-asr" else None,
             "transcript_backend": transcription.get("source"),
             "transcript_quality_score": transcription.get("quality_score"),
             "cross_check": transcription.get("cross_check"),
