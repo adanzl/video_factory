@@ -6756,3 +6756,32 @@ def test_short_grounded_source_retains_content_provenance(monkeypatch):
     assert [r["source_seed_ids"] for r in content]==[[i] for i in range(1,9)]
     assert all(r["source_plan"] for r in plan)
     assert [r["speaker"] for r in content]==owners
+
+
+@pytest.mark.parametrize("shape_only", [True, False])
+def test_saved_source_shape_candidate_repairs_only_bad_line(monkeypatch, shape_only):
+    from app.services.gold_story.gold_chat import status
+    candidate={"gold_source_grounded":True,"source_raw":"先问姓名，然后追问生日。",
+      "dialogue":[{"speaker":"灿灿","line":"你的名字叫什么呢？"},{"speaker":"昭昭","line":"不知道？You don't know？真的不知道？"}],
+      "gold_source_line_plan":[{"line":1,"speaker":"灿灿","role":"content","source_seed_ids":[1]},
+                               {"line":2,"speaker":"昭昭","role":"content","source_seed_ids":[2]}],
+      "fill_failures":[[2,"原句","须 8–24 字并以句末标点收尾" if shape_only else "缺少关键来源事实"]]}
+    for i in range(3,13):
+        speaker="灿灿" if i%2 else "昭昭"
+        candidate["dialogue"].append({"speaker":speaker,"line":"继续核对原文里的问答。"})
+        candidate["gold_source_line_plan"].append({"line":i,"speaker":speaker,"role":"content","source_seed_ids":[i]})
+    monkeypatch.setattr(status,"gold_chat_recovery",lambda r:{"revision":"same","candidate":candidate})
+    calls=[]
+    def revise(chat,exc,**kw):
+        from copy import deepcopy
+        calls.append(str(exc));out=deepcopy(chat);out["dialogue"][1]["line"]="You don't know？不知道？";return out,[2]
+    monkeypatch.setattr(gc,"_try_revise_draft",revise)
+    out=gc._recover_source_shape_candidate({})
+    if shape_only:
+        assert out["dialogue"][0]==candidate["dialogue"][0]
+        assert out["dialogue"][1]["speaker"]==candidate["dialogue"][1]["speaker"]
+        assert out["dialogue"][1]["line"]!="原句"
+        assert "fill_failures" not in out and len(calls)==1
+        assert len(candidate["dialogue"][1]["line"])>24
+    else:
+        assert out is None and calls==[]

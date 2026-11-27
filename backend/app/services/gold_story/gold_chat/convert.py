@@ -2167,6 +2167,40 @@ def _revise_line_indices(exc: BaseException, line_count: int) -> list[int]:
     return nums if len(nums) <= _REVISE_MAX_LINES else []
 
 
+def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | None:
+    """只修复来源未变、全稿齐全且至多三句长度不符的未导出候选。"""
+    from app.services.gold_story.gold_chat.status import gold_chat_recovery
+    from app.services.daily_story.story_types.n.validate import source_grounded_plan_valid
+    from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN
+    recovery = gold_chat_recovery(row)
+    if not recovery or not recovery.get("revision"):
+        return None
+    candidate = deepcopy(recovery.get("candidate"))
+    if (not isinstance(candidate, dict) or not source_grounded_plan_valid(candidate)
+            or len(candidate["dialogue"]) < CHAT_LINE_COUNT_MIN):
+        return None
+    failures = candidate.get("fill_failures")
+    if not isinstance(failures, list) or not 1 <= len(failures) <= _REVISE_MAX_LINES:
+        return None
+    if any(not isinstance(f, (list, tuple)) or len(f) != 3
+           or type(f[0]) is not int or not 1 <= f[0] <= len(candidate["dialogue"])
+           or not str(f[2]).startswith("须 8–24 字") for f in failures):
+        return None
+    for _ in range(_REVISE_MAX_TRIES):
+        issue = ValueError("；".join(f"第{f[0]}句{f[2]}（当前{len(candidate['dialogue'][f[0]-1]['line'])}字），只压缩冗余译述或语气，不截断完整原句" for f in failures))
+        revised = _try_revise_draft(candidate, issue, temperature=0.3)
+        if revised is None:
+            return None
+        candidate = revised[0]
+        failures = [f for f in failures if not (
+            8 <= len(candidate["dialogue"][f[0]-1]["line"]) <= 24
+            and re.search(r"[。！？…!?]$", candidate["dialogue"][f[0]-1]["line"]))]
+        if not failures:
+            candidate.pop("fill_failures", None)
+            return candidate
+    return None
+
+
 def _try_revise_draft(
     chat: dict[str, Any],
     exc: BaseException,
@@ -2557,7 +2591,9 @@ def convert_gold_chat(
             attempt_started = time.perf_counter()
             repair_budget = GoldChatRepairBudget(max_repairs=2, reserve_final=1)
             try:
-                chat = gold_story_to_gold_chat(deepcopy(row), repair_budget=repair_budget)
+                chat = _recover_source_shape_candidate(row) if draft_attempt == 1 else None
+                if chat is None:
+                    chat = gold_story_to_gold_chat(deepcopy(row), repair_budget=repair_budget)
                 # 类型以**表列/契约为准**，不许草稿自己改判：LLM 每次重掷都会
                 # 顺手把 story_type 写成它自己以为的类型（#135 实测：契约已固定
                 # N，116 次闸门里 63 次拿到 I，于是按 I 的四条硬卡判一篇 N 稿，

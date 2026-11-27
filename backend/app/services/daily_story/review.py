@@ -577,6 +577,12 @@ def _source_repeat_needs_semantic_review(story: dict, issue: dict) -> bool:
     if any(sum(ref in (p.get("source_seed_ids") or []) for p in plan if isinstance(p, dict)) != 1 for ref in refs):
         return False
     first, second = (str(item.get("intent") or "") for item in selected)
+    # 不同来源事实在扩写后可能仅剩一个关键字不同（比较对象、否定、评价）。
+    # 字符相似度不能直接判为同一件事；强制送入现有逐对语义重复审核。
+    if story.get("gold_source_grounded") is True:
+        from app.services.daily_story.story_types.n.validate import source_grounded_plan_valid
+        if source_grounded_plan_valid(story):
+            return True
     if _near_duplicate(first, second):
         return True
     # 极短原句未达到近义检测的长度下限；仅接受原文中确实重复出现的逐字短句。

@@ -4602,3 +4602,16 @@ def test_character_addresses_are_not_content_repetition():
     repeated=["作业没写。"]*8
     score,_=_score_redundancy(repeated)
     assert score<0
+
+
+def test_similar_expansions_of_different_source_facts_require_semantic_repeat_review():
+    from app.services.daily_story.review import collect_export_blocking_local_issues, _source_repeat_pairs
+    lines=["方诗语的妈妈看着有点好看，跟我妈妈不一样。", "你看着有点好笑，跟方诗语的妈妈不一样。"]
+    story={"source_raw":"方诗语的妈妈看着有点好看。你看着有点好笑。", "gold_source_grounded":True,
+           "dialogue":[{"speaker":"灿灿","line":line} for line in lines],
+           "gold_source_line_plan":[{"line":1,"role":"content","speaker":"灿灿","source_seed_ids":[1],"intent":"方诗语的妈妈看着有点好看"},
+                                    {"line":2,"role":"content","speaker":"灿灿","source_seed_ids":[2],"intent":"你看着有点好笑"}]}
+    assert _source_repeat_pairs(story)==[[1,2]]
+    assert not any(i["kind"]=="重复" for i in collect_export_blocking_local_issues(story))
+    story["gold_source_grounded"]=False
+    assert any(i["kind"]=="重复" for i in collect_export_blocking_local_issues(story))
