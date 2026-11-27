@@ -113,6 +113,8 @@ def _resolve_transcription(
     candidates: list[dict[str, Any]] = []
     ocr_result: dict[str, Any] | None = None
     asr_result: dict[str, Any] | None = None
+    asr_failure: dict[str, Any] | None = None
+    asr_attempted = False
     skip_asr = False
 
     try_ocr = gs_subtitle_ocr.should_try_ocr(video_path, config=cfg, workspace=workspace)
@@ -157,6 +159,7 @@ def _resolve_transcription(
 
     if not skip_asr:
         try:
+            asr_attempted = True
             asr_result = gs_whisper.transcribe_audio(audio_path, cfg, prompt=prompt)
             if str(asr_result.get("text") or "").strip():
                 asr_row = {
@@ -172,6 +175,16 @@ def _resolve_transcription(
                 asr_result = asr_row
                 candidates.append(asr_row)
         except Exception as exc:
+            failed_result = getattr(exc, "result", None)
+            if isinstance(failed_result, dict):
+                # 不可用 ASR 保留为诊断，不能作为可选来源或双路印证。
+                asr_failure = {"error": str(exc), "result": failed_result}
+                failure_path = workspace / "metadata" / f"{ref.source_id}.asr-failure.json"
+                failure_path.parent.mkdir(parents=True, exist_ok=True)
+                failure_path.write_text(json.dumps({
+                    "source_id": ref.source_id, "audio_path": str(audio_path),
+                    "video_path": str(video_path), "asr_failure": asr_failure,
+                }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             if not candidates:
                 raise
             logger.warning(
@@ -232,8 +245,15 @@ def _resolve_transcription(
         "quality_warn": picked.get("quality_warn"),
         "avg_confidence": picked.get("avg_confidence"),
         "ocr_attempted": ocr_result is not None,
-        "asr_attempted": asr_result is not None,
+        "asr_attempted": asr_attempted,
         "asr_skipped": skip_asr,
+        "diagnostics": {
+            "ocr": {key: ocr_result.get(key) for key in (
+                "subtitle_region", "frame_count", "ocr_rows", "filtered_text", "ocr_filter", "quality_warn")}
+                if ocr_result is not None else None,
+            "asr": asr_result.get("diagnostics") if asr_result is not None else None,
+            "asr_failure": asr_failure,
+        },
         "cross_check": cross_check,
         "candidates": [
             {
@@ -334,6 +354,7 @@ def transcribe_collection_clip(source: str, media: dict[str, Any], clip: dict[st
     result = {"action": "ok", "stage": "transcription", "transcript_path": str(out_path), "source_clip": provenance,
               "transcript_backend": transcription.get("source"),
               "cross_check": transcription.get("cross_check"),
+              "transcript_diagnostics": transcription.get("diagnostics"),
               "transcript_candidates": transcription.get("candidates") or []}
     write_metadata(ref=ref, metadata_dir=workspace / "metadata", payload={**result,
         "video_path": str(video), "audio_path": str(audio), "download": media.get("metadata")})
@@ -365,6 +386,7 @@ def transcribe_media(
             "cross_check": metadata.get("cross_check"),
             "transcript_backend": metadata.get("transcript_backend"),
             "transcript_candidates": metadata.get("transcript_candidates") or [],
+            "transcript_diagnostics": metadata.get("transcript_diagnostics"),
         }
 
     workspace = cfg.gold_story_media_workspace
@@ -413,6 +435,7 @@ def transcribe_media(
             "transcript_quality_score": transcription.get("quality_score"),
             "cross_check": transcription.get("cross_check"),
             "transcript_candidates": transcription.get("candidates") or [],
+            "transcript_diagnostics": transcription.get("diagnostics"),
             "transcript_path": str(out_path),
             "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
@@ -429,6 +452,7 @@ def transcribe_media(
         "quality_score": transcription.get("quality_score"),
         "cross_check": transcription.get("cross_check"),
         "transcript_candidates": transcription.get("candidates") or [],
+        "transcript_diagnostics": transcription.get("diagnostics"),
     }
 
 

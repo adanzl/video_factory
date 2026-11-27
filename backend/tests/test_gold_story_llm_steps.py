@@ -17,7 +17,8 @@ def _transcript_evidence():
 
 def _transcript_review(**changes):
     return {"content_complete": True, "key_facts_supported": True, "no_critical_conflict": True,
-            "partial_scene_only": False, "reason": "两路可核实问答与值日表结果", **changes}
+            "partial_scene_only": False, "material_issues": [],
+            "reason": "两路可核实问答与值日表结果", **changes}
 
 
 def test_reconcile_uses_only_original_source_and_independent_review(monkeypatch):
@@ -45,10 +46,57 @@ def test_reconcile_uses_only_original_source_and_independent_review(monkeypatch)
     {"no_critical_conflict": False}, {"partial_scene_only": True},
 ])
 def test_reconcile_reviewer_can_veto_choice(monkeypatch, change):
-    answers = iter([{"source": "ocr", "reason": "先选择"}, _transcript_review(**change)])
+    kinds = {"content_complete": "missing_fact", "key_facts_supported": "unsupported_fact",
+             "no_critical_conflict": "conflicting_fact", "partial_scene_only": "partial_event"}
+    issue = {"kind": kinds[next(iter(change))], "source": "ocr", "quote": "妈妈问今晚谁洗碗",
+             "fact": "谁承担洗碗任务尚未核实", "impact": "影响事件起因及责任归属"}
+    answers = iter([{"source": "ocr", "reason": "先选择"},
+                    _transcript_review(material_issues=[issue], **change)])
     monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
     result = llm_steps.reconcile_transcripts(_transcript_evidence())
     assert result["status"] == "unresolved"
+    assert "text" not in result
+
+
+@pytest.mark.parametrize("issues", [None, "缺结尾", [], [
+    {"kind": "missing_fact", "source": "asr", "quote": "模型自己补写的原文",
+     "fact": "缺少结局", "impact": "无法确认最终结果"},
+], [
+    {"kind": "missing_fact", "source": "title", "quote": "妈妈问今晚谁洗碗",
+     "fact": "缺少起因", "impact": "无法确认事件"},
+], [
+    {"kind": "missing_fact", "source": "ocr", "quote": "妈妈问今晚谁洗碗",
+     "fact": "", "impact": "漏了一句话"},
+]])
+def test_reconcile_failure_requires_traceable_material_fact(monkeypatch, issues):
+    answers = iter([{"source": "ocr", "reason": "选择原始来源"},
+                    _transcript_review(content_complete=False, material_issues=issues)])
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
+    with pytest.raises(llm_steps.ModelOutputError, match="material"):
+        llm_steps.reconcile_transcripts(_transcript_evidence())
+
+
+def test_reconcile_positive_flags_cannot_hide_material_conflict(monkeypatch):
+    issue = {"kind": "conflicting_fact", "source": "ocr", "quote": "今天轮到你",
+             "fact": "责任归属有冲突", "impact": "无法确认由谁执行"}
+    answers = iter([{"source": "ocr", "reason": "选择原始来源"},
+                    _transcript_review(material_issues=[issue])])
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
+    with pytest.raises(llm_steps.ModelOutputError, match="matching material evidence"):
+        llm_steps.reconcile_transcripts(_transcript_evidence())
+
+
+def test_reconcile_missing_ending_stays_unresolved_with_original_evidence(monkeypatch):
+    evidence = [{"source": "ocr", "text": "谁负责洗碗？\n今天轮到弟弟。"},
+                {"source": "asr", "text": "谁负责洗碗？\n今天轮到弟弟。\n弟弟看完值日表，承认今天确实轮到自己。"}]
+    issue = {"kind": "partial_event", "source": "asr", "quote": "弟弟看完值日表，承认今天确实轮到自己。",
+             "fact": "弟弟核对值日表后承认责任", "impact": "候选漏掉实际已有的事件收束"}
+    answers = iter([{"source": "ocr", "reason": "选较短的一路"}, _transcript_review(
+        content_complete=False, partial_scene_only=True, material_issues=[issue])])
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
+    result = llm_steps.reconcile_transcripts(evidence)
+    assert result["status"] == "unresolved"
+    assert result["review"]["material_issues"] == [issue]
     assert "text" not in result
 
 
@@ -130,6 +178,31 @@ def test_reconcile_keeps_heterogeneous_segment_fields(monkeypatch):
         return {"source": "unresolved", "reason": "不能确认否定"}
     monkeypatch.setattr(llm_steps, "_chat_json", chat)
     assert llm_steps.reconcile_transcripts(evidence)["status"] == "unresolved"
+
+
+def test_reconcile_preserves_semantic_evidence_without_duplicate_visual_and_word_diagnostics(monkeypatch):
+    evidence = _transcript_evidence()
+    segment = {"text": evidence[0]["text"], "start": 0.0, "end": 8.0, "confidence": 0.93,
+               "observations": [{"image_path": "frame.jpg", "box": [[0, 0], [400, 0], [400, 40], [0, 40]]}] * 1000,
+               "words": [{"word": "对白", "start": 0.0, "end": 0.4, "probability": 0.93}] * 1000}
+    evidence[0]["segments"] = [segment]
+    calls = []
+    def chat(_system, user):
+        calls.append(user)
+        data = json.loads(user.split("\n【候选来源】")[0])
+        table = data[0]["segments"]
+        decoded = [dict(zip(table["columns"], row)) for row in table["rows"]]
+        assert data[0]["text"] == evidence[0]["text"]
+        assert decoded == [{k: v for k, v in segment.items() if k not in {"observations", "words"}}]
+        return {"source": "ocr", "reason": "完整来源"} if len(calls) % 2 else _transcript_review()
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    result = llm_steps.reconcile_transcripts(evidence)
+    assert result["status"] == "resolved"
+    assert len(segment["observations"]) == 1000 and len(segment["words"]) == 1000
+    segment["observations"].append({"image_path": "changed.jpg"})
+    updated = llm_steps.reconcile_transcripts(evidence, previous=result)
+    assert updated["evidence_hash"] != result["evidence_hash"]
+    assert len(calls) == 4
 
 
 def test_reconcile_still_rejects_oversized_compact_evidence(monkeypatch):
@@ -991,13 +1064,14 @@ def test_complete_scene_cannot_admit_vague_without_marker(monkeypatch, text):
     assert text in str(exc.value)
 
 
-def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch):
+@pytest.mark.parametrize("old_version", ["whole_source_v1", "whole_source_v2"])
+def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch, old_version):
     import hashlib
     import json
     evidence = _transcript_evidence()
     raw = json.dumps([{'source': x['source'], 'text': x['text'], 'segments': [],
                       'avg_confidence': None, 'engine': None} for x in evidence], ensure_ascii=False, sort_keys=True)
-    old = {'version': 'whole_source_v1', 'evidence_hash': hashlib.sha256(('whole_source_v1\n'+raw).encode()).hexdigest(),
+    old = {'version': old_version, 'evidence_hash': hashlib.sha256((old_version+'\n'+raw).encode()).hexdigest(),
            'selection': {'source': 'unresolved', 'reason': '旧规则按错字判断冲突'}}
     calls = []
     def chat(*a):
@@ -1006,7 +1080,7 @@ def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch):
     monkeypatch.setattr(llm_steps, '_chat_json', chat)
     result = llm_steps.reconcile_transcripts(evidence, previous=old)
     assert len(calls) == 2 and result['status'] == 'resolved'
-    assert result['version'] == 'whole_source_v2' and result['text'] == evidence[0]['text']
+    assert result['version'] == 'whole_source_v3' and result['text'] == evidence[0]['text']
 
 
 @pytest.mark.parametrize('end,next_start,duration,expected', [(20,20.4,800,20.4),(20,25,800,21),(20,19,800,20),(120,125,800,120),(20,None,20.2,20.2)])

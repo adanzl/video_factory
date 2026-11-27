@@ -388,7 +388,7 @@ class Config:
             "GOLD_STORY_WHISPER_COMPUTE_TYPE", "int8"
         ).strip()
         self.gold_story_whisper_vad_filter: bool = _bool(
-            "GOLD_STORY_WHISPER_VAD_FILTER", False
+            "GOLD_STORY_WHISPER_VAD_FILTER", True
         )
         # 金故事 H0b 烧录字幕 OCR（RapidOCR + PP-OCRv4 mobile）
         self.ocr_model_dir: Path = _path(

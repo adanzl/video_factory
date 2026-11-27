@@ -1,16 +1,16 @@
-"""H0b 烧录字幕 OCR：完整画面识别后按搜索带保留完整字框。"""
+"""H0b 烧录字幕 OCR：完整字框识别，按字幕带、排布和运动证据筛选。"""
 
 from __future__ import annotations
 
 import hashlib
 import json
 import logging
-import re
 import shutil
 import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,7 @@ from . import merge as gs_merge
 from .detect import (
     SubtitleRegion,
     detect_burned_subtitles,
+    detect_subtitle_region_from_images,
     ensure_ocr_readable_region,
     fallback_subtitle_region,
     probe_duration,
@@ -188,12 +189,6 @@ def filter_hits_by_majority_color(
     ]
 
 
-_WATERMARK_RE = re.compile(
-    r"(联系删除|如有侵权|侵权|来源[:：]|糖小果|陶泥|小猴子|bilibili)",
-    re.IGNORECASE,
-)
-
-
 def _preprocess_subtitle_crop(
     image: Any,
     *,
@@ -219,10 +214,8 @@ def filter_repeat_watermark_hits(
     *,
     min_repeat: int = 4,
 ) -> list[dict[str, Any]]:
-    """只过滤已知水印；短句重复可能是字幕停留或重复对白，不能据此删除。"""
-    return [hit for hit in hits
-            if str(hit.get("text") or "").strip()
-            and not _WATERMARK_RE.search(str(hit["text"]))]
+    """兼容旧入口：文字内容、重复次数均不能独立证明是水印。"""
+    return [hit for hit in hits if str(hit.get("text") or "").strip()]
 
 
 def infer_video_subtitle_fill_style(
@@ -255,7 +248,7 @@ def compose_frame_text(
 ) -> tuple[str, float]:
     """单帧多块 OCR：去掉小字号说明，保留文字块边界。
 
-    注：颜色筛选在片级 materialize_ocr_rows 完成后再 compose。
+    注：生产路径先在片级按完整字框与字幕排布筛选，不按颜色筛选。
     """
     _ = crop_h
     box_list = list(boxes) if boxes is not None else []
@@ -315,6 +308,9 @@ def _ocr_single_frame(args: tuple[float, str], *, search_top_ratio: float = 0.0)
     result = _worker_engine(str(image_path), use_cls=False)  # type: ignore[operator]
     empty = {
         "timestamp_sec": timestamp_sec,
+        "image_path": image_path,
+        "frame_width": int(proc.shape[1]) if image is not None else 0,
+        "frame_height": int(proc.shape[0]) if image is not None else 0,
         "hits": [],
         "text": "",
         "confidence": 0.0,
@@ -357,6 +353,7 @@ def _ocr_single_frame(args: tuple[float, str], *, search_top_ratio: float = 0.0)
                 "white_bg": float(white_bg),
                 "color_key": color_key,
                 "box_h": float(box_h),
+                "box": np.asarray(box, dtype=float).tolist() if box is not None else None,
             }
         )
     return {
@@ -365,7 +362,146 @@ def _ocr_single_frame(args: tuple[float, str], *, search_top_ratio: float = 0.0)
         "text": "",
         "confidence": 0.0,
         "lines": [],
+        "image_path": image_path,
+        "frame_width": int(image.shape[1]) if image is not None else 0,
+        "frame_height": int(image.shape[0]) if image is not None else 0,
     }
+
+
+def _moving_text_keys(observations: list[dict[str, Any]]) -> set[tuple[int, int]]:
+    """近似同文沿画面连续移动的几何证据；不以静止/重复本身删字。
+
+    相似度只用于关联运动轨迹，原文、数字和标点均不改写或合并。
+    同帧多角色说相同文字时不猜测关联，避免把两条字幕当物体运动。
+    """
+    families: list[list[dict[str, Any]]] = []
+    for obs in observations:
+        for family in families:
+            if SequenceMatcher(None, obs["text"], family[0]["text"], autojunk=False).ratio() >= .8:
+                family.append(obs)
+                break
+        else:
+            families.append([obs])
+    moving: set[tuple[int, int]] = set()
+    for family in families:
+        if len({obs["key"][0] for obs in family}) != len(family):
+            continue
+        for first, middle, last in zip(family, family[1:], family[2:]):
+            if last["key"][0] - first["key"][0] > 4:
+                continue
+            scale = np.array([max(o["x_tol"] for o in (first, middle, last)),
+                              max(o["h"] for o in (first, middle, last))])
+            a = np.array([middle["x"] - first["x"], middle["y"] - first["y"]]) / scale
+            b = np.array([last["x"] - middle["x"], last["y"] - middle["y"]]) / scale
+            if (min(np.linalg.norm(a), np.linalg.norm(b)) >= .5
+                    and np.linalg.norm(a + b) >= 2 and float(a @ b) > 0):
+                moving.update(obs["key"] for obs in (first, middle, last))
+    return moving
+
+
+def _text_replacement_count(layout: list[dict[str, Any]]) -> int:
+    """OCR 近似变体不算新的字幕替换证据；不改变入选排布内的原文。"""
+    representatives: list[str] = []
+    for obs in layout:
+        text = str(obs["text"])
+        if not any(SequenceMatcher(None, text, other, autojunk=False).ratio() >= .8
+                   for other in representatives):
+            representatives.append(text)
+    return len(representatives)
+
+
+def _select_subtitle_hits(
+    rows: list[dict[str, Any]],
+    region: SubtitleRegion,
+    *,
+    min_dialogue_box_px: float,
+    min_height_ratio: float,
+) -> tuple[set[tuple[int, int]], set[tuple[int, int]]]:
+    """字幕带是位置证据，不是裁切区；再按跨帧固定排布隔离同带装饰。
+
+    一个排布允许字数、颜色和完整文字改变，但中心、字号、倾角应稳定。
+    静止对白可属于变化排布，也可作为带内同字号的居中伴行保留。
+    只有静止文字时仍保留带内居中排布，不能把“静止”等同于水印。
+    """
+    # 每个排布存首个观测作为锚点，避免跟随物体逐帧漂移。
+    layouts: list[list[dict[str, Any]]] = []
+    for row_idx, row in enumerate(rows):
+        frame_h = float(row.get("frame_height") or 0)
+        frame_w = float(row.get("frame_width") or 0)
+        if frame_h <= 0 or frame_w <= 0:
+            continue
+        for hit_idx, hit in enumerate(row.get("hits") or []):
+            if not str(hit.get("text") or "").strip() or hit.get("box") is None:
+                continue
+            box = np.asarray(hit["box"], dtype=np.float32)
+            if box.shape != (4, 2) or not np.isfinite(box).all():
+                continue
+            font_h = _box_height(box)
+            if font_h < min_dialogue_box_px:
+                continue
+            center = box.mean(axis=0)
+            baseline = (box[1] - box[0] + box[2] - box[3]) / 2
+            angle = float(np.degrees(np.arctan2(baseline[1], baseline[0])))
+            band = np.array([[0, region.y_ratio * frame_h],
+                             [frame_w, region.y_ratio * frame_h],
+                             [frame_w, (region.y_ratio + region.h_ratio) * frame_h],
+                             [0, (region.y_ratio + region.h_ratio) * frame_h]], dtype=np.float32)
+            area = abs(float(cv2.contourArea(box)))
+            if area <= 0:
+                continue
+            overlap, _ = cv2.intersectConvexConvex(box, band)
+            obs = {"key": (row_idx, hit_idx), "text": str(hit["text"]),
+                   "x": float(center[0]) / frame_w, "y": float(center[1]) / frame_h,
+                   "h": font_h / frame_h, "x_tol": max(0.025, font_h / frame_w),
+                   "angle": angle, "in_band": area > 0 and overlap / area >= 0.25,
+                   "interior": float(box[:, 0].min()) < frame_w * 0.8
+                               and float(box[:, 0].max()) > frame_w * 0.2}
+            for layout in layouts:
+                ref = layout[0]
+                if (layout[-1]["key"][0] != row_idx
+                        and abs(obs["x"] - ref["x"]) <= max(obs["x_tol"], ref["x_tol"])
+                        and abs(obs["y"] - ref["y"]) <= 0.6 * max(obs["h"], ref["h"])
+                        and min(obs["h"], ref["h"]) >= min_height_ratio * max(obs["h"], ref["h"])
+                        and abs(obs["angle"] - ref["angle"]) <= 12):
+                    layout.append(obs)
+                    break
+            else:
+                layouts.append([obs])
+
+    observations = sorted([obs for layout in layouts for obs in layout], key=lambda obs: obs["key"])
+    moving = _moving_text_keys(observations)
+    layouts = [[obs for obs in layout if obs["key"] not in moving] for layout in layouts]
+    layouts = [layout for layout in layouts if layout]
+
+    # 多个角色/多行各有自己的排布，绝不只选全片“多数派”。带外恢复
+    # 需要更多替换观测，以免单帧包装或边角标签扩张字幕范围。
+    changing = [layout for layout in layouts
+                if _text_replacement_count(layout) >= 2
+                and any(obs["interior"] for obs in layout)
+                and (any(obs["in_band"] for obs in layout)
+                     or _text_replacement_count(layout) >= 3)]
+    changing_rows = {obs["key"][0] for layout in changing for obs in layout}
+    selected: set[tuple[int, int]] = set()
+    for layout in layouts:
+        ref = layout[0]
+        is_changing = any(layout is candidate for candidate in changing)
+        companion = (not changing or any(
+            abs(ref["y"] - other[0]["y"]) <= 2 * max(ref["h"], other[0]["h"])
+            and min(ref["h"], other[0]["h"]) >= min_height_ratio * max(ref["h"], other[0]["h"])
+            and abs(ref["angle"] - other[0]["angle"]) <= 12
+            for other in changing))
+        if is_changing:
+            selected.update(obs["key"] for obs in layout)
+        elif ref["interior"]:
+            selected.update(obs["key"] for obs in layout if obs["in_band"]
+                            and (companion or obs["key"][0] not in changing_rows))
+    # 带外孤立/近似更正尚不足以证明是对白，也不足以证明是杂字。
+    # 保留待核实证据，不能把过滤结果宣称为全片完整转写。
+    ambiguous = {obs["key"] for layout in layouts for obs in layout
+                 if obs["key"] not in selected and obs["interior"]}
+    # 运动也可能来自动画字幕，几何证据只能降为待核实，不能据此删事实。
+    ambiguous.update(obs["key"] for obs in observations if obs["key"] in moving and obs["interior"])
+    return selected, ambiguous
 
 
 def materialize_ocr_rows(
@@ -374,14 +510,32 @@ def materialize_ocr_rows(
     color_key: str,
     min_height_ratio: float,
     min_dialogue_box_px: float,
+    subtitle_region: SubtitleRegion | None = None,
 ) -> list[dict[str, Any]]:
     """保留字幕带内各色对白；水印、字号过滤后压成 merge 可用行。
 
     color_key 保留调用兼容与诊断用途，不作为删字依据。
     """
+    raw_rows = sorted(raw_rows, key=lambda row: float(row.get("timestamp_sec") or 0.0))
+    selected, ambiguous = (_select_subtitle_hits(
+        raw_rows, subtitle_region, min_dialogue_box_px=min_dialogue_box_px,
+        min_height_ratio=min_height_ratio,
+    ) if subtitle_region is not None else (None, set()))
     out: list[dict[str, Any]] = []
-    for row in raw_rows:
-        hits = filter_repeat_watermark_hits(list(row.get("hits") or []))
+    for row_idx, row in enumerate(raw_rows):
+        raw_hits = list(row.get("hits") or [])
+        hits = [hit for hit_idx, hit in enumerate(raw_hits)
+                if (selected is None or (row_idx, hit_idx) in selected)
+                and str(hit.get("text") or "").strip()]
+        if selected is not None:
+            # 通过几何筛选的角色行不能再因同帧另一行字号较大而被删除。
+            text = "\n".join(str(hit["text"]) for hit in hits)
+            confidence = sum(float(hit["score"]) for hit in hits) / len(hits) if hits else 0.0
+            out.append({**row, "text": text, "confidence": confidence,
+                        "lines": text.splitlines(), "hits": raw_hits, "selected_hits": hits,
+                        "ambiguous_hits": [hit for hit_idx, hit in enumerate(raw_hits)
+                                           if (row_idx, hit_idx) in ambiguous]})
+            continue
         if not hits:
             out.append(
                 {
@@ -582,13 +736,23 @@ def merge_ocr_rows(rows: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]
         conf = float(row.get("confidence") or 0.0)
         current: dict[tuple[str, int], dict[str, Any]] = {}
         occurrences: dict[str, int] = {}
-        for text in _iter_row_texts(row):
+        hits = [hit for hit in row.get("selected_hits") or []
+                for line in str(hit.get("text") or "").splitlines() if line.strip()]
+        for idx, text in enumerate(_iter_row_texts(row)):
+            hit = hits[idx] if idx < len(hits) else None
+            line_conf = float(hit["score"]) if hit is not None else conf
+            observation = ({"timestamp_sec": ts, "image_path": row.get("image_path"),
+                            "frame_width": row.get("frame_width"),
+                            "frame_height": row.get("frame_height"), **hit}
+                           if hit is not None else None)
             occurrences[text] = occurrences.get(text, 0) + 1
             key = (text, occurrences[text])
             if key in previous:
                 segment = previous[key]
                 segment["end_sec"] = ts
-                segment["confidence"] = max(float(segment["confidence"]), conf)
+                segment["confidence"] = max(float(segment["confidence"]), line_conf)
+                if observation is not None:
+                    segment.setdefault("observations", []).append(observation)
                 current[key] = segment
                 continue
             segment = {
@@ -596,8 +760,10 @@ def merge_ocr_rows(rows: list[dict[str, Any]]) -> tuple[str, list[dict[str, Any]
                 "end_sec": ts,
                 "speaker": None,
                 "text": text,
-                "confidence": conf,
+                "confidence": line_conf,
             }
+            if observation is not None:
+                segment["observations"] = [observation]
             merged_lines.append(segment)
             current[key] = segment
         previous = current
@@ -657,10 +823,7 @@ def transcribe_video_ocr(
     title: str = "",
     duration_sec: float | None = None,
 ) -> dict[str, Any]:
-    """识别完整画面，再保留与底部搜索带相交的完整文字框。
-
-    文本检测器自行确定完整字框；搜索带范围仍由配置控制。
-    """
+    """识别完整画面，以字幕带及跨帧排布筛选完整文字框。"""
     frame_dir = workspace / "ocr_frames" / source_id
     if duration_sec is None:
         duration_sec = probe_duration(video_path)
@@ -678,8 +841,9 @@ def transcribe_video_ocr(
         crop_bottom_ratio=1.0,
         config=config,
     )
-    region = SubtitleRegion(y_ratio=search_band_top, h_ratio=search_ratio,
-                            method="full_frame_search_band", samples=len(frames), confidence=0.0)
+    region = (detect_subtitle_region_from_images(
+        [frame.image_path for frame in frames], config=config, log_tag=source_id,
+    ) if config.gold_story_ocr_region_detect else fallback_subtitle_region(config))
 
     # 完整转写不能均匀丢弃变化字幕；上限只约束每批任务数。
     frames = dedupe_frames(frames)
@@ -697,8 +861,23 @@ def transcribe_video_ocr(
         color_key=color_key,
         min_height_ratio=float(config.gold_story_ocr_min_box_height_ratio),
         min_dialogue_box_px=float(config.gold_story_ocr_min_dialogue_box_px),
+        subtitle_region=region,
     )
-    text, line_rows, avg_conf = merge_ocr_rows(ocr_rows)
+    filtered_text, _, _ = merge_ocr_rows(ocr_rows)
+    # 不确定的带外文字可能是数字/否定更正或真实结尾，不能仅留一条
+    # warning 就从下游事实依据中消失。原样纳入待审核来源；明确筛选视图
+    # 单独保留为诊断，完整性由后续语义审核判断。
+    evidence_rows = []
+    for row in ocr_rows:
+        chosen = row.get("selected_hits") or []
+        ambiguous = row.get("ambiguous_hits") or []
+        evidence_hits = [hit for hit in row.get("hits") or []
+                         if any(hit is candidate for candidate in (*chosen, *ambiguous))]
+        evidence_text = "\n".join(str(hit["text"]) for hit in evidence_hits)
+        evidence_rows.append({**row, "text": evidence_text, "lines": evidence_text.splitlines(),
+                              "selected_hits": evidence_hits})
+    text, line_rows, avg_conf = merge_ocr_rows(evidence_rows)
+    ambiguous_count = sum(len(row.get("ambiguous_hits") or []) for row in ocr_rows)
 
     quality = gs_merge.score_transcript_text(
         text,
@@ -716,8 +895,12 @@ def transcribe_video_ocr(
         "source": "ocr",
         "avg_confidence": avg_conf,
         "quality_score": quality,
+        "quality_warn": "ocr_ambiguous_candidates" if ambiguous_count else None,
+        "ocr_filter": {"ambiguous_hit_count": ambiguous_count, "completeness_verified": False},
         "frame_count": len(frames),
         "ocr_frame_dir": str(frame_dir),
+        "ocr_rows": ocr_rows,
+        "filtered_text": filtered_text,
         "subtitle_color_key": color_key,
         "subtitle_fill_style": infer_video_subtitle_fill_style(all_hits),
         "subtitle_region": {

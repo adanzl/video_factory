@@ -223,3 +223,358 @@ def test_low_quality_asr_recovers_missed_subtitles_once(tmp_path, monkeypatch, q
     assert ('ocr' in {r['source'] for r in result['candidates']}) == (expected == 1 and not ocr_fails)
     if expected and not ocr_fails:
         assert result['cross_check']['available'] is True
+
+
+@pytest.mark.parametrize("env_value,expected", [(None, True), ("false", False)])
+def test_whisper_vad_config_default_and_explicit_false(monkeypatch, env_value, expected):
+    import app.config as config_module
+
+    # Config.reload 会用 .env 覆盖环境变量；隔离磁盘配置，只验证默认值与显式值。
+    monkeypatch.setattr(config_module, "load_dotenv", lambda *_a, **_kw: None)
+    monkeypatch.delenv("GOLD_STORY_WHISPER_VAD_FILTER", raising=False)
+    if env_value is not None:
+        monkeypatch.setenv("GOLD_STORY_WHISPER_VAD_FILTER", env_value)
+    assert config_module.Config().gold_story_whisper_vad_filter is expected
+
+
+@pytest.fixture
+def whisper_stub(tmp_path, monkeypatch):
+    """只替换解码器，不加载/下载 Whisper 模型；参数对照本地真实 API。"""
+    import inspect
+    from types import SimpleNamespace
+
+    import faster_whisper
+    from app.config import Config
+
+    signature = inspect.signature(faster_whisper.WhisperModel.transcribe)
+    cfg = Config()
+    cfg.whisper_model_dir = tmp_path / "models"
+    cfg.gold_story_whisper_model = "small-zh"
+    cfg.gold_story_whisper_device = "cpu"
+    cfg.gold_story_whisper_compute_type = "int8"
+    cfg.gold_story_whisper_vad_filter = True
+    (cfg.whisper_model_dir / cfg.gold_story_whisper_model).mkdir(parents=True)
+    state = SimpleNamespace(
+        cfg=cfg, audio=tmp_path / "audio.wav", calls=[], model_calls=[], segments=[],
+        info=SimpleNamespace(language="zh", duration=90.0, duration_after_vad=12.0),
+    )
+
+    class LocalModel:
+        def __init__(self, model_path, **kwargs):
+            state.model_calls.append((model_path, kwargs))
+
+        def transcribe(self, audio, **kwargs):
+            signature.bind(self, audio, **kwargs)
+            state.calls.append((audio, kwargs))
+            assert len(state.calls) == 1, "不得回退无 VAD 或重跑整段音频"
+            return iter(state.segments), state.info
+
+    monkeypatch.setattr(faster_whisper, "WhisperModel", LocalModel)
+    return state
+
+
+def _whisper_segment(text, *, start=2.0, end=5.0, logprob=-0.2, compression=1.1, no_speech=0.02):
+    from faster_whisper.transcribe import Segment, Word
+
+    return Segment(
+        id=1, seek=0, start=start, end=end, text=text, tokens=[1, 2],
+        avg_logprob=logprob, compression_ratio=compression,
+        no_speech_prob=no_speech, temperature=0.0,
+        words=[Word(start=start, end=end, word=text, probability=0.95)],
+    )
+
+
+@pytest.mark.parametrize("vad_enabled", [False, True])
+def test_whisper_safe_decode_uses_local_model_and_respects_vad(whisper_stub, vad_enabled, caplog):
+    from app.services.gold_story.transcript.whisper import transcribe_audio
+
+    state = whisper_stub
+    state.cfg.gold_story_whisper_vad_filter = vad_enabled
+    state.segments = [_whisper_segment(" 不是三十，是三百。 ")]
+    result = transcribe_audio(state.audio, state.cfg, prompt="人物称呼")
+    assert state.model_calls == [(str(state.cfg.whisper_model_dir / "small-zh"),
+                                  {"device": "cpu", "compute_type": "int8"})]
+    audio, options = state.calls[0]
+    assert audio == str(state.audio)
+    assert options["language"] == "zh"
+    assert options["initial_prompt"] == "人物称呼"
+    assert options["vad_filter"] is vad_enabled
+    assert options["condition_on_previous_text"] is False
+    assert options["temperature"] == 0.0
+    assert options["word_timestamps"] is True  # 静音阈值的必要条件
+    assert options["hallucination_silence_threshold"] == 2.0
+    # 重复惩罚/禁重复 ngram 会扭曲真实反复问答，使用库的中性默认值。
+    assert options.get("repetition_penalty", 1.0) == 1.0
+    assert options.get("no_repeat_ngram_size", 0) == 0
+    assert result["text"] == "不是三十，是三百。"
+    assert result["segments"][0]["text"] == " 不是三十，是三百。 "
+    assert result["segments"][0]["words"] == [
+        {"start": 2.0, "end": 5.0, "word": " 不是三十，是三百。 ", "probability": 0.95}]
+    assert result["diagnostics"]["duration"] == 90.0
+    assert result["diagnostics"]["duration_after_vad"] == 12.0
+    assert result["diagnostics"]["decode_options"] == options
+    assert result["diagnostics"]["warnings"] == ([] if vad_enabled else ["vad_disabled"])
+    assert ("VAD disabled" in caplog.text) is (not vad_enabled)
+
+
+@pytest.mark.parametrize("logprob,compression,no_speech", [
+    (-0.2, 5.0, 0.02),  # 高重复但有解码置信度，不按重复文本删除
+    (-0.2, 1.1, 0.95),  # 单独的 no_speech 不是充分拒绝证据
+    (-1.3, 1.1, 0.02),  # 单独的低置信度不冒充已证实乱码
+    (-1.0, 2.2, 0.6),  # 与解码器相同的阈值边界
+])
+def test_whisper_keeps_repeated_dialogue_rare_characters_and_corrections(
+    whisper_stub, logprob, compression, no_speech,
+):
+    from app.services.gold_story.transcript.whisper import transcribe_audio
+
+    state = whisper_stub
+    text = "嗯，嗯，别急，别急。不是三十，是三百。龘读什么？龘读什么？"
+    state.segments = [_whisper_segment(text, logprob=logprob, compression=compression, no_speech=no_speech),
+                      _whisper_segment(text, start=6.0, end=9.0)]
+    result = transcribe_audio(state.audio, state.cfg)
+    assert result["text"] == f"{text}\n{text}"
+    assert [row["text"] for row in result["segments"]] == [text, text]
+    assert result["segments"][0]["avg_logprob"] == logprob
+    assert result["segments"][0]["compression_ratio"] == compression
+    assert result["segments"][0]["no_speech_prob"] == no_speech
+
+
+@pytest.mark.parametrize("vad_enabled", [False, True])
+@pytest.mark.parametrize("compression,no_speech", [(5.0, 0.02), (1.1, 0.95)])
+def test_whisper_rejects_unreliable_whole_decode_and_keeps_all_evidence(
+    whisper_stub, vad_enabled, compression, no_speech,
+):
+    from app.services.gold_story.transcript.whisper import WhisperTranscriptionError, transcribe_audio
+
+    state = whisper_stub
+    state.cfg.gold_story_whisper_vad_filter = vad_enabled
+    # 普通字词也可不可靠，拒绝不依赖“嗯呜/罕字”词表；前后对白均保留为证据。
+    tail = "嗯呜" * 80 if compression > 2.2 else "今天轮到你洗碗。"
+    state.segments = [_whisper_segment("开头对白"),
+                      _whisper_segment(tail, start=35, end=65, logprob=-1.5,
+                                       compression=compression, no_speech=no_speech),
+                      _whisper_segment("末句更正：不是我。", start=70, end=75)]
+    with pytest.raises(WhisperTranscriptionError, match="unreliable transcript") as caught:
+        transcribe_audio(state.audio, state.cfg)
+    evidence = caught.value.result
+    assert evidence["text"] == f"开头对白\n{tail}\n末句更正：不是我。"
+    assert [row["text"] for row in evidence["segments"]] == [s.text for s in state.segments]
+    assert evidence["segments"][1]["words"] == [
+        {"start": 35, "end": 65, "word": tail, "probability": 0.95}]
+    assert evidence["diagnostics"]["unreliable_segments"] == [1]
+    # 全量证据保留在 result，避免异常串把原文和词级数据复制进日志/错误字段。
+    assert str(caught.value) == "faster-whisper returned unreliable transcript"
+    assert tail not in repr(caught.value)
+
+
+@pytest.mark.parametrize("vad_enabled,kept_duration,blank_segment", [
+    (True, 0.0, False),   # VAD 无语音
+    (True, 12.0, False),  # VAD 有语音，但解码为空，也不能全段回退
+    (False, 90.0, False),
+    (True, 12.0, True),
+])
+def test_whisper_empty_is_missing_evidence_without_unfiltered_retry(
+    whisper_stub, vad_enabled, kept_duration, blank_segment,
+):
+    from app.services.gold_story.transcript.whisper import WhisperTranscriptionError, transcribe_audio
+
+    state = whisper_stub
+    state.cfg.gold_story_whisper_vad_filter = vad_enabled
+    state.info.duration_after_vad = kept_duration
+    state.segments = [_whisper_segment(" \n ")] if blank_segment else []
+    with pytest.raises(WhisperTranscriptionError, match="no speech after VAD|empty transcript") as caught:
+        transcribe_audio(state.audio, state.cfg)
+    assert len(state.calls) == 1
+    evidence = caught.value.result
+    assert evidence["text"] == ""
+    assert evidence["diagnostics"]["duration_after_vad"] == kept_duration
+    assert len(evidence["segments"]) == (1 if blank_segment else 0)
+    if blank_segment:
+        assert evidence["segments"][0]["text"] == " \n "
+
+
+def test_whisper_no_speech_after_vad_never_starts_lazy_decoder(whisper_stub):
+    from app.services.gold_story.transcript.whisper import WhisperTranscriptionError, transcribe_audio
+
+    state = whisper_stub
+    state.info.duration_after_vad = 0.0
+
+    def decoder():
+        pytest.fail("VAD 未检测到语音时，不应启动解码")
+        yield _whisper_segment("错误对白")
+
+    state.segments = decoder()
+    with pytest.raises(WhisperTranscriptionError, match="no speech after VAD") as caught:
+        transcribe_audio(state.audio, state.cfg)
+    assert caught.value.result["segments"] == []
+    assert caught.value.result["diagnostics"]["decode_skipped_no_speech"] is True
+    assert caught.value.result["diagnostics"]["duration"] == 90.0
+
+
+@pytest.mark.parametrize("ocr_available", [False, True])
+@pytest.mark.parametrize("asr_failure", ["unreliable", "no_speech"])
+def test_missing_or_unreliable_asr_cannot_become_cross_check_pass(
+    whisper_stub, monkeypatch, caplog, tmp_path, ocr_available, asr_failure,
+):
+    from app.services.gold_story.transcript import transcript as tx
+    from app.services.gold_story.transcript.whisper import WhisperTranscriptionError
+
+    state = whisper_stub
+    state.segments = [_whisper_segment("乱码尾段" * 40, logprob=-1.5, compression=5.0)]
+    expected_error = "unreliable transcript"
+    if asr_failure == "no_speech":
+        state.info.duration_after_vad = 0.0
+        state.segments = []
+        expected_error = "no speech after VAD"
+    state.cfg.gold_story_transcript_cross_check = True
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "should_try_ocr", lambda *_a, **_kw: ocr_available)
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "transcribe_video_ocr_subprocess", lambda *_a, **_kw: {
+        "source": "ocr", "text": "今天轮到你洗碗。", "segments": []})
+    kwargs = dict(video_path=tmp_path / "video.mp4", audio_path=state.audio,
+                  ref=parse_media_ref("BV1pA4m1378V"), cfg=state.cfg, workspace=tmp_path, prompt=None)
+    if not ocr_available:
+        with pytest.raises(WhisperTranscriptionError, match=expected_error):
+            tx._resolve_transcription(**kwargs)
+    else:
+        result = tx._resolve_transcription(**kwargs)
+        assert result["source"] == "ocr"
+        assert result["text"] == "今天轮到你洗碗。"
+        assert {row["source"] for row in result["candidates"]} == {"ocr"}
+        assert result["cross_check"]["available"] is False
+        assert result["cross_check"]["passed"] is None
+        assert expected_error in caplog.text
+        assert "乱码尾段" not in caplog.text
+        assert "ASR evidence=" not in caplog.text
+        assert '"words"' not in caplog.text
+
+
+def test_whisper_segment_evidence_survives_metadata_and_cache(whisper_stub, monkeypatch, tmp_path):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from app.services.gold_story.transcript import transcript as tx
+
+    state = whisper_stub
+    state.cfg.gold_story_transcript_dir = tmp_path / "transcripts"
+    state.cfg.gold_story_media_workspace = tmp_path / "media"
+    state.cfg.gold_story_ocr_enabled = False
+    state.segments = [_whisper_segment("不是三十，是三百。")]
+    monkeypatch.setattr(tx, "download_media", lambda *_a: SimpleNamespace(
+        video_path=tmp_path / "video.mp4", metadata={"duration": 90, "title": "对白测试"}))
+    monkeypatch.setattr(tx, "extract_audio_wav", lambda *_a, **_kw: state.audio)
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "should_try_ocr", lambda *_a, **_kw: False)
+    result = tx.transcribe_media("BV1pA4m1378V", config=state.cfg, skip_existing=False)
+    metadata = json.loads(Path(result["metadata_path"]).read_text())
+    segment = metadata["transcript_candidates"][0]["segments"][0]
+    assert segment["text"] == state.segments[0].text
+    assert segment["avg_logprob"] == -0.2
+    assert segment["compression_ratio"] == 1.1
+    assert segment["no_speech_prob"] == 0.02
+    assert segment["temperature"] == 0.0
+    assert segment["words"][0]["word"] == state.segments[0].text
+    cached = tx.transcribe_media("BV1pA4m1378V", config=state.cfg)
+    assert cached["action"] == "skip"
+    assert cached["transcript_candidates"] == metadata["transcript_candidates"]
+    assert cached["cross_check"]["passed"] is None
+
+
+def test_rejected_asr_with_ocr_persists_failure_diagnostics_in_metadata_and_cache(
+    whisper_stub, monkeypatch, tmp_path,
+):
+    import json
+    from pathlib import Path
+    from types import SimpleNamespace
+    from app.services.gold_story.transcript import transcript as tx
+
+    state = whisper_stub
+    sid = "BV1pA4m1378V"
+    video = tmp_path / "video.mp4"
+    state.cfg.gold_story_transcript_dir = tmp_path / "transcripts"
+    state.cfg.gold_story_media_workspace = tmp_path / "media"
+    state.cfg.gold_story_transcript_cross_check = True
+    raw_text = "不是三十，是三百。" + "嗯呜" * 40
+    state.segments = [_whisper_segment(raw_text, logprob=-1.5, compression=5.0)]
+    ocr_text = "不是三十，是三百。今天轮到你洗碗。"
+    ocr_rows = [{"start": 2.0, "end": 5.0, "text": ocr_text, "confidence": 0.98}]
+    monkeypatch.setattr(tx, "download_media", lambda *_a: SimpleNamespace(
+        video_path=video, metadata={"duration": 90, "title": "对白测试"}))
+    monkeypatch.setattr(tx, "extract_audio_wav", lambda *_a, **_kw: state.audio)
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "should_try_ocr", lambda *_a, **_kw: True)
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "transcribe_video_ocr_subprocess", lambda *_a, **_kw: {
+        "source": "ocr", "text": ocr_text, "segments": ocr_rows,
+        "ocr_rows": ocr_rows, "frame_count": 2, "subtitle_region": [0, 540, 1920, 1080],
+    })
+
+    result = tx.transcribe_media(sid, config=state.cfg, skip_existing=False)
+    metadata = json.loads(Path(result["metadata_path"]).read_text(encoding="utf-8"))
+    diagnostics = metadata["transcript_diagnostics"]
+    failure = diagnostics["asr_failure"]
+    assert failure["error"] == "faster-whisper returned unreliable transcript"
+    assert failure["result"]["text"] == raw_text
+    assert failure["result"]["segments"][0]["words"] == [
+        {"start": 2.0, "end": 5.0, "word": raw_text, "probability": 0.95}]
+    assert failure["result"]["segments"][0]["avg_logprob"] == -1.5
+    assert failure["result"]["segments"][0]["compression_ratio"] == 5.0
+    assert failure["result"]["diagnostics"]["unreliable_segments"] == [0]
+    assert diagnostics["ocr"]["ocr_rows"] == ocr_rows
+    failure_path = state.cfg.gold_story_media_workspace / "metadata" / f"{sid}.asr-failure.json"
+    assert json.loads(failure_path.read_text(encoding="utf-8"))["asr_failure"] == failure
+
+    monkeypatch.setattr(tx, "download_media", lambda *_a: pytest.fail("缓存命中不得重新下载"))
+    cached = tx.transcribe_media(sid, config=state.cfg)
+    assert cached["action"] == "skip"
+    assert Path(result["transcript_path"]).read_text(encoding="utf-8") == ocr_text + "\n"
+    for row in (result, metadata, cached):
+        assert row["transcript_backend"] == "ocr"
+        assert row["transcript_diagnostics"] == diagnostics
+        assert {candidate["source"] for candidate in row["transcript_candidates"]} == {"ocr"}
+        assert row["transcript_candidates"][0]["text"] == ocr_text
+        assert row["cross_check"]["available"] is False
+        assert row["cross_check"]["passed"] is None
+
+
+def test_rejected_asr_without_ocr_raises_and_persists_failure_sidecar(
+    whisper_stub, monkeypatch, tmp_path,
+):
+    import json
+    from types import SimpleNamespace
+    from app.services.gold_story.transcript import transcript as tx
+    from app.services.gold_story.transcript.whisper import WhisperTranscriptionError
+
+    state = whisper_stub
+    sid = "BV1pA4m1378V"
+    video = tmp_path / "video.mp4"
+    state.cfg.gold_story_transcript_dir = tmp_path / "transcripts"
+    state.cfg.gold_story_media_workspace = tmp_path / "media"
+    state.cfg.gold_story_ocr_enabled = False
+    raw_text = "不是我，不是三十。" + "嗯呜" * 40
+    state.segments = [_whisper_segment(raw_text, logprob=-1.5, compression=5.0)]
+    monkeypatch.setattr(tx, "download_media", lambda *_a: SimpleNamespace(
+        video_path=video, metadata={"duration": 90, "title": "对白测试"}))
+    monkeypatch.setattr(tx, "extract_audio_wav", lambda *_a, **_kw: state.audio)
+    monkeypatch.setattr(tx.gs_subtitle_ocr, "should_try_ocr", lambda *_a, **_kw: False)
+
+    with pytest.raises(WhisperTranscriptionError, match="unreliable transcript") as caught:
+        tx.transcribe_media(sid, config=state.cfg, skip_existing=False)
+
+    metadata_dir = state.cfg.gold_story_media_workspace / "metadata"
+    saved = json.loads((metadata_dir / f"{sid}.asr-failure.json").read_text(encoding="utf-8"))
+    assert saved["source_id"] == sid
+    assert saved["video_path"] == str(video)
+    assert saved["audio_path"] == str(state.audio)
+    assert saved["asr_failure"] == {"error": str(caught.value), "result": caught.value.result}
+    assert saved["asr_failure"]["result"]["text"] == raw_text
+    assert saved["asr_failure"]["result"]["segments"][0]["words"][0]["word"] == raw_text
+    assert saved["asr_failure"]["result"]["diagnostics"]["unreliable_segments"] == [0]
+    assert str(caught.value) == "faster-whisper returned unreliable transcript"
+    assert not (metadata_dir / f"{sid}.json").exists()
+    assert not (state.cfg.gold_story_transcript_dir / f"{sid}.txt").exists()
+
+
+def test_local_vad_rejects_synthetic_16k_mono_silence():
+    """真实运行随库附带的本地 Silero；不加载 Whisper、不代表音乐/实片验收。"""
+    import numpy as np
+    from faster_whisper.vad import get_speech_timestamps
+
+    assert get_speech_timestamps(np.zeros(16000 * 8, dtype=np.float32), sampling_rate=16000) == []
