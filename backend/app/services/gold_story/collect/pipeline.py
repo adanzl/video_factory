@@ -458,13 +458,14 @@ def process_candidate(
                 from app.services.gold_story.transcript.transcript import read_transcript_metadata
                 evidence = read_transcript_metadata(cfg, candidate.source_id, transcript_path)
             asr_primary = isinstance(cross_check, dict) and cross_check.get("reason") == "asr_primary_subtitle_check_not_requested"
+            # 双路已完成来源裁决时，OCR 已参与审核；重跑同份证据不能修复语义缺失。
             unused_ocr = evidence.get("transcript_backend") == "asr" and any(
                 row.get("source") == "ocr" and str(row.get("text") or "").strip()
                 for row in (evidence.get("transcript_candidates") or []) if isinstance(row, dict)
             )
             if (recognition_uncertain and not require_subtitles and not skip_transcript and clip_transcript is None
                     and cfg.gold_story_ocr_enabled and cfg.gold_story_asr_provider == "fun-asr"
-                    and (asr_primary or unused_ocr)):
+                    and (asr_primary or unused_ocr) and resolution is None):
                 from app.services.gold_story.transcript.ocr import ocr_models_ready
 
                 video = cfg.gold_story_media_workspace / "downloads" / f"{candidate.source_id}.mp4"

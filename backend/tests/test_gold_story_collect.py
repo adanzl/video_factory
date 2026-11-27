@@ -2004,7 +2004,7 @@ def test_collect_asr_quality_version_change_invokes_cached_migration(tmp_path,mo
     assert result["reason"]=="source_unusable:no_speech"
 
 
-@pytest.mark.parametrize("mode", ["recovered", "still_uncertain", "models_missing", "ocr_disabled", "dual_already", "protocol_error", "skip_transcript", "no_event", "uncertain_scene", "cached_ocr"])
+@pytest.mark.parametrize("mode", ["recovered", "still_uncertain", "models_missing", "ocr_disabled", "dual_already", "protocol_error", "skip_transcript", "no_event", "uncertain_scene", "cached_ocr", "reconciled_dual"])
 def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tmp_path, monkeypatch, mode):
     import json
     from app.config import Config
@@ -2028,17 +2028,19 @@ def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tm
     meta = cfg.gold_story_media_workspace / "metadata"
     meta.mkdir(parents=True)
     cross = {"available": False, "reason": "asr_primary_subtitle_check_not_requested"}
-    if mode in {"dual_already", "cached_ocr"}:
-        cross = {"available": True, "passed": True}
+    if mode in {"dual_already", "cached_ocr", "reconciled_dual"}:
+        cross = {"available": True, "passed": mode != "reconciled_dual"}
     (meta / f"{sid}.json").write_text(json.dumps({"transcript_path": str(tx), "cross_check": cross,
         "transcript_backend": "ocr" if mode == "dual_already" else "asr",
-        "transcript_candidates": [{"source": "asr", "text": "含混语音"}, {"source": "ocr", "text": "完整字幕"}] if mode in {"dual_already", "cached_ocr"} else [],
+        "transcript_candidates": [{"source": "asr", "text": "含混语音"}, {"source": "ocr", "text": "完整字幕"}] if mode in {"dual_already", "cached_ocr", "reconciled_dual"} else [],
         "asr_provider": "fun-asr", "asr_text_format": TEXT_FORMAT_VERSION, "asr_quality_version": ASR_QUALITY_VERSION}))
     video = cfg.gold_story_media_workspace / "downloads" / f"{sid}.mp4"
     video.parent.mkdir();video.write_bytes(b"existing media")
     candidate = VideoCandidate(source="bili", source_id=sid, url="", title="姐弟买奶茶", description="", view_count=200000, reply_count=100, keyword="姐弟")
     monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *_a: None)
     monkeypatch.setattr(ocr, "ocr_models_ready", lambda *_a, **_k: mode != "models_missing")
+    if mode == "reconciled_dual":
+        monkeypatch.setattr(p.llm_steps, "reconcile_transcripts", lambda *_a, **_k: {"status": "resolved", "text": "含混语音"})
     transcribed = []
     def transcribe(*_a, **kwargs):
         transcribed.append(kwargs)
