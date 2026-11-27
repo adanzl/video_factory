@@ -1441,7 +1441,7 @@ def test_source_contract_does_not_insert_reactions_or_change_final_speaker(monke
     assert result['closing_intent'] == contract['closing_intent']
 
 
-@pytest.mark.parametrize('issue', ['missing_child', 'turn_budget'])
+@pytest.mark.parametrize('issue', ['missing_child', 'turn_budget', 'source_actor'])
 @pytest.mark.parametrize('recovers', [False, True])
 def test_source_contract_rebuilds_invalid_cast_or_budget_locally_without_fabrication(monkeypatch, issue, recovers):
     from copy import deepcopy
@@ -1450,11 +1450,16 @@ def test_source_contract_rebuilds_invalid_cast_or_budget_locally_without_fabrica
     if issue == 'missing_child':
         bad['beat_chain'] = [r for r in bad['beat_chain'] if r['speaker'] != '灿灿']
         bad['characters'].remove('灿灿')
+    elif issue == 'source_actor':
+        bad['characters'] = [x.replace('妈妈', '爷爷') for x in bad['characters']]
+        for row in bad['beat_chain']:
+            row['speaker'] = row['speaker'].replace('妈妈', '爷爷')
     else:
         bad['beat_chain'] = [deepcopy(good['beat_chain'][i % 6]) for i in range(34)]
         for row in bad['beat_chain']: row['min_turns'] = 1
     calls = []
     def chat(system, user):
+        assert '拍摄角色仅允许昭昭、灿灿、妈妈、爸爸' in system
         calls.append(user)
         return deepcopy(good if len(calls) == 2 and recovers else bad)
     monkeypatch.setattr(llm_steps, '_chat_json', chat)
@@ -1464,7 +1469,7 @@ def test_source_contract_rebuilds_invalid_cast_or_budget_locally_without_fabrica
         assert len(result['beat_chain']) == len(good['beat_chain'])
         assert result['beat_chain'][-1]['intent'] == good['beat_chain'][-1]['intent']
     else:
-        with pytest.raises(llm_steps.SourceRejected, match='source_mapping_unavailable.*source_contract_two_kids_missing|source_mapping_unavailable.*beat_chain_turns_exceed'):
+        with pytest.raises(llm_steps.SourceRejected, match='source_mapping_unavailable.*(source_contract_two_kids_missing|beat_chain_turns_exceed|scene_contract_illegal_character)'):
             llm_steps.build_scene_contract(story_raw='老师发现吃东西，问是否分享，最后回答没有那么多鼻屎。',
                 h3={'structure_type': 'N'}, source_grounded=True)
     assert len(calls) == 2 and '【契约局部返修】' in calls[1]

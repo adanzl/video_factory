@@ -1607,6 +1607,8 @@ def build_scene_contract(
         "原文家长承担的实际问答和权限保留家长，不能交给孩子；旁白评论不变成角色。"
         "依据原文规划真实发声功能；单孩源的第二孩仅允许按改编边界作具体听后反应并标witness_only，不用固定旁观套话补齐。"
         "角色表、remap_note、beat_chain、facts须一致，源稿称谓和映射后称谓须明确区分。"
+        "拍摄角色仅允许昭昭、灿灿、妈妈、爸爸；来源称谓保留在来源及映射说明中，不能直接当作额外拍摄角色。"
+        "只有不改变事件机制与亲属权限时才可映射，不得为满足演员表把成人职责交给孩子或虚构家长在场。"
         "H3是待核实的分类草案，不是新增事实的依据；不能因草案提到家长就安排家长出场。"
         + _SOURCE_ADAPTATION_RULES
     )
@@ -1707,22 +1709,21 @@ def build_scene_contract(
             if not {"昭昭", "灿灿"}.issubset(speakers):
                 errors.append("source_contract_two_kids_missing")
         if errors:
-            if source_grounded and attempt == 0 and all(
+            source_planning_errors = all(
                 error == "source_contract_two_kids_missing" or error.startswith("beat_chain_turns_exceed:")
+                or re.fullmatch(r"scene_contract_illegal_character:[\w ]+|beat_chain\[\d+\]_speaker_illegal:'[\w ]+'", error)
                 for error in errors
-            ):
+            )
+            if source_grounded and attempt == 0 and source_planning_errors:
                 planning_feedback = (
                     "; ".join(errors) + "。回到完整来源重新规划；原事件角色保持来源支持，第二孩可以仅承担明确标记witness_only的听后反应，"
                     "只合并同一说话人的相邻重复信息，不删不同事实/否定/因果/收束，不插空话或改结局。"
                     "上一版契约：" + json.dumps(data, ensure_ascii=False)
                 )
                 continue
-            if source_grounded and all(
-                error == "source_contract_two_kids_missing" or error.startswith("beat_chain_turns_exceed:")
-                for error in errors
-            ):
+            if source_grounded and source_planning_errors:
                 raise SourceRejected(
-                    "H3a source_mapping_unavailable: 定向重规划后未得到保留完整来源且满足双孩及回合预算的结构；"
+                    "H3a source_mapping_unavailable: 定向重规划后未得到保留完整来源且满足合法角色、双孩及回合预算的结构；"
                     + "; ".join(errors[:5])
                 )
             raise ModelOutputError(
