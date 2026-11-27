@@ -1980,3 +1980,25 @@ def test_reimport_progress_counts_match_completed_outcomes(monkeypatch):
     assert states[-1]["processing_id"] is None
     for key in ["processed","ok","rejected","failed"]:
         assert result[key]==states[-1][key]
+
+
+def test_collect_asr_quality_version_change_invokes_cached_migration(tmp_path,monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    from app.services.gold_story.transcript import transcript as tx
+    cfg=Config();cfg.gold_story_asr_provider="fun-asr";cfg.gold_story_transcript_cross_check=False
+    cfg.gold_story_transcript_dir=tmp_path;sid="BV1CACHE0001"
+    (tmp_path/(sid+".txt")).write_text("旧缓存原文。")
+    monkeypatch.setattr(tx,"read_transcript_metadata",lambda *a:{"asr_provider":"fun-asr","asr_text_format":p.TEXT_FORMAT_VERSION,"asr_quality_version":"previous"})
+    monkeypatch.setattr(p,"automatic_candidate_reject_reason",lambda *a:None)
+    monkeypatch.setattr(p,"title_reject_reason",lambda *a:None)
+    calls=[]
+    def migrate(*args,**kwargs):
+        calls.append(kwargs)
+        raise p.NoSpeechError("test stops after verifying migration entry")
+    monkeypatch.setattr(p,"transcribe_bilibili",migrate)
+    candidate=VideoCandidate(source="bili",source_id=sid,url="",title="来源",description="",view_count=1,reply_count=1,keyword="")
+    result=p.process_candidate(candidate,config=cfg,existing_row={"id":1,"payload":{}},overwrite_existing=True)
+    assert len(calls)==1 and calls[0]["skip_existing"] is True
+    assert result["reason"]=="source_unusable:no_speech"
