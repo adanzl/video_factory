@@ -1819,7 +1819,7 @@ def test_incomplete_qc_exhaustion_preserves_image_without_redrawing(tmp_path):
     ):
         settings.return_value.agnes_image_verify = True
         settings.return_value.mock_mode = False
-        with pytest.raises(AgnesImageVerificationUnavailable, match='检查项漏答或无法解析'):
+        with pytest.raises(AgnesImageVerificationUnavailable, match='主检及独立复核证据仍不完整'):
             provider.generate('场景', output, size='1K')
     generate.assert_called_once()
     assert post.call_count == 3
@@ -2118,3 +2118,28 @@ def test_mixed_posture_keeps_height_check_and_does_not_accept_unknown(pose):
     assert 'height_can' in dict(items)
     assert AgnesImageProvider._evaluate_verify_response('项1: 否', ['height_can']) is False
     assert AgnesImageProvider._evaluate_verify_response('项1: 无法判断', ['height_can']) is None
+
+
+@pytest.mark.parametrize("independent",["项1: 是","项1: 否",None])
+def test_incomplete_main_qc_uses_independent_evidence_on_same_image(tmp_path,independent):
+    provider=AgnesImageProvider()
+    image=tmp_path/"same.png"
+    PILImage.new("RGB",(32,32),"white").save(image)
+    original=image.read_bytes()
+    response=MagicMock(status_code=200,ok=True)
+    response.json.return_value={"choices":[{"finish_reason":"stop","message":{"content":"项1: 无法判断"}}]}
+    with (
+        patch('app.services.segment.image.image_agnes.agnes_api_keys',return_value=[AgnesApiKey('primary','test')]),
+        patch.object(provider,'_run_blocking_cancellable',side_effect=lambda fn:fn()),
+        patch.object(provider,'_sleep_cancellable'),
+        patch.object(AgnesImageProvider,'_build_verify_checklist',return_value=([('scene','场景')],'检查',None)),
+        patch('app.services.segment.image.image_agnes.requests.post',return_value=response)as post,
+        patch.object(provider,'_recheck_image',return_value=independent)as recheck,
+    ):
+        if independent is None:
+            with pytest.raises(AgnesImageVerificationUnavailable):provider._verify_image('场景',image)
+            assert post.call_count==recheck.call_count==3
+        else:
+            assert provider._verify_image('场景',image)is(independent=='项1: 是')
+            assert post.call_count==recheck.call_count==1
+    assert image.read_bytes()==original

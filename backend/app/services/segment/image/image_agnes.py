@@ -2073,8 +2073,21 @@ class AgnesImageProvider(ImageProvider):
                             ok = AgnesImageProvider._evaluate_verify_response(
                                 content, check_ids, cast_max=cast_max
                             )
+                            independently_checked = False
                             if ok is None:
-                                raise AgnesImageVerificationUnavailable("图片质检未完成：检查项漏答或无法解析")
+                                reviewed = self._recheck_image(user, image_url, check_ids, image_path)
+                                independent_ok = self._evaluate_verify_response(reviewed, check_ids, cast_max=cast_max) if reviewed else None
+                                if independent_ok is None:
+                                    raise AgnesImageVerificationUnavailable("图片质检未完成：主检及独立复核证据仍不完整")
+                                self._record_verify_failure(
+                                    image_path, reason="主检有无法判断项或响应不完整，尝试独立复核",
+                                    content=content, check_ids=check_ids, finish_reason=finish_reason,
+                                    retry=retry, key_label=api_key.label, phase=phase, message=message,
+                                )
+                                ok = independent_ok
+                                content = reviewed or ""
+                                independently_checked = True
+                                logger.info("%s incomplete main verification resolved independently: ok=%s", log_tag, ok)
                             logger.info(
                                 "%s agnes verify (%s key, retry=%s/%s): ok=%s %s",
                                 log_tag,
@@ -2086,7 +2099,7 @@ class AgnesImageProvider(ImageProvider):
                                     content, check_ids
                                 ),
                             )
-                            if not ok:
+                            if not ok and not independently_checked:
                                 phase = "recheck"
                                 reviewed = self._recheck_image(user, image_url, check_ids, image_path)
                                 ok = self._evaluate_verify_response(reviewed, check_ids, cast_max=cast_max) if reviewed else None
