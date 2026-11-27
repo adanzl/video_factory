@@ -801,7 +801,8 @@ def test_fun_weak_speech_still_gets_one_ocr_fallback(tmp_path, monkeypatch):
     assert seen==['asr','ocr']
 
 
-def test_cached_fun_layout_migrates_without_inference_or_download(tmp_path, monkeypatch):
+@pytest.mark.parametrize("current_format", [False, True])
+def test_cached_fun_layout_migrates_without_inference_or_download(tmp_path, monkeypatch, current_format):
     import json
     from app.config import Config
     from app.services.gold_story.transcript import transcript as tx
@@ -810,7 +811,7 @@ def test_cached_fun_layout_migrates_without_inference_or_download(tmp_path, monk
     sid='BV1pA4m1378V';out=cfg.gold_story_transcript_dir/(sid+'.txt');out.write_text(_FUN_SPEECH)
     meta=cfg.gold_story_media_workspace/'metadata'/(sid+'.json');meta.parent.mkdir(parents=True)
     old=[{'source':'ocr','text':'原字幕','quality_score':.6},{'source':'asr','engine':'aliyun-fun-asr','model':'fun-asr','text':_FUN_SPEECH,'quality_score':.1,'segments':[]}]
-    meta.write_text(json.dumps({'source_id':sid,'source':'bili','transcript_path':str(out),'asr_provider':'fun-asr','transcript_candidates':old,'download':{'duration':44},'transcript_diagnostics':{'asr':{'task_id':'existing-task'},'ocr':{'frame_count':10}}}))
+    meta.write_text(json.dumps({'source_id':sid,'source':'bili','transcript_path':str(out),'asr_provider':'fun-asr','asr_text_format':tx.gs_aliyun.TEXT_FORMAT_VERSION if current_format else None,'transcript_candidates':old,'download':{'duration':44},'transcript_diagnostics':{'asr':{'task_id':'existing-task'},'ocr':{'frame_count':10}}}))
     monkeypatch.setattr(tx,'download_media',lambda *a,**k:pytest.fail('layout refresh must reuse stored result'))
     monkeypatch.setattr(tx.gs_aliyun,'transcribe_audio',lambda *a,**k:pytest.fail('layout refresh must not pay again'))
     result=tx.transcribe_media(sid,config=cfg)
