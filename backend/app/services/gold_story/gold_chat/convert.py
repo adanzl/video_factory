@@ -2181,6 +2181,28 @@ def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | Non
     if (not isinstance(candidate, dict) or not source_grounded_plan_valid(candidate)
             or len(candidate["dialogue"]) < CHAT_LINE_COUNT_MIN):
         return None
+    # 后续重掷失败不能覆盖已定点修过的较完整版本；只取同源同契约的最近修稿。
+    payload = row.get("payload") or {}
+    history = (payload.get("gold_chat_last_timing") or {}).get("attempts") or []
+    for attempt in reversed(history):
+        if not isinstance(attempt, dict):
+            continue
+        revised = attempt.get("candidate")
+        if (attempt.get("stage") != "revise" or attempt.get("status") != "candidate"
+                or not isinstance(revised, dict) or not source_grounded_plan_valid(revised)
+                or revised.get("source_raw") != candidate.get("source_raw")
+                or revised.get("gold_beat_chain") != candidate.get("gold_beat_chain")):
+            continue
+        binding = lambda plan: [(p.get("line"),p.get("role"),p.get("speaker"),p.get("beat"),p.get("source_seed_ids")) for p in plan]
+        if binding(revised["gold_source_line_plan"]) != binding(candidate["gold_source_line_plan"]):
+            continue
+        if not all(not _perbeat_check({**revised["gold_source_line_plan"][i-1],"source_plan":True},item["line"],[])
+                   for i,item in enumerate(revised["dialogue"],1)):
+            continue
+        candidate = deepcopy(revised)
+        logger.info("[GOLD_CHAT] recover revised source candidate id=%s chars=%s", row.get("id"), dialogue_total_chars(candidate))
+        candidate["fill_failures"] = [(0,"全文", "正文总字数须≥" + str(gold_chat_effective_min_chars(candidate["dialogue"])))]
+        break
     failures = candidate.get("fill_failures") or []
     current_shape_ok = all(not _perbeat_check(
         {**candidate["gold_source_line_plan"][i-1], "source_plan": True}, item["line"], [])
@@ -2201,6 +2223,18 @@ def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | Non
         if total_only:
             floor = gold_chat_effective_min_chars(candidate["dialogue"])
             deficit = floor - dialogue_total_chars(candidate)
+            # 近差允许补清计划里已有的真实称呼；不插语气池、不增加剧情。
+            cast_names = {str(item.get("speaker") or "") for item in candidate["dialogue"]}
+            for slot, spoken in zip(candidate["gold_source_line_plan"], candidate["dialogue"]):
+                address = str(slot.get("addressee") or "").strip()
+                prefix = address + "，"
+                if (address and address in cast_names and address != spoken["speaker"]
+                        and address not in spoken["line"] and len(prefix) == deficit
+                        and 8 <= len(prefix + spoken["line"]) <= 24):
+                    spoken["line"] = prefix + spoken["line"]
+                    candidate.pop("fill_failures", None)
+                    logger.info("[GOLD_CHAT] clarify planned addressee id=%s line=%s chars=%s", row.get("id"), slot.get("line"), dialogue_total_chars(candidate))
+                    return candidate
             choices = sorted(range(1, len(candidate["dialogue"]) + 1),
                              key=lambda i: len(candidate["dialogue"][i-1]["line"]))[:_REVISE_MAX_LINES]
             if sum(24-len(candidate["dialogue"][i-1]["line"]) for i in choices) < deficit:

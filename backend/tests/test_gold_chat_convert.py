@@ -6824,3 +6824,43 @@ def test_foreign_source_content_is_checked_before_final_audit(line,valid):
     slot={"speaker":"灿灿","source_plan":True,"intent":"What's your name?"}
     errors=gex._perbeat_check(slot,line,[])
     assert (not any("完整外语句" in e for e in errors)) is valid
+
+
+@pytest.mark.parametrize("same_source",[True,False])
+def test_source_recovery_keeps_latest_revised_candidate_before_failed_regeneration(monkeypatch,same_source):
+    from copy import deepcopy
+    from app.services.gold_story.gold_chat import status
+    rows=[{"speaker":"灿灿" if i%2 else "昭昭","line":"继续核对原文里已有的问答内容与人物称呼。"} for i in range(1,13)]
+    plan=[{"line":i,"role":"content","speaker":r["speaker"],"source_seed_ids":[i]} for i,r in enumerate(rows,1)]
+    revised={"gold_source_grounded":True,"source_raw":"固定原文" if same_source else "另一原文","gold_beat_chain":[{"speaker":"灿灿","intent":"问原事"}],"dialogue":rows,"gold_source_line_plan":plan}
+    failed=deepcopy(revised);failed["source_raw"]="固定原文";failed["dialogue"][0]["line"]="原"*26+"。";failed["fill_failures"]=[[1,"坏句","缺少关键来源事实"]]
+    row={"payload":{"gold_chat_last_timing":{"attempts":[{"stage":"revise","status":"candidate","candidate":revised}]}}}
+    monkeypatch.setattr(status,"gold_chat_recovery",lambda r:{"revision":"bound","candidate":failed})
+    monkeypatch.setattr(gc,"_try_revise_draft",lambda *a,**k:pytest.fail("no full regeneration"))
+    out=gc._recover_source_shape_candidate(row)
+    if same_source:
+        assert out["dialogue"]==revised["dialogue"] and out is not revised
+    else:
+        assert out is None
+
+
+@pytest.mark.parametrize("known_address",[True,False])
+def test_source_near_miss_can_only_clarify_existing_planned_addressee(monkeypatch,known_address):
+    from app.services.gold_story.gold_chat import status
+    from copy import deepcopy
+    rows=[{"speaker":"灿灿" if i%2 else "昭昭","line":"原"*17+"。"} for i in range(1,13)]
+    rows[4]["line"]="原"*14+"。"
+    plan=[{"line":i,"role":"content","speaker":r["speaker"],"source_seed_ids":[i]} for i,r in enumerate(rows,1)]
+    plan[0]["addressee"]="昭昭" if known_address else "爸爸"
+    candidate={"gold_source_grounded":True,"source_raw":"固定原文","dialogue":rows,"gold_source_line_plan":plan,"fill_failures":[[0,"全文","正文总字数须≥216"]]}
+    before=deepcopy(candidate)
+    monkeypatch.setattr(status,"gold_chat_recovery",lambda r:{"revision":"bound","candidate":candidate})
+    monkeypatch.setattr(gc,"_try_revise_draft",lambda *a,**k:None)
+    out=gc._recover_source_shape_candidate({})
+    assert candidate==before
+    if known_address:
+        assert gc.dialogue_total_chars(out)==216
+        assert out["dialogue"][0]["line"]=="昭昭，"+before["dialogue"][0]["line"]
+        assert out["dialogue"][1:]==before["dialogue"][1:]
+    else:
+        assert out is None
