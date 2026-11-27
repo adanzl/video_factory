@@ -1564,3 +1564,25 @@ def test_h0c_insufficient_source_is_not_retryable_format_error(monkeypatch, line
         "lines": lines, "repair_confidence": .5, "repair_notes": "原文只有比赛，未有完整问答"})
     with pytest.raises(llm_steps.SourceRejected, match="source_unusable"):
         llm_steps.repair_transcript(title="", transcript="比赛", require_complete_scene=True)
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+def test_h2_short_draft_gets_feedback_without_restarting_upstream(monkeypatch, recovered):
+    from app.services.gold_story.collect.pipeline import _execution_failure
+    calls = []
+    def chat(system, user, **kwargs):
+        calls.append(user)
+        body = "已确认的原始问答与结果。" * 10 if recovered and len(calls) == 2 else "短稿" * 39
+        return {"story_raw": body, "has_complete_arc": True, "extract_confidence": .9}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    if recovered:
+        assert len(llm_steps.extract_story_raw(title="", transcript="完整原文事实")["story_raw"]) >= 80
+    else:
+        with pytest.raises(llm_steps.ModelOutputError) as exc:
+            llm_steps.extract_story_raw(title="", transcript="完整原文事实")
+        assert _execution_failure(exc.value, "LLM")["retryable"] is False
+        assert _execution_failure(exc.value, "LLM")["failure_kind"] == "model_output"
+    assert len(calls) == 2
+    assert "完整原文事实" in calls[1]
+    assert "实际字符数=78" in calls[1]
+    assert "不补场景、动作或心理凑字" in calls[1]

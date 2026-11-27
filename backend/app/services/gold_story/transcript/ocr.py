@@ -19,6 +19,7 @@ import numpy as np
 
 from app.config import Config
 from . import merge as gs_merge
+from . import detect as gs_detect
 from .detect import (
     SubtitleRegion,
     detect_burned_subtitles,
@@ -921,6 +922,35 @@ def should_skip_asr_after_ocr(ocr_result: dict[str, Any], config: Config) -> boo
     return quality >= float(config.gold_story_ocr_skip_asr_min)
 
 
+def _ocr_cache_path(video_path: Path, config: Config, workspace: Path, *,
+                    source_id: str, title: str, duration_sec: float | None) -> Path:
+    digest = hashlib.sha256()
+    inputs = [video_path, Path(__file__), Path(gs_merge.__file__), Path(gs_detect.__file__), ocr_config_path(config)]
+    inputs += sorted(config.ocr_model_dir.glob("*.onnx"))
+    for path in inputs:
+        item = hashlib.sha256()
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                item.update(block)
+        digest.update(item.digest())
+    options = {key: value for key, value in vars(config).items() if key.startswith("gold_story_ocr_")}
+    digest.update(json.dumps([source_id, title, duration_sec, options], sort_keys=True, default=str).encode())
+    return workspace / "metadata" / "ocr" / (digest.hexdigest() + ".json")
+
+
+def _save_ocr_cache(path: Path, result: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # 唯一临时文件+原子替换；子进程先保存，再通知父进程，父进程被重启也不丢已完成结果。
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, prefix=path.stem, suffix=".writing",
+                                     encoding="utf-8", delete=False) as handle:
+        temporary = Path(handle.name)
+        json.dump({"key": path.stem, "result": result}, handle, ensure_ascii=False)
+    try:
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def _run_ocr_worker(input_path: Path, output_path: Path) -> None:
     payload = json.loads(input_path.read_text(encoding="utf-8"))
     cfg = Config()
@@ -941,6 +971,8 @@ def _run_ocr_worker(input_path: Path, output_path: Path) -> None:
         title=str(payload.get("title") or ""),
         duration_sec=payload.get("duration_sec"),
     )
+    if payload.get("cache_path"):
+        _save_ocr_cache(Path(payload["cache_path"]), result)
     output_path.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
 
 
@@ -959,7 +991,20 @@ def transcribe_video_ocr_subprocess(
             f"OCR model dir not ready: {config.ocr_model_dir} (set OCR_MODEL_DIR)"
         )
 
+    cache = _ocr_cache_path(video_path, config, workspace, source_id=source_id,
+                            title=title, duration_sec=duration_sec)
+    if cache.is_file():
+        try:
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+            result = saved.get("result")
+            if saved.get("key") == cache.stem and isinstance(result, dict) and isinstance(result.get("text"), str):
+                logger.info("gold_story OCR cache hit bvid=%s", source_id)
+                return result
+        except (OSError, ValueError, AttributeError):
+            logger.warning("gold_story OCR cache unreadable bvid=%s", source_id)
+
     payload = {
+        "cache_path": str(cache),
         "video_path": str(video_path),
         "workspace": str(workspace),
         "source_id": source_id,
@@ -1005,6 +1050,7 @@ def transcribe_video_ocr_subprocess(
         data = json.loads(output_path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             raise RuntimeError("OCR subprocess returned invalid payload")
+        _save_ocr_cache(cache, data)
         return data
 
 

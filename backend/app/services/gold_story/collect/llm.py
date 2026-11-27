@@ -652,6 +652,8 @@ class SourceRejected(ValueError):
 class ModelOutputError(ValueError):
     """模型生成格式或契约不合格；允许在采集重试预算内重建。"""
 
+    retryable: bool = True
+
 
 def _chat_json(system: str, user: str, *, thinking_enabled: bool = False) -> dict[str, Any]:
     try:
@@ -1242,31 +1244,40 @@ def extract_story_raw(
     user = _H2_USER.format(transcript=transcript_text[:12000], min_story_raw_chars=min_story_raw_chars)
     if source_feedback:
         user += "\n【上一轮来源审核未通过，重新从转写提炼，禁止补造这些事实】\n" + source_feedback[:1500]
-    data = _chat_json(_H2_SYSTEM.format(min_story_raw_chars=min_story_raw_chars), user)
-    raw_story = data.get("story_raw")
-    if not isinstance(raw_story, str) or not raw_story.strip():
-        raise ModelOutputError("LLM H2 missing story_raw")
-    story_raw = raw_story.strip()
-    story_raw, scrubbed_quotes = scrub_unintelligible_quotes(story_raw)
-    if scrubbed_quotes:
-        logger.info("H2 scrubbed unintelligible quotes=%s", scrubbed_quotes)
-    confidence = _response_score(data, "extract_confidence", "H2")
-    has_arc = _response_bool(data, "has_complete_arc", "H2")
-    if not has_arc or confidence < 0.5:
-        raise SourceRejected(
-            f"H2 rejected arc={has_arc} confidence={confidence:.2f}"
-        )
-    if len(story_raw) < 80:
-        raise ModelOutputError(f"H2 story_raw too short: {len(story_raw)} chars (min 80)")
-    if len(story_raw) > 420:
-        story_raw = trim_story_raw(story_raw, max_chars=380)
-    return {
-        "story_raw": story_raw,
-        "source_type": str(data.get("source_type") or "field").strip().lower(),
-        "perspective": str(data.get("perspective") or "third_person"),
-        "extract_confidence": confidence,
-        "has_complete_arc": has_arc,
-    }
+    for attempt in range(2):
+        data = _chat_json(_H2_SYSTEM.format(min_story_raw_chars=min_story_raw_chars), user)
+        raw_story = data.get("story_raw")
+        if not isinstance(raw_story, str) or not raw_story.strip():
+            raise ModelOutputError("LLM H2 missing story_raw")
+        story_raw = raw_story.strip()
+        story_raw, scrubbed_quotes = scrub_unintelligible_quotes(story_raw)
+        if scrubbed_quotes:
+            logger.info("H2 scrubbed unintelligible quotes=%s", scrubbed_quotes)
+        confidence = _response_score(data, "extract_confidence", "H2")
+        has_arc = _response_bool(data, "has_complete_arc", "H2")
+        if not has_arc or confidence < 0.5:
+            raise SourceRejected(
+                f"H2 rejected arc={has_arc} confidence={confidence:.2f}"
+            )
+        if len(story_raw) < 80:
+            if attempt:
+                error = ModelOutputError(f"H2 story_raw too short: {len(story_raw)} chars (min 80); targeted retry exhausted")
+                error.retryable = False
+                raise error
+            user += ("\n【上次抽取格式反馈；下面草稿不是新增事实】\n实际字符数=" + str(len(story_raw))
+                     + "，低于80字硬门槛。重新核对全部原文，覆盖已有问答与结果，不补场景、动作或心理凑字。"
+                     "若来源事实不足，has_complete_arc=false；禁止靠重复句子补字。\n上次草稿：" + story_raw)
+            continue
+        if len(story_raw) > 420:
+            story_raw = trim_story_raw(story_raw, max_chars=380)
+        return {
+            "story_raw": story_raw,
+            "source_type": str(data.get("source_type") or "field").strip().lower(),
+            "perspective": str(data.get("perspective") or "third_person"),
+            "extract_confidence": confidence,
+            "has_complete_arc": has_arc,
+        }
+    raise RuntimeError("H2 retry budget invalid")
 
 
 _SOURCE_ADAPTATION_RULES = (

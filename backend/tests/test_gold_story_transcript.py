@@ -728,3 +728,35 @@ def test_fun_asr_invalidates_old_whisper_cache(tmp_path, monkeypatch):
     assert output.read_text().strip()=='new output'
     assert tx.transcribe_media(sid,config=cfg)['action']=='skip'
     assert seen==['fun-asr']
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_completed_ocr_survives_parent_restart(tmp_path, monkeypatch, interrupted):
+    import json
+    from pathlib import Path
+    from app.config import Config
+    from app.services.gold_story.transcript import ocr
+    cfg = Config(); cfg.ocr_model_dir = tmp_path/"models";cfg.ocr_model_dir.mkdir()
+    for name in ("ch_PP-OCRv4_det_mobile.onnx", "ch_PP-OCRv4_rec_mobile.onnx"):
+        (cfg.ocr_model_dir/name).write_bytes(b"model")
+    video = tmp_path/"video.mp4";video.write_bytes(b"first video")
+    expected = {"text": "不是三十，是三百。", "segments": [], "engine": "rapidocr"}
+    monkeypatch.setattr(ocr, "transcribe_video_ocr", lambda *a, **k: expected)
+    calls = []
+    def child(cmd, **kwargs):
+        calls.append(cmd)
+        ocr._run_ocr_worker(Path(cmd[-2]), Path(cmd[-1]))
+        if interrupted:raise TimeoutError("parent interrupted after completed OCR")
+    monkeypatch.setattr(ocr, "run_subprocess_cmd", child)
+    kwargs = dict(config=cfg, workspace=tmp_path, source_id="BVcache")
+    if interrupted:
+        with pytest.raises(TimeoutError):ocr.transcribe_video_ocr_subprocess(video, **kwargs)
+    else:assert ocr.transcribe_video_ocr_subprocess(video, **kwargs) == expected
+    monkeypatch.setattr(ocr, "run_subprocess_cmd", lambda *a, **k: pytest.fail("must reuse finished OCR"))
+    assert ocr.transcribe_video_ocr_subprocess(video, **kwargs) == expected
+    assert len(calls) == 1
+    old = ocr._ocr_cache_path(video, cfg, tmp_path, source_id="BVcache", title="", duration_sec=None)
+    video.write_bytes(b"changed video")
+    assert ocr._ocr_cache_path(video, cfg, tmp_path, source_id="BVcache", title="", duration_sec=None) != old
+    video.write_bytes(b"first video");cfg.gold_story_ocr_fps += 1
+    assert ocr._ocr_cache_path(video, cfg, tmp_path, source_id="BVcache", title="", duration_sec=None) != old

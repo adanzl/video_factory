@@ -50,7 +50,7 @@ _COLLECT_MAX_ATTEMPTS = 3
 
 def _execution_failure(exc: Exception, stage: str) -> dict[str, Any]:
     """网络临时故障和模型输出错误可重试；程序错误不能当内容驳回。"""
-    retryable = isinstance(exc, llm_steps.ModelOutputError)
+    retryable = isinstance(exc, llm_steps.ModelOutputError) and exc.retryable
     service_failure = False
     cause: BaseException | None = exc
     seen: set[int] = set()
