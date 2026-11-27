@@ -135,7 +135,7 @@ def test_reimport_never_uses_bad_transcript_or_stale_repair_metadata(
         assert result["source_clip"] == {"start_sec": 10, "end_sec": 40}
         assert len(extracted) == 1 and saved == []
     elif is_failure:
-        assert result["action"] == ("error" if failure in {"cross_check", "repair_audit"} else "reject")
+        assert result["action"] == ("error" if failure == "repair_audit" else "reject")
         if failure == "repair_audit":
             assert "unfaithful" in result["error"]
             assert result["retryable"] is True
@@ -464,8 +464,10 @@ def test_reimport_stories_on_progress(app_ctx, monkeypatch):
     assert first["processed"] == 0
     assert first["processing_id"] == rows[0]
     assert first["queued_ids"] == rows[1:]
-    assert len(progress) == len(rows)
-    assert progress[-1]["processing_id"] == rows[-1]
+    assert len(progress) == len(rows) + 1
+    assert progress[-1]["processing_id"] is None
+    assert progress[-1]["processed"] == len(rows)
+    assert progress[-1]["queued_ids"] == []
 
 
 def _pending_source(source_id="BV1RETRY0001"):
@@ -1963,3 +1965,18 @@ def test_repeated_restarts_do_not_consume_failure_budget(app_ctx):
     row = repo.get_story(gid)
     assert row["payload"]["collect_attempts"] == 0
     assert row["payload"]["collect_interruptions"] == 5
+
+
+def test_reimport_progress_counts_match_completed_outcomes(monkeypatch):
+    from app.services.gold_story.collect import pipeline as p
+    cases={1:{"action":"ok"},2:{"action":"reject","status":"rejected"},3:{"action":"error"}}
+    monkeypatch.setattr(p,"overwrite_existing_story",lambda gid,**kw:{"id":gid,**cases[gid]})
+    monkeypatch.setattr(p.repo_gold_story,"get_story",lambda gid:{"id":gid,"source_id":str(gid)})
+    states=[]
+    result=p.reimport_stories(gold_story_ids=[1,2,3],on_progress=states.append)
+    assert [s["processed"]for s in states]==[0,1,2,3]
+    assert states[1]["ok"]==1 and states[2]["rejected"]==1
+    assert states[-1]["failed"]==1 and states[-1]["queued_ids"]==[]
+    assert states[-1]["processing_id"] is None
+    for key in ["processed","ok","rejected","failed"]:
+        assert result[key]==states[-1][key]

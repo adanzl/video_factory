@@ -350,10 +350,15 @@ def process_candidate(
         except Exception as exc:
             return {**base, **_execution_failure(exc, "H0b reconciliation"), "transcript_cross_check": cross_check}
         h0c_meta["transcript_resolution"] = resolution
-        if resolution.get("status") != "resolved" or not cfg.gold_story_transcript_repair:
-            return {**base, "action": "error", "stage": "H0b", "reason": "transcript_conflict",
-                    "error": "转写分歧尚未解决：" + str(resolution.get("reason") or "需要启用完整场景审核"),
+        if resolution.get("status") != "resolved":
+            # 已完成来源审核但证据不足属于素材拒收；网络、模型格式与配置故障仍报 error。
+            return {**base, "action": "reject", "stage": "H0b", "reason": "transcript_conflict",
+                    "error": "来源审核未通过：" + str(resolution.get("reason") or "两路原文无法确认完整事件"),
                     "retryable": False, "transcript_cross_check": cross_check, "transcript_resolution": resolution}
+        if not cfg.gold_story_transcript_repair:
+            return {**base, "action": "error", "stage": "H0b", "reason": "transcript_conflict",
+                    "error": "来源已裁决，但未启用完整场景整理，无法继续采集", "retryable": False,
+                    "transcript_cross_check": cross_check, "transcript_resolution": resolution}
         transcript_text = str(resolution["text"])
         transcript_for_h2 = transcript_text
     if transcript_for_h2 and cfg.gold_story_transcript_repair:
@@ -899,6 +904,17 @@ def reimport_stories(
 
     total = len(work)
 
+    def _counts() -> dict[str, int]:
+        updated = sum(r.get("action") == "ok" for r in results)
+        inserted = sum(r.get("action") == "insert" for r in results)
+        return {
+            "updated": updated, "inserted": inserted, "ok": updated + inserted,
+            "rejected": sum(r.get("action") != "error" and
+                            (r.get("action") == "reject" or r.get("status") == "rejected") for r in results),
+            "skipped": sum(r.get("action") == "skip" and r.get("status") != "rejected" for r in results),
+            "failed": sum(r.get("action") == "error" for r in results),
+        }
+
     def _emit_progress(idx: int, *, processing: tuple[str, int | str] | None) -> None:
         if on_progress is None:
             return
@@ -927,7 +943,8 @@ def reimport_stories(
                     proc_bv = str(p_val).strip() or None
         try:
             on_progress({
-                "processed": idx,
+                **_counts(),
+                "processed": len(results),
                 "requested": total,
                 "processing_id": proc_id,
                 "processing_source_id": proc_bv,
@@ -1001,22 +1018,9 @@ def reimport_stories(
         seen_bvs.add(bvid)
         results.append(outcome)
 
-    updated = sum(1 for r in results if r.get("action") == "ok")
-    inserted = sum(1 for r in results if r.get("action") == "insert")
-    rejected = sum(1 for r in results if r.get("action") != "error"
-                   and (r.get("action") == "reject" or r.get("status") == "rejected"))
-    skipped = sum(1 for r in results if r.get("action") == "skip" and r.get("status") != "rejected")
-    failed = sum(1 for r in results if r.get("action") == "error")
-    return {
-        "requested": len(results),
-        "updated": updated,
-        "inserted": inserted,
-        "rejected": rejected,
-        "skipped": skipped,
-        "failed": failed,
-        "ok": updated + inserted,
-        "results": results,
-    }
+    _emit_progress(total, processing=None)
+    return {"requested": len(results), "processed": len(results), **_counts(), "results": results}
+
 
 
 def enqueue_collect_candidates(
