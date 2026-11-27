@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 import textwrap
@@ -191,3 +192,171 @@ def test_gold_story_reimport_worker_runs_in_os_thread(app_ctx, monkeypatch) -> N
     assert status["ok"] == 1
     finished.set()
     assert finished.is_set()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="requires Linux /proc process states")
+@pytest.mark.parametrize("patched", [False, True], ids=["native", "gevent"])
+@pytest.mark.parametrize("off_hub", [False, True], ids=["hub", "os-thread"])
+def test_subprocess_timeout_reaps_owned_tree(tmp_path: Path, patched: bool, off_hub: bool) -> None:
+    """真实 patch 下验证进程组回收、hub 调度与正常命令的返回契约。"""
+    script = textwrap.dedent(
+        r'''
+        import json
+        import os
+        import signal
+        import subprocess
+        import sys
+        import threading
+        import time
+        from pathlib import Path
+
+        backend, directory, patched, off_hub = sys.argv[1:]
+        sys.path.insert(0, backend)
+        if patched == "True":
+            from gevent import monkey
+            monkey.patch_all(subprocess=True, thread=False, queue=False)
+        import gevent
+        from app.utils.async_util import run_subprocess_cmd, run_subprocess_safe
+
+        directory = Path(directory)
+        # 所有输出及 safe 内部临时文件都留在本次 test-case 目录。
+        import tempfile
+        tempfile.tempdir = str(directory)
+        run = run_subprocess_cmd
+        ticks = []
+        stopped = threading.Event()
+        errors = []
+
+        def ticker():
+            while not stopped.is_set():
+                ticks.append(time.monotonic())
+                gevent.sleep(0.01)
+
+        def state(pid):
+            try:
+                return Path(f"/proc/{pid}/stat").read_text().split(")", 1)[1].split()[0]
+            except FileNotFoundError:
+                return "gone"
+
+        def live(pid):
+            return state(pid) not in {"gone", "Z", "X"}
+
+        # 独立于待超时进程组的对照进程，不应被组信号误杀。
+        sentinel = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+        leaf = "import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)"
+        parent = "\n".join([
+            "import json,os,signal,subprocess,sys,time",
+            "from pathlib import Path",
+            "signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            "children = [subprocess.Popen([sys.executable, '-c', sys.argv[2]]) for _ in range(4)]",
+            # 等待后代完成 SIGTERM handler 安装，再发布 ready 文件。
+            "time.sleep(0.2)",
+            "Path(sys.argv[1]).write_text(json.dumps({'pids': [os.getpid()] + [p.pid for p in children], 'pgid': os.getpgrp()}))",
+            "time.sleep(30)",
+        ])
+        recorded = []
+
+        def checks():
+            try:
+                # 覆盖有限超时、无限等待、业务正常返回 124 与 check=True。
+                argument = "spaces 'quotes' \"double\" $HOME; & % café\nsecond line"
+                payload = "import os,sys; print(os.getcwd()); print(os.environ['SAFE_VALUE']); print(sys.argv[1]); print('stderr!', file=sys.stderr); sys.exit(int(sys.argv[2]))"
+                for timeout, code in [(None, 0), (3, 7), (3, 124)]:
+                    kwargs = {"timeout": timeout, "cwd": str(directory), "env": {"SAFE_VALUE": argument}}
+                    kwargs["check"] = False
+                    result = run([sys.executable, "-c", payload, argument, str(code)], **kwargs)
+                    assert result == (code, f"{directory}\n{argument}\n{argument}\n", "stderr!\n"), result
+                if patched == "True":
+                    try:
+                        run([sys.executable, "-c", "raise SystemExit(7)"], timeout=3)
+                    except RuntimeError:
+                        pass
+                    else:
+                        raise AssertionError("check=True accepted nonzero exit")
+                # 重复超时，覆盖 leader 已收 TERM、后代忽略 TERM 的情况。
+                for attempt in range(2):
+                    ready = directory / f"tree-{attempt}.json"
+                    before = len(ticks)
+                    started = time.monotonic()
+                    try:
+                        descendant = leaf if attempt == 0 else "import os; os.setsid(); " + leaf
+                        run([sys.executable, "-c", parent, str(ready), descendant], timeout=1.0)
+                    except TimeoutError:
+                        pass
+                    else:
+                        raise AssertionError("missing TimeoutError")
+                    assert time.monotonic() - started < 4, "timeout cleanup stalled"
+                    data = json.loads(ready.read_text())
+                    recorded.extend(data["pids"])
+                    assert data["pgid"] != os.getpgrp(), "command shares service group"
+                    assert data["pgid"] != os.getpgid(sentinel.pid), "command shares sentinel group"
+                    # 返回超时的当下就必须完成终止，不能靠调用方等回收。
+                    assert not any(live(pid) for pid in data["pids"]), [(pid, state(pid)) for pid in data["pids"]]
+                    assert all(state(pid) == "gone" for pid in data["pids"]), "supervisor left zombies"
+                    # 扫描整个组，包含未写入 ready 的中间 shell。
+                    remaining = []
+                    for entry in Path("/proc").iterdir():
+                        if entry.name.isdigit():
+                            try:
+                                fields = (entry / "stat").read_text().split(")", 1)[1].split()
+                            except (FileNotFoundError, ProcessLookupError):
+                                continue
+                            if int(fields[2]) == data["pgid"] and fields[0] not in {"Z", "X"}:
+                                remaining.append(int(entry.name))
+                    assert not remaining, remaining
+                    assert sentinel.poll() is None, "unrelated process was killed"
+                    assert len(ticks) - before >= 30, f"hub stalled: {len(ticks) - before} ticks"
+                print("PASS", "ticks", len(ticks), "states", [(pid, state(pid)) for pid in recorded])
+            except BaseException as exc:
+                errors.append(exc)
+            finally:
+                stopped.set()
+
+        counter = gevent.spawn(ticker)
+        try:
+            if off_hub == "True":
+                thread = threading.Thread(target=checks)
+                thread.start()
+                while thread.is_alive():
+                    gevent.sleep(0.01)
+                thread.join()
+            else:
+                checks()
+            if errors:
+                raise errors[0]
+        finally:
+            stopped.set()
+            counter.join(timeout=1)
+            # 测试失败时也只清理本测试独立组，不能泄漏合成进程。
+            for ready in directory.glob("tree-*.json"):
+                data = json.loads(ready.read_text())
+                pgid = data["pgid"]
+                if any(live(pid) for pid in data["pids"]):
+                    assert pgid != os.getpgrp()
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                for pid in data["pids"]:
+                    if live(pid):
+                        try:
+                            command = Path(f"/proc/{pid}/cmdline").read_bytes()
+                            if leaf.encode() in command:
+                                os.kill(pid, signal.SIGKILL)
+                        except (FileNotFoundError, ProcessLookupError):
+                            pass
+            sentinel.kill()
+            sentinel.wait()
+        '''
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script, str(_BACKEND), str(tmp_path), str(patched), str(off_hub)],
+        cwd=str(tmp_path),
+        env={**os.environ, "TMPDIR": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=25,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "PASS" in proc.stdout

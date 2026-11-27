@@ -1,7 +1,7 @@
 """在 gevent 环境中通过原生线程执行阻塞任务与外部命令。
 
 主进程使用 gevent（main.py：``subprocess=True, thread=False``）。
-外部命令统一走 ``run_subprocess_safe`` / ``run_subprocess_cmd``（os.system），
+外部命令统一走 ``run_subprocess_safe`` / ``run_subprocess_cmd``（独立 supervisor），
 不要在 OS 线程里直接 ``subprocess.run``：会与 hub 的 SIGCHLD 冲突，
 留下僵尸进程并卡在 pipe read。
 
@@ -142,10 +142,11 @@ def run_subprocess_cmd(
     """子进程统一入口。
 
     gevent ``subprocess=True`` 时，不论 hub / OS 线程都走 ``run_subprocess_safe``
-   （os.system）。OS 线程里直接 ``subprocess.run`` 会与 hub 的 SIGCHLD 抢信号，
+   （os.system 启动独立 supervisor）。OS 线程里直接 ``subprocess.run`` 会与 hub 的 SIGCHLD 抢信号，
     留下僵尸进程并卡在 pipe read（历史片头 / 本次 H0b 同根因）。
     """
-    if subprocess_gevent_patched():
+    # POSIX CLI 也须回收整个进程组；标准 subprocess.run 超时只杀直接子进程。
+    if sys.platform != "win32" or subprocess_gevent_patched():
         code, stdout, stderr = run_subprocess_safe(
             list(cmd),
             timeout=timeout,
@@ -279,7 +280,7 @@ def run_subprocess_safe(
     env: Optional[dict[str, str]] = None,
     cwd: Optional[str] = None,
 ) -> tuple[int, str, str]:
-    """在线程中用 os.system + 临时文件执行命令，绕过 gevent 的 subprocess patch。
+    """在线程中用独立 supervisor + 临时文件执行命令，绕过 gevent 的 patch。
 
     Returns:
         (returncode, stdout, stderr)
@@ -300,7 +301,8 @@ def run_subprocess_safe(
         thread,
         result_q=result_queue,
         error_q=error_queue,
-        timeout=timeout,
+        # supervisor 负责超时及进程回收；不能在它清理完之前返回。
+        timeout=None,
         cmd_label=cmd_label,
     )
 
@@ -335,7 +337,6 @@ def _run_with_os_system(
             returncode_path,
         )
         # Windows 上 _build_shell_command 返回 .bat 文件路径，需一并清理
-        extra_cleanup: list[str | None] = []
         if sys.platform == "win32" and shell_cmd.endswith(".bat"):
             extra_cleanup.append(shell_cmd)
         returncode = _execute_with_timeout(shell_cmd, timeout_val, cmd_list, error_q)
@@ -430,39 +431,115 @@ def _build_unix_command(
     return f"sh -c {shlex.quote(full_cmd)}"
 
 
+# 通过新解释器执行，确保 Popen/wait 不受服务中的 gevent/SIGCHLD patch 影响。
+# 不在服务里临时还原 subprocess，避免影响其他并发请求。
+_SUBPROCESS_SUPERVISOR = """
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+command, timeout_text, outcome_path = sys.argv[1:]
+timeout = float(timeout_text) if timeout_text else None
+if sys.platform.startswith("linux"):
+    # 独立 supervisor 收养并回收孤儿后代，不改变服务的子进程管理。
+    import ctypes
+    if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:
+        raise OSError(ctypes.get_errno(), "PR_SET_CHILD_SUBREAPER failed")
+process = subprocess.Popen(command, shell=True, start_new_session=True)
+timed_out = False
+try:
+    process.wait(timeout=timeout)
+except subprocess.TimeoutExpired:
+    timed_out = True
+    # setsid 保证 PGID == PID，绝不向服务进程组发送信号。
+    # TERM 后不 poll/wait，保留 leader PID，避免组号被复用。
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    time.sleep(0.2)
+    # 即使 leader 已退出，也要杀掉忽略 TERM 的后代。
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait()
+    if sys.platform.startswith("linux"):
+        while True:
+            try:
+                child, _status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if child:
+                continue
+            # 后代可能自行 setsid 逃出原组，但父进程退出后仍会被本
+            # supervisor 收养。只处理自己的直接子进程，避免无限等待。
+            children = Path(f"/proc/self/task/{os.getpid()}/children").read_text().split()
+            for value in children:
+                try:
+                    os.kill(int(value), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            time.sleep(0.01)
+with open(outcome_path, "w", encoding="utf-8") as outcome:
+    outcome.write("timeout" if timed_out else "done")
+code = process.returncode
+sys.exit(code if code >= 0 else 128 - code)
+"""
+
+
 def _execute_with_timeout(
     shell_cmd: str,
     timeout_val: float | None,
     cmd_list: list[str],
     error_q: queue.Queue[BaseException],
 ) -> int | None:
-    system_result: dict[str, object] = {
-        "returncode": None,
-        "done": False,
-        "exception": None,
-    }
+    if sys.platform == "win32":
+        # 保留 Windows 既有 os.system + 线程等待行为。
+        results: queue.Queue[int | BaseException] = queue.Queue(maxsize=1)
 
-    def run_cmd() -> None:
-        try:
-            system_result["returncode"] = os.system(shell_cmd)
-            system_result["done"] = True
-        except BaseException as exc:
-            system_result["exception"] = exc
-            system_result["done"] = True
+        def run_cmd() -> None:
+            try:
+                results.put(os.system(shell_cmd))
+            except BaseException as exc:
+                results.put(exc)
 
-    cmd_thread = threading.Thread(target=run_cmd, daemon=True)
-    cmd_thread.start()
-    cmd_thread.join(timeout=timeout_val)
+        cmd_thread = threading.Thread(target=run_cmd, daemon=True)
+        cmd_thread.start()
+        cmd_thread.join(timeout=timeout_val)
+        if cmd_thread.is_alive():
+            error_q.put(TimeoutError(f"命令执行超时: {' '.join(cmd_list)}"))
+            return None
+        result = results.get_nowait()
+        if isinstance(result, BaseException):
+            error_q.put(result)
+            return None
+        return result
 
-    if system_result["exception"]:
-        error_q.put(system_result["exception"])  # type: ignore[arg-type]
-        return None
-
-    if not system_result["done"]:
-        error_q.put(TimeoutError(f"命令执行超时: {' '.join(cmd_list)}"))
-        return None
-
-    return int(system_result["returncode"])  # type: ignore[arg-type]
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".outcome") as outcome:
+        outcome_path = outcome.name
+    try:
+        supervisor_cmd = [
+            sys.executable,
+            "-c",
+            _SUBPROCESS_SUPERVISOR,
+            shell_cmd,
+            "" if timeout_val is None else str(timeout_val),
+            outcome_path,
+        ]
+        returncode = os.system(shlex.join(supervisor_cmd))
+        outcome_text = _read_file_safe(outcome_path)
+        if outcome_text == "timeout":
+            error_q.put(TimeoutError(f"命令执行超时: {' '.join(cmd_list)}"))
+            return None
+        if outcome_text != "done":
+            raise RuntimeError(f"命令 supervisor 异常退出: {returncode}")
+        return returncode
+    finally:
+        _cleanup_temp_files([outcome_path])
 
 
 def _read_returncode(returncode_path: str | None, system_returncode: int | None) -> int:
