@@ -1098,6 +1098,7 @@ def test_pipeline_queue_api_accept_conflict_cancel(pipeline_queue, app_ctx, monk
 def test_pipeline_queue_async_resume_keeps_completed_artifacts(pipeline_queue, monkeypatch):
     mgr, consumers, prepared, repo, loop = pipeline_queue
     job_id = repo.create_job('resume', pipeline='chat', stage='segment', status='failed')['id']
+    repo.update_job(job_id, error_message='previous failure', fail_stage='segment')
     ran = []
 
     def run(jid, **kwargs):
@@ -1105,7 +1106,9 @@ def test_pipeline_queue_async_resume_keeps_completed_artifacts(pipeline_queue, m
         repo.update_job(jid, status='pending', stage='publish')
 
     monkeypatch.setattr(loop, 'run_job', run)
-    assert mgr.resume_job(job_id)['status'] == 'queued'
+    queued = mgr.resume_job(job_id)
+    assert queued['status'] == 'queued'
+    assert queued.get('error_message') != 'previous failure' and queued.get('fail_stage') is None
     assert not ran
     consumers.pop()()
     assert ran == [job_id]

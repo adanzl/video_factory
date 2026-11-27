@@ -225,7 +225,7 @@ class JobMgr:
                     raise ValueError(f'invalid queued stage: {stage}')
                 job_cancel.clear(job_id)
                 job = repo_job.update_job(
-                    job_id, status='queued', fail_stage=None,
+                    job_id, status='queued', fail_stage=None, error_message=_pending_chat_info(job),
                     info=merge_job_info(job.get('info'), pipeline_queue=request, abort_hold=None),
                 )
                 repo_job_log.append_log(job_id, 'api', '已加入成片队列，等待执行')
