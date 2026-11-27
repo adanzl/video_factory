@@ -41,6 +41,7 @@ from app.services.gold_story.transcript import (
     transcribe_bilibili,
 )
 from app.services.gold_story.transcript.download import VideoTooLongError, normalize_bv
+from app.services.gold_story.transcript.aliyun import NoSpeechError
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +263,10 @@ def process_candidate(
         transcript_text = _read_transcript(transcript_path)
 
     need_transcript = tx is None and (force_transcript or (not transcript_text and not skip_transcript))
+    if tx is None and transcript_text and not skip_transcript and cfg.gold_story_asr_provider == "fun-asr":
+        from app.services.gold_story.transcript.transcript import read_transcript_metadata
+        if read_transcript_metadata(cfg, candidate.source_id, transcript_path).get("asr_provider") != "fun-asr":
+            need_transcript = True
     if need_transcript:
         try:
             tx = transcribe_bilibili(
@@ -290,6 +295,8 @@ def process_candidate(
                 "reason": "too_long",
                 "error": str(exc),
             }
+        except NoSpeechError as exc:
+            return {**base, "action": "reject", "stage": "H0b", "reason": "source_unusable:no_speech", "error": str(exc)}
         except Exception as exc:
             logger.warning(
                 "gold_story H0b failed bvid=%s: %s",

@@ -374,7 +374,10 @@ class Config:
         self.bili_browser_headless: bool = _bool("BILI_BROWSER_HEADLESS", False)
         self.bili_browser_timeout_sec: int = int(os.getenv("BILI_BROWSER_TIMEOUT_SEC", "180"))
 
-        # 金故事 H0b 逐字稿（yt-dlp + faster-whisper）
+        # 老部署保留显式兼容入口，正式服务使用 fun-asr。
+        self.gold_story_asr_provider: str = os.getenv("GOLD_STORY_ASR_PROVIDER", "whisper").strip().lower()
+        self.gold_story_asr_timeout_sec: int = int(os.getenv("GOLD_STORY_ASR_TIMEOUT_SEC", "120"))
+        # 金故事 H0b 逐字稿
         self.whisper_model_dir: Path = _path(
             "WHISPER_MODEL_DIR", Path("/mnt/data/whisper")
         )

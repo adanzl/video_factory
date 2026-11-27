@@ -1,4 +1,4 @@
-"""H0b 逐字稿：yt-dlp 下载 + faster-whisper 转写（平台无关 ASR）。"""
+"""H0b 逐字稿：字幕OCR与可配置ASR，保留独立来源证据。"""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from app.config import Config
 from . import merge as gs_transcript_merge
 from . import ocr as gs_subtitle_ocr
 from . import whisper as gs_whisper
+from . import aliyun as gs_aliyun
 from .download import (
     MediaRef,
     DownloadResult,
@@ -160,7 +161,12 @@ def _resolve_transcription(
     if not skip_asr:
         try:
             asr_attempted = True
-            asr_result = gs_whisper.transcribe_audio(audio_path, cfg, prompt=prompt)
+            if cfg.gold_story_asr_provider == "fun-asr":
+                asr_result = gs_aliyun.transcribe_audio(audio_path, cfg)
+            elif cfg.gold_story_asr_provider == "whisper":
+                asr_result = gs_whisper.transcribe_audio(audio_path, cfg, prompt=prompt)
+            else:
+                raise ValueError("未知 GOLD_STORY_ASR_PROVIDER: " + cfg.gold_story_asr_provider)
             if str(asr_result.get("text") or "").strip():
                 asr_row = {
                     **asr_result,
@@ -175,6 +181,8 @@ def _resolve_transcription(
                 asr_result = asr_row
                 candidates.append(asr_row)
         except Exception as exc:
+            if cfg.gold_story_asr_provider != "whisper" and not isinstance(exc, gs_aliyun.NoSpeechError):
+                raise
             failed_result = getattr(exc, "result", None)
             if isinstance(failed_result, dict):
                 # 不可用 ASR 保留为诊断，不能作为可选来源或双路印证。
@@ -352,6 +360,7 @@ def transcribe_collection_clip(source: str, media: dict[str, Any], clip: dict[st
                   "localization": {"use": "boundary_only_not_story_evidence",
                                    "index_source": media.get("index_source"), **clip}}
     result = {"action": "ok", "stage": "transcription", "transcript_path": str(out_path), "source_clip": provenance,
+              "asr_provider": config.gold_story_asr_provider,
               "transcript_backend": transcription.get("source"),
               "cross_check": transcription.get("cross_check"),
               "transcript_diagnostics": transcription.get("diagnostics"),
@@ -376,8 +385,9 @@ def transcribe_media(
     out_path = output or _transcript_path(cfg, ref)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    if skip_existing and out_path.exists() and out_path.stat().st_size > 0:
-        metadata = read_transcript_metadata(cfg, ref.source_id, out_path)
+    metadata = read_transcript_metadata(cfg, ref.source_id, out_path)
+    provider_matches = (metadata.get("asr_provider", "whisper") == cfg.gold_story_asr_provider)
+    if skip_existing and provider_matches and out_path.exists() and out_path.stat().st_size > 0:
         return {
             "source": ref.source,
             "source_id": ref.source_id,
@@ -393,7 +403,12 @@ def transcribe_media(
     audio_dir = workspace / "audio"
     metadata_dir = workspace / "metadata"
 
-    downloaded = download_media(ref, cfg)
+    cached_video = workspace / "downloads" / f"{ref.source_id}.mp4"
+    if metadata.get("download") and cached_video.is_file():
+        from .detect import probe_duration
+        downloaded = DownloadResult(ref, cached_video, {**metadata["download"], "duration": probe_duration(cached_video)})
+    else:
+        downloaded = download_media(ref, cfg)
     duration_sec = float(downloaded.metadata.get("duration") or 0.0)
     max_duration_sec = int(getattr(cfg, "gold_story_max_duration_sec", 0) or 0)
     if max_duration_sec > 0 and duration_sec > max_duration_sec:
@@ -431,6 +446,7 @@ def transcribe_media(
             "engine": transcription["engine"],
             "model": transcription["model"],
             "language": transcription.get("language"),
+            "asr_provider": cfg.gold_story_asr_provider,
             "transcript_backend": transcription.get("source"),
             "transcript_quality_score": transcription.get("quality_score"),
             "cross_check": transcription.get("cross_check"),
@@ -575,6 +591,9 @@ def doctor(config: Config | None = None) -> dict[str, Any]:
         "ffmpeg": shutil.which("ffmpeg"),
         "yt_dlp": yt_dlp_ok,
         "faster_whisper": faster_whisper_ok,
+        "asr_provider": cfg.gold_story_asr_provider,
+        "asr_ready": bool(cfg.dashscope_api_key or cfg.tts_api_key) if cfg.gold_story_asr_provider == "fun-asr"
+        else cfg.gold_story_asr_provider == "whisper" and faster_whisper_ok and model_path.is_dir(),
         "rapidocr": rapidocr_ok,
         "onnxruntime": onnxruntime_ok,
         "opencv": cv2_ok,

@@ -578,3 +578,153 @@ def test_local_vad_rejects_synthetic_16k_mono_silence():
     from faster_whisper.vad import get_speech_timestamps
 
     assert get_speech_timestamps(np.zeros(16000 * 8, dtype=np.float32), sampling_rate=16000) == []
+
+
+def _cloud_setup(tmp_path):
+    from app.config import Config
+    from app.services.gold_story.transcript import aliyun
+    cfg = Config(); cfg.gold_story_media_workspace = tmp_path
+    cfg.dashscope_api_key = 'test-key'; cfg.gold_story_asr_timeout_sec = 5
+    audio = tmp_path / 'audio.wav'; audio.write_bytes(b'fixed audio identity')
+    cache = aliyun.cache_path(audio, cfg); cache.parent.mkdir(parents=True)
+    result = {'transcripts': [{'text': '不是三十，是三百。', 'sentences': [
+        {'begin_time': 100, 'end_time': 1200, 'text': '不是三十，是三百。'}]}]}
+    return cfg, audio, cache, result
+
+
+def test_cloud_reuses_completed_result_without_network(tmp_path, monkeypatch):
+    import json
+    from app.services.gold_story.transcript import aliyun
+    cfg, audio, cache, payload = _cloud_setup(tmp_path)
+    cache.write_text(json.dumps({'task_id': 'old-task', 'result': payload}))
+    monkeypatch.setattr(aliyun, '_request', lambda *a, **k: pytest.fail('cached result must not resubmit'))
+    result = aliyun.transcribe_audio(audio, cfg)
+    assert result['text'] == '不是三十，是三百。'
+    assert result['segments'][0]['start'] == .1
+    assert result['diagnostics']['task_id'] == 'old-task'
+    audio.write_bytes(b'changed audio')
+    assert aliyun.cache_path(audio, cfg) != cache
+
+
+def test_cloud_recovers_pending_task_without_uploading(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from app.services.gold_story.transcript import aliyun
+    cfg, audio, cache, payload = _cloud_setup(tmp_path)
+    cache.write_text(json.dumps({'task_id': 'saved-task', 'status': 'RUNNING'}))
+    seen = []
+    def request(method, url, **kwargs):
+        seen.append((method, url))
+        assert method == 'GET'
+        data = {'output': {'task_status': 'SUCCEEDED', 'results': [
+            {'subtask_status': 'SUCCEEDED', 'transcription_url': 'https://results.aliyuncs.com/result'}]}, 'usage': {'duration': 2}}
+        return SimpleNamespace(json=lambda: data if '/tasks/' in url else payload)
+    monkeypatch.setattr(aliyun, '_request', request)
+    assert aliyun.transcribe_audio(audio, cfg)['text'] == '不是三十，是三百。'
+    assert len(seen) == 2
+    assert json.loads(cache.read_text())['result'] == payload
+
+
+def test_cloud_timeout_keeps_original_task(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from app.services.gold_story.transcript import aliyun
+    cfg, audio, cache, payload = _cloud_setup(tmp_path)
+    cache.write_text(json.dumps({'task_id': 'saved-task', 'status': 'RUNNING'}))
+    cfg.gold_story_asr_timeout_sec = 0
+    monkeypatch.setattr(aliyun, '_request', lambda *a, **k: pytest.fail('must not resubmit'))
+    with pytest.raises(TimeoutError): aliyun.transcribe_audio(audio, cfg)
+    assert json.loads(cache.read_text())['task_id'] == 'saved-task'
+
+
+@pytest.mark.parametrize('status', ['SUBMITTING', 'FAILED'])
+def test_cloud_never_resubmits_unknown_or_failed_task(tmp_path, monkeypatch, status):
+    import json
+    from app.services.gold_story.transcript import aliyun
+    cfg, audio, cache, payload = _cloud_setup(tmp_path)
+    cache.write_text(json.dumps({'status': status}))
+    monkeypatch.setattr(aliyun, '_request', lambda *a, **k: pytest.fail('must not resubmit'))
+    with pytest.raises(RuntimeError): aliyun.transcribe_audio(audio, cfg)
+
+
+def test_cloud_empty_result_is_source_rejection(tmp_path):
+    import json
+    from app.services.gold_story.transcript import aliyun
+    cfg, audio, cache, payload = _cloud_setup(tmp_path)
+    cache.write_text(json.dumps({'result': {'transcripts': []}}))
+    with pytest.raises(aliyun.NoSpeechError): aliyun.transcribe_audio(audio, cfg)
+
+
+@pytest.mark.parametrize('fails', [False, True])
+def test_fun_asr_route_never_calls_whisper(tmp_path, monkeypatch, fails):
+    from app.config import Config
+    from app.services.gold_story.transcript import transcript as tx
+    cfg = Config(); cfg.gold_story_asr_provider = 'fun-asr'; cfg.gold_story_ocr_enabled = False
+    monkeypatch.setattr(tx.gs_subtitle_ocr, 'should_try_ocr', lambda *a, **k: False)
+    monkeypatch.setattr(tx.gs_whisper, 'transcribe_audio', lambda *a, **k: pytest.fail('must not use Whisper'))
+    def cloud(*a, **kw):
+        if fails: raise TimeoutError('cloud unavailable')
+        return {'text': '不是三十，是三百。', 'segments': [], 'engine': 'aliyun-fun-asr', 'model': 'fun-asr'}
+    monkeypatch.setattr(tx.gs_aliyun, 'transcribe_audio', cloud)
+    kwargs = dict(video_path=tmp_path/'v.mp4', audio_path=tmp_path/'a.wav',
+                  ref=parse_media_ref('BV1pA4m1378V'), cfg=cfg, workspace=tmp_path, prompt=None)
+    if fails:
+        with pytest.raises(TimeoutError): tx._resolve_transcription(**kwargs)
+    else:
+        result = tx._resolve_transcription(**kwargs)
+        assert result['engine'] == 'aliyun-fun-asr'
+        assert result['text'] == '不是三十，是三百。'
+
+
+def test_cloud_first_submit_is_checkpointed_and_paid_once(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from app.services.gold_story.transcript import aliyun
+    cfg, audio, cache, payload = _cloud_setup(tmp_path)
+    seen = []
+    def request(method, url, **kwargs):
+        seen.append((method, url))
+        if url.endswith('/uploads'):
+            data = {'data': dict(upload_dir='private', upload_host='https://upload.aliyuncs.com',
+                oss_access_key_id='temporary', signature='temporary', policy='temporary',
+                x_oss_object_acl='private', x_oss_forbid_overwrite='true')}
+        elif url.endswith('/transcription'):
+            assert json.loads(cache.read_text())['status'] == 'SUBMITTING'
+            assert kwargs['json']['model'] == 'fun-asr'
+            data = {'output': {'task_id': 'new-task', 'task_status': 'PENDING'}}
+        elif '/tasks/' in url:
+            assert json.loads(cache.read_text())['task_id'] == 'new-task'
+            data = {'output': {'task_status': 'SUCCEEDED', 'results': [
+                {'subtask_status': 'SUCCEEDED', 'transcription_url': 'https://results.aliyuncs.com/result'}]}}
+        else: data = payload
+        return SimpleNamespace(json=lambda: data)
+    monkeypatch.setattr(aliyun, '_request', request)
+    assert aliyun.transcribe_audio(audio, cfg)['text'] == '不是三十，是三百。'
+    before = len(seen)
+    assert aliyun.transcribe_audio(audio, cfg)['text'] == '不是三十，是三百。'
+    assert len(seen) == before
+    assert sum('/transcription' in url for _, url in seen) == 1
+
+
+def test_fun_asr_invalidates_old_whisper_cache(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from app.config import Config
+    from app.services.gold_story.transcript import transcript as tx
+    cfg = Config(); cfg.gold_story_asr_provider = 'fun-asr'
+    cfg.gold_story_transcript_dir = tmp_path/'transcripts'; cfg.gold_story_transcript_dir.mkdir()
+    cfg.gold_story_media_workspace = tmp_path/'media'
+    sid = 'BV1pA4m1378V'; output = cfg.gold_story_transcript_dir/(sid+'.txt'); output.write_text('old output')
+    metadata = cfg.gold_story_media_workspace/'metadata'/(sid+'.json');metadata.parent.mkdir(parents=True)
+    metadata.write_text(json.dumps({'transcript_path':str(output),'asr_provider':'whisper'}))
+    monkeypatch.setattr(tx,'download_media',lambda *a:SimpleNamespace(video_path=tmp_path/'video.mp4',metadata={'duration':30}))
+    monkeypatch.setattr(tx,'extract_audio_wav',lambda *a,**k:tmp_path/'audio.wav')
+    seen=[]
+    def resolve(**kw):
+        seen.append(kw['cfg'].gold_story_asr_provider)
+        return {'text':'new output','engine':'aliyun-fun-asr','model':'fun-asr','source':'asr'}
+    monkeypatch.setattr(tx,'_resolve_transcription',resolve)
+    assert tx.transcribe_media(sid,config=cfg)['action']=='ok'
+    assert output.read_text().strip()=='new output'
+    assert tx.transcribe_media(sid,config=cfg)['action']=='skip'
+    assert seen==['fun-asr']
