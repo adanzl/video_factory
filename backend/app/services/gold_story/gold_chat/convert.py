@@ -2168,10 +2168,12 @@ def _revise_line_indices(exc: BaseException, line_count: int) -> list[int]:
 
 
 def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | None:
-    """只修复来源未变、全稿齐全且至多三句长度不符的未导出候选。"""
+    """来源未变且全稿齐全时，先局部修复长度/口语形状，再完整终审。"""
     from app.services.gold_story.gold_chat.status import gold_chat_recovery
     from app.services.daily_story.story_types.n.validate import source_grounded_plan_valid
     from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN
+    from app.services.gold_story.gold_chat.validate import gold_chat_effective_min_chars
+    from app.services.gold_story.gold_chat.expand import _perbeat_check
     recovery = gold_chat_recovery(row)
     if not recovery or not recovery.get("revision"):
         return None
@@ -2182,22 +2184,45 @@ def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | Non
     failures = candidate.get("fill_failures")
     if not isinstance(failures, list) or not 1 <= len(failures) <= _REVISE_MAX_LINES:
         return None
-    if any(not isinstance(f, (list, tuple)) or len(f) != 3
-           or type(f[0]) is not int or not 1 <= f[0] <= len(candidate["dialogue"])
-           or not str(f[2]).startswith("须 8–24 字") for f in failures):
+    if any(not isinstance(f, (list, tuple)) or len(f) != 3 for f in failures):
+        return None
+    total_only = all(f[0] == 0 and str(f[2]).startswith("正文总字数须≥") for f in failures)
+    if not total_only and any(
+            type(f[0]) is not int or not 1 <= f[0] <= len(candidate["dialogue"])
+            or not str(f[2]).startswith(("须 8–24 字", "须直接说出口的对白")) for f in failures):
         return None
     for _ in range(_REVISE_MAX_TRIES):
-        issue = ValueError("；".join(f"第{f[0]}句{f[2]}（当前{len(candidate['dialogue'][f[0]-1]['line'])}字），只压缩冗余译述或语气，不截断完整原句" for f in failures))
-        revised = _try_revise_draft(candidate, issue, temperature=0.3)
+        if total_only:
+            floor = gold_chat_effective_min_chars(candidate["dialogue"])
+            deficit = floor - dialogue_total_chars(candidate)
+            choices = sorted(range(1, len(candidate["dialogue"]) + 1),
+                             key=lambda i: len(candidate["dialogue"][i-1]["line"]))[:_REVISE_MAX_LINES]
+            if sum(24-len(candidate["dialogue"][i-1]["line"]) for i in choices) < deficit:
+                return None
+            message = ("第[" + ",".join(map(str, choices)) + f"]句合计补足{deficit}字，总字数须≥{floor}；"
+                       "每句仍8–24字，只补清原文已有对象、人物和问答指代，不新增事实，不重复整句。"
+                       + "；".join(f"第{i}句当前{len(candidate['dialogue'][i-1]['line'])}字，可扩至24字" for i in choices))
+        else:
+            message = "；".join(f"第{f[0]}句{f[2]}（当前{len(candidate['dialogue'][f[0]-1]['line'])}字），只压缩冗余译述或改为当场口语，不截断完整原句" for f in failures)
+        revised = _try_revise_draft(candidate, ValueError(message), temperature=0.3)
         if revised is None:
             return None
         candidate = revised[0]
-        failures = [f for f in failures if not (
-            8 <= len(candidate["dialogue"][f[0]-1]["line"]) <= 24
-            and re.search(r"[。！？…!?]$", candidate["dialogue"][f[0]-1]["line"]))]
-        if not failures:
+        remaining = []
+        for i, item in enumerate(candidate["dialogue"], 1):
+            slot = {**candidate["gold_source_line_plan"][i-1], "source_plan": True}
+            why = _perbeat_check(slot, item["line"], [])
+            if why:
+                remaining.append((i, item["line"], "；".join(why)))
+        if not remaining and dialogue_total_chars(candidate) >= gold_chat_effective_min_chars(candidate["dialogue"]):
             candidate.pop("fill_failures", None)
             return candidate
+        if not total_only:
+            failures = remaining
+            if not failures:
+                total_only = True
+            elif len(failures) > _REVISE_MAX_LINES:
+                return None
     return None
 
 

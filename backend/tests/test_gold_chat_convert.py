@@ -6768,7 +6768,7 @@ def test_saved_source_shape_candidate_repairs_only_bad_line(monkeypatch, shape_o
       "fill_failures":[[2,"原句","须 8–24 字并以句末标点收尾" if shape_only else "缺少关键来源事实"]]}
     for i in range(3,13):
         speaker="灿灿" if i%2 else "昭昭"
-        candidate["dialogue"].append({"speaker":speaker,"line":"继续核对原文里的问答。"})
+        candidate["dialogue"].append({"speaker":speaker,"line":"继续核对原文里已有的问答内容与人物称呼。"})
         candidate["gold_source_line_plan"].append({"line":i,"speaker":speaker,"role":"content","source_seed_ids":[i]})
     monkeypatch.setattr(status,"gold_chat_recovery",lambda r:{"revision":"same","candidate":candidate})
     calls=[]
@@ -6785,3 +6785,24 @@ def test_saved_source_shape_candidate_repairs_only_bad_line(monkeypatch, shape_o
         assert len(candidate["dialogue"][1]["line"])>24
     else:
         assert out is None and calls==[]
+
+
+def test_saved_complete_short_source_uses_local_length_repair_without_lowering_floor(monkeypatch):
+    from app.services.gold_story.gold_chat import status
+    from copy import deepcopy
+    dialogue=[{"speaker":"灿灿" if i%2 else "昭昭", "line":"这是原文中已有问答的完整内容呀。"} for i in range(1,13)]
+    plan=[{"line":i,"speaker":r["speaker"],"role":"content","source_seed_ids":[i]} for i,r in enumerate(dialogue,1)]
+    candidate={"gold_source_grounded":True,"source_raw":"固定原文", "gold_source_line_plan":plan,
+               "dialogue":dialogue,"fill_failures":[[0,"全文","正文总字数须≥216"]]}
+    before=deepcopy(candidate);calls=[]
+    monkeypatch.setattr(status,"gold_chat_recovery",lambda r:{"revision":"same","candidate":candidate})
+    def revise(chat,exc,**kw):
+        calls.append(str(exc));out=deepcopy(chat)
+        for i in [1,2,3]:out["dialogue"][i-1]["line"]="原"*23+"。"
+        return out,[1,2,3]
+    monkeypatch.setattr(gc,"_try_revise_draft",revise)
+    out=gc._recover_source_shape_candidate({})
+    assert out is not None and gc.dialogue_total_chars(out)>=216
+    assert out["dialogue"][3:]==before["dialogue"][3:]
+    assert candidate==before and len(calls)==1
+    assert "总字数须≥216" in calls[0]
