@@ -930,14 +930,24 @@ def test_age_evidence_accepts_whitespace_and_punctuation_variants(monkeypatch):
     assert result["pass"] is True
 
 
-def test_source_age_rejection_precedes_fidelity_repair(monkeypatch):
+@pytest.mark.parametrize("faithful", [True, False])
+def test_source_age_hint_defers_to_mapping_without_bypassing_fidelity(monkeypatch, faithful):
     monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: {
-        "faithful": False, "unsupported_claims": ["添写动作"],
-        "child_adaptation_suitable": False, "child_adaptation_evidence": "成年女儿临产",
-        "child_adaptation_reason": "戏核依赖成年人的生育行为，不能改成儿童亲历",
+        "faithful": faithful, "speaker_attribution_supported": True,
+        "recognition_noise_excluded": True, "noise_review_reason": "未保留识别噪声",
+        "unsupported_claims": [] if faithful else ["添写动作"],
+        "child_adaptation_suitable": False, "child_adaptation_evidence": "孩子质疑爸爸的教养方式",
+        "child_adaptation_reason": "需核对父母身份由实际哪个角色承担",
     })
-    with pytest.raises(llm_steps.SourceRejected, match="age_incompatible_core"):
-        llm_steps.review_story_source(transcript="成年女儿临产，父亲先拖地。", story_raw="成年女儿临产。")
+    source = "孩子质疑爸爸的教养方式。"
+    if faithful:
+        result = llm_steps.review_story_source(transcript=source, story_raw=source)
+        assert result["child_adaptation_suitable"] is False
+        assert result["age_requires_mapping_review"] is True
+        assert result["age_audit_scope"] == "source_hint_before_mapping"
+    else:
+        with pytest.raises(llm_steps.ModelOutputError, match="source_unfaithful"):
+            llm_steps.review_story_source(transcript=source, story_raw=source)
 
 
 @pytest.mark.parametrize("value", [None, "true", 1])

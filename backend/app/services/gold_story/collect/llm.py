@@ -1322,7 +1322,8 @@ def review_story_source(*, transcript: str, story_raw: str) -> dict[str, Any]:
         "只要没有断言对方实际完成，不得误判成虚构动作。角色改名与等价转述也不要求原句出现相同字面词。"
         "允许角色改名、家庭称谓映射及等价转述，不允许增补事件、动机或用虚构场景桥接碎片。"
         "来源不足以确定任何关键事实则 faithful=false。不要因为故事通顺或有笑点放行。"
-        "另独立判断child_adaptation_suitable：保留事件核心和事实后，是否适合昭昭7岁、灿灿10岁的日常故事。"
+        "另给出映射前的年龄提示child_adaptation_suitable：保留事件核心和事实后，是否可能适合昭昭7岁、灿灿10岁的日常故事。"
+        "此阶段未看到实际角色映射，最终年龄门禁由H4同时核对原事件和实际角色执行；不要预设成人都须改成儿童。"
         "目标角色也包含成年妈妈或爸爸；已有亲子事件可保留成人的家长身份与职责，不是所有来源角色都要改成儿童。"
         "来源中孩子提问、质疑或回应父母的教育方式，本身是符合儿童身份的言语行为；"
         "谈论父母身份或教养职责不等于孩子执行父母身份。保持原来的执行者与谈论者，不得交换行为所有者。"
@@ -1348,9 +1349,11 @@ def review_story_source(*, transcript: str, story_raw: str) -> dict[str, Any]:
     suitable = _response_bool(data, "child_adaptation_suitable", "H2 source audit")
     _resolve_indexed_evidence(data, "child_adaptation_evidence", evidence_lines, "H2 source audit")
     _response_evidence(data, "child_adaptation_evidence", transcript + "\n" + story_raw, "H2 source audit")
-    reason = _response_reason(data, "child_adaptation_reason", "H2 source audit")
-    if not suitable:
-        raise SourceRejected("H2 age_incompatible_core: " + reason)
+    _response_reason(data, "child_adaptation_reason", "H2 source audit")
+    # 尚未看到实际角色映射，年龄结论只作提示；H4 对来源和实际角色
+    # 分别执行年龄硬门禁，不能在此假定所有成人角色都要迁成儿童。
+    data["age_audit_scope"] = "source_hint_before_mapping"
+    data["age_requires_mapping_review"] = not suitable
     if not faithful or claims:
         raise ModelOutputError("H2 source_unfaithful: " + str(claims or data.get("summary") or "来源审核未通过"))
     if not _response_bool(data, "speaker_attribution_supported", "H2 source audit"):

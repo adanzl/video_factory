@@ -2214,3 +2214,43 @@ def test_candidate_negative_review_downgrades_only_that_candidate(monkeypatch):
     assert result["bad"]["ranking_status"] == "unavailable"
     assert "未提及孩子" in result["bad"]["review_reason"]
     assert all(row.selection_signals is None for row in candidates)
+
+
+@pytest.mark.parametrize("final_age_pass", [False, True])
+def test_source_age_hint_reaches_final_gate_without_approving_rejected_mapping(app_ctx, tmp_path, monkeypatch, final_age_pass):
+    from app.config import Config
+    from app.repositories import repo_gold_story as repo
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    sid = "BV1AGEHINT01"
+    source = "孩子问爸爸为什么总打击自己，爸爸问孩子希望怎样，孩子请爸爸先听自己说完。" * 8
+    cfg = Config()
+    cfg.gold_story_transcript_repair = False
+    cfg.gold_story_transcript_dir = tmp_path
+    (tmp_path / (sid + ".txt")).write_text(source)
+    candidate = VideoCandidate(source="bili", source_id=sid, url="", title="亲子问答", description="", view_count=1, reply_count=1, keyword="", funny_metrics={"funny_signal": .9})
+    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
+    monkeypatch.setattr(p.llm_steps, "extract_story_raw", lambda **k: {"story_raw": source, "extract_confidence": .95})
+    monkeypatch.setattr(p.llm_steps, "_chat_json", lambda *a, **k: {
+        "faithful": True, "speaker_attribution_supported": True, "recognition_noise_excluded": True,
+        "noise_review_reason": "无识别噪声", "unsupported_claims": [],
+        "child_adaptation_suitable": False, "child_adaptation_evidence_index": 1,
+        "child_adaptation_reason": "尚需核对实际父母角色映射"})
+    monkeypatch.setattr(p.llm_steps, "structurize_story", lambda **k: {"mechanism": "M6", "structure_type": "A", "structure_confidence": .95})
+    monkeypatch.setattr(p.llm_steps, "build_scene_contract", lambda **k: {})
+    monkeypatch.setattr(p, "sync_h3_from_scene_contract", lambda h3, *a, **k: (h3, []))
+    monkeypatch.setattr(p.llm_steps, "build_dialogue_seed", lambda **k: {"dialogue_confidence": .95})
+    audited = []
+    def audit(**kwargs):
+        audited.append(kwargs)
+        return {"pass": final_age_pass, "reject_reasons": [] if final_age_pass else ["mapped_roles_age_incompatible"]}
+    monkeypatch.setattr(p.gs_review, "audit_story", audit)
+    monkeypatch.setattr(p, "passes_funny_gate_from_payload", lambda *a, **k: (True, "ok"))
+    result = p.process_candidate(candidate, config=cfg, skip_transcript=True)
+    assert len(audited) == 1
+    stored = repo.get_by_source_id(source_id=sid)
+    assert stored["status"] == ("active" if final_age_pass else "rejected")
+    payload = stored["payload"]
+    assert payload["source_fidelity_audit"]["age_requires_mapping_review"] is True
+    assert payload["audit"]["pass"] is final_age_pass
+    assert result["status"] == stored["status"]
