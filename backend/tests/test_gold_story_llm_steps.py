@@ -1694,3 +1694,24 @@ def test_source_witness_reactions_are_programmatically_marked_as_adaptation(monk
     assert witness and all(r.get("source_origin")=="synthetic"for r in witness)
     assert [(r["speaker"],r["intent"])for r in actual]==[(r["speaker"],r["intent"])for r in seed]
     assert "witness_only"in llm_steps._SOURCE_ADAPTATION_RULES and "不能作为来源事实证据"in llm_steps._SOURCE_ADAPTATION_RULES
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_uncertainty_review_attaches_existing_target_source_without_extra_quote(monkeypatch, supported):
+    rows = [{"status": "vague", "source_quote": "书在那哩", "text": "书在那哩"}]
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **k: {"reviews": [
+        {"index": 1, "meaning_supported": supported, "uncertain_facts": [] if supported else ["位置仍不确定"],
+         "reason": "结合上文书包位置核实"}]})
+    note = llm_steps._review_uncertain_lines("书包在这里\n书在那哩", rows)
+    assert rows[0]["status"] == ("ok" if supported else "vague")
+    assert '"evidence_quote": "书在那哩"' in note
+    assert rows[0]["source_quote"] == "书在那哩"
+
+
+def test_uncertainty_review_cannot_attach_source_not_in_original(monkeypatch):
+    rows = [{"status": "vague", "source_quote": "新增对白", "text": "新增对白"}]
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **k: {"reviews": [
+        {"index": 1, "meaning_supported": True, "uncertain_facts": [], "reason": "有依据"}]})
+    with pytest.raises(llm_steps.ModelOutputError, match="invalid evidence"):
+        llm_steps._review_uncertain_lines("实际原文", rows)
+    assert rows[0]["status"] == "vague"

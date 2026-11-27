@@ -961,9 +961,11 @@ def _review_uncertain_lines(transcript: str, lines: list[dict[str, str]]) -> str
         "允许保留原文的指代而不强行展开；不得想象原文之外的其他对白或事件，再据此制造不确定性。"
         "uncertain_facts列出具体无法确认的事实；reason引用上下文解释，不得仅因故事通顺就通过。"
         "无需证明每个字都正确；也不能因无法想出另一解释就默认有依据。"
-        "evidence_quote_index选择transcript_lines中的原文行号，程序提取该行作为证据，不要自行抄写证据。逐一返回所有待核实编号，不输出其他编号。"
+        "index对应待核实行，程序会附上该行已定位的source_quote，不要重新抄写被审核原文。"
+        "如需额外引用其他上下文，可选填evidence_quote_index为transcript_lines中的非空原文行号；不需要则省略。"
+        "逐一返回所有待核实编号，不输出其他编号。"
         '只输出JSON：{"reviews":[{"index":1,"meaning_supported":true或false,'
-        '"uncertain_facts":[],"reason":"原文依据或具体未知事实","evidence_quote_index":1}]}。',
+        '"uncertain_facts":[],"reason":"原文依据或具体未知事实"}]}。',
         json.dumps({"transcript_lines": [{"line": i + 1, "text": text} for i, text in enumerate(source_lines)], "lines": [
             {"index": i + 1, "source_quote": row["source_quote"]} for i, row in enumerate(lines)],
             "review_indices": sorted(pending)}, ensure_ascii=False),
@@ -982,11 +984,16 @@ def _review_uncertain_lines(transcript: str, lines: list[dict[str, str]]) -> str
         seen.add(idx)
         supported = _response_bool(review, "meaning_supported", "H0c uncertainty")
         _response_reason(review, "reason", "H0c uncertainty")
+        # 被审核条目的来源已由 H0c 定位；未要求额外上下文时直接复用原文，
+        # 不让模型漏填第二个引用字段导致整条采集重跑。显式引用仍须精确校验。
+        if "evidence_quote_index" not in review and "evidence_quote" not in review:
+            review["evidence_quote"] = lines[idx - 1]["source_quote"]
         _resolve_indexed_evidence(review, "evidence_quote", source_lines, "H0c uncertainty")
         quote = review.get("evidence_quote")
         facts = review.get("uncertain_facts")
         if not isinstance(quote, str) or not quote.strip() or quote not in transcript:
-            raise ModelOutputError("LLM H0c uncertainty review invalid evidence")
+            issue = "missing" if quote is None else "empty" if isinstance(quote, str) and not quote.strip() else "not_in_source"
+            raise ModelOutputError(f"LLM H0c uncertainty review invalid evidence (index={idx}, reference={issue})")
         if not isinstance(facts, list) or any(not isinstance(f, str) or not f.strip() for f in facts):
             raise ModelOutputError("LLM H0c uncertainty review invalid facts")
         if supported and not facts:
