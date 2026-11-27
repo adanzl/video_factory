@@ -6891,3 +6891,18 @@ def test_source_length_recovery_does_not_reexpand_previously_repaired_lines(monk
     out=gc._recover_source_shape_candidate(row)
     assert gc.dialogue_total_chars(out)>=216 and len(calls)==1
     for i in [7,12]:assert out["dialogue"][i-1]==revised["dialogue"][i-1]
+
+
+def test_source_skeleton_spreads_reactions_without_moving_source_units():
+    from app.services.gold_story.gold_chat import expand as ex
+    speakers=["昭昭","妈妈","妈妈","灿灿","妈妈","灿灿","妈妈","灿灿"]
+    beats=[{"speaker":sp,"intent":"原有事件问答"}for sp in speakers]
+    seed=[{"speaker":sp,"intent":"原有事件问答","source_origin":"source"}for sp in speakers]
+    contract={"characters":["昭昭","灿灿","妈妈"],"story_type":"N"}
+    plan=ex._source_plan_skeleton(contract,beats,seed,source_beats=list(range(1,9)))
+    assert len(plan)==12
+    assert [x["source_seed_ids"]for x in plan if x["role"]=="content"]==[[i]for i in range(1,9)]
+    reactions=[x for x in plan if x["role"]=="reaction"]
+    assert len({x["beat"]for x in reactions})==len(reactions)
+    assert all(a["speaker"]!=b["speaker"]for a,b in zip(plan,plan[1:]))
+    assert plan[-1]["role"]=="content" and plan[-1]["source_seed_ids"]==[8]

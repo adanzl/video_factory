@@ -2025,8 +2025,16 @@ def _source_plan_skeleton(
         si += count
     # 不增加任何事实单元；仅在不同说话人之间有第三位在场孩子时补一个接话位。
     while len(plan) < CHAT_LINE_COUNT_MIN:
-        insertion = next(((i, kid) for i in range(len(plan) - 1, 0, -1) for kid in kids
-                          if kid not in {plan[i - 1]["speaker"], plan[i]["speaker"]}), None)
+        # 接话分散到不同来源拍，不能每次逆序插在结尾，把收束挤成反复追问。
+        load = {bid: sum(row["role"] == "reaction" and row["beat"] == bid for row in plan)
+                for bid in range(1, len(beats) + 1)}
+        choices = [(i, kid) for i in range(1, len(plan)) for kid in kids
+                   if kid not in {plan[i - 1]["speaker"], plan[i]["speaker"]}]
+        insertion = min(choices, key=lambda pair: (
+            plan[pair[0]-1]["role"] != "content" or plan[pair[0]]["role"] != "content",
+            load[int(plan[pair[0]-1]["beat"])],
+            abs(2 * pair[0] - len(plan)), pair[0],
+        ), default=None)
         if insertion is None:
             raise GoldChatContractError("perbeat: 完整素材与交替约束下仍无法排满12句")
         i, kid = insertion
