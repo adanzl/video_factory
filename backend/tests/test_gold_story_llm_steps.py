@@ -100,6 +100,44 @@ def test_reconcile_missing_ending_stays_unresolved_with_original_evidence(monkey
     assert "text" not in result
 
 
+def test_reconcile_negative_evidence_is_extracted_from_original_source_line(monkeypatch):
+    evidence = _transcript_evidence()
+    quote = evidence[0]["text"].splitlines()[2]
+    issue = {"kind": "unsupported_fact", "source": "ocr", "quote_index": 3,
+             "quote": "模型抄错的引文", "fact": "轮值归属无法核实", "impact": "影响谁负责洗碗"}
+    answers = iter([{"source": "ocr", "reason": "选择原始来源"},
+                    _transcript_review(key_facts_supported=False, material_issues=[issue])])
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
+    result = llm_steps.reconcile_transcripts(evidence)
+    assert result["status"] == "unresolved"
+    assert result["review"]["material_issues"][0]["quote"] == quote
+    assert "text" not in result
+
+
+def test_one_source_fact_can_explain_multiple_negative_review_flags(monkeypatch):
+    issue = {"kind": "partial_event", "source": "ocr", "quote_index": 1,
+             "fact": "只有追问，无法确认实际回应与结局", "impact": "不能还原完整事件"}
+    answers = iter([{"source": "ocr", "reason": "选择原始来源"}, _transcript_review(
+        content_complete=False, key_facts_supported=False, partial_scene_only=True,
+        material_issues=[issue])])
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
+    result = llm_steps.reconcile_transcripts(_transcript_evidence())
+    assert result["status"] == "unresolved"
+    assert result["review"]["material_issues"][0]["quote"] == "妈妈问今晚谁洗碗"
+    assert "text" not in result
+
+
+@pytest.mark.parametrize("index", [0, 4, -1, True, 1.0, "1"])
+def test_reconcile_rejects_invalid_original_evidence_line_index(monkeypatch, index):
+    issue = {"kind": "unsupported_fact", "source": "ocr", "quote_index": index,
+             "fact": "轮值归属无法核实", "impact": "影响事件事实"}
+    answers = iter([{"source": "ocr", "reason": "选择原始来源"},
+                    _transcript_review(key_facts_supported=False, material_issues=[issue])])
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a: next(answers))
+    with pytest.raises(llm_steps.ModelOutputError, match="invalid evidence index"):
+        llm_steps.reconcile_transcripts(_transcript_evidence())
+
+
 @pytest.mark.parametrize("field", ["content_complete", "key_facts_supported", "no_critical_conflict", "partial_scene_only"])
 def test_reconcile_rejects_missing_or_string_review_flags(monkeypatch, field):
     for value in [None, "true", 1]:

@@ -864,13 +864,14 @@ def reconcile_transcripts(
         "kind分别为missing_fact（漏事件事实）、unsupported_fact（关键事实无依据）、"
         "conflicting_fact（有效相反事实）、partial_event（缺关键环节或结局）。"
         "source只能是ocr或asr，quote必须逐字引用该来源原文，fact说明缺失、含混或相反的具体事件事实。"
-        "content_complete=false须有missing_fact或partial_event；key_facts_supported=false须有unsupported_fact；"
-        "no_critical_conflict=false须有conflicting_fact；partial_scene_only=true须有partial_event。"
+        "优先用quote_index引用该来源text中的原文行号，从1开始按换行计数（含空行），原文由代码提取；"
+        "不能纠错、缩写、省略号拼接或把多行改写为一句。也可用逐字连续quote，二者都须指向原文。"
+        "一条材料可以同时解释多个不通过项，不必把同一事实拆成多条重复问题。"
         "全部通过时material_issues为空数组。理由不能把错字、重复噪声或无新增事实的感叹统称为关键冲突。"
         '只输出JSON：{"content_complete":true或false,"key_facts_supported":true或false,'
         '"no_critical_conflict":true或false,"partial_scene_only":true或false,'
         '"material_issues":[{"kind":"missing_fact|unsupported_fact|conflicting_fact|partial_event",'
-        '"source":"ocr|asr","quote":"该来源原文连续引文","fact":"具体事件事实","impact":"对事件理解的影响"}],'
+        '"source":"ocr|asr","quote_index":1,"fact":"具体事件事实","impact":"对事件理解的影响"}],'
         '"reason":"两路原文依据及覆盖说明"}。',
         raw + "\n【候选来源】" + source,
     )
@@ -892,12 +893,11 @@ def reconcile_transcripts(
                 or issue.get("source") not in evidence_texts
                 or any(not isinstance(issue.get(key), str) or not issue[key].strip() for key in ("fact", "impact"))):
             raise ModelOutputError("LLM transcript review invalid material issue")
-        _response_evidence(issue, "quote", evidence_texts[issue["source"]], "transcript material issue")
+        issue_source = evidence_texts[issue["source"]]
+        _resolve_indexed_evidence(issue, "quote", issue_source.splitlines(), "transcript material issue")
+        _response_evidence(issue, "quote", issue_source, "transcript material issue")
         issue_kinds.add(issue["kind"])
-    required_kinds = ({"missing_fact", "partial_event"}, {"unsupported_fact"},
-                      {"conflicting_fact"}, {"partial_event"})
-    if (all(checks) and issues) or any(not passed and not issue_kinds.intersection(kinds)
-                                    for passed, kinds in zip(checks, required_kinds)):
+    if (all(checks) and issues) or (not all(checks) and not issue_kinds):
         raise ModelOutputError("LLM transcript review decision lacks matching material evidence")
     result = {**base, "selection": selection, "review": review,
               "status": "resolved" if all(checks) else "unresolved", "reason": review["reason"]}
