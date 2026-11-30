@@ -74,6 +74,15 @@
               </div>
             </div>
 
+            <el-alert
+              v-if="dump.candidate_generation_state === 'previous_attempt'"
+              title="本次未生成新的对话种子"
+              description="下方的标题、结构和对话种子保留自上次尝试，仅供追溯。请以上方本次审核结果为准。"
+              type="warning"
+              :closable="false"
+              show-icon
+            />
+
             <div>
               <div class="mb-1 text-xs text-gray-400">金故事标题</div>
               <div class="font-medium">{{ detail.title || "-" }}</div>

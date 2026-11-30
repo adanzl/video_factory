@@ -411,6 +411,7 @@ def _row_to_dump(row: dict[str, Any]) -> dict[str, Any]:
         "closing_intent",
         "speaker_map_note",
         "scene_contract",
+        "candidate_generation_state",
         "source_type",
     ):
         val = payload.get(key)

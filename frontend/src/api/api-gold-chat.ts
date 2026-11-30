@@ -33,6 +33,7 @@ export interface GoldChatListItem {
 export type GoldChatListResponse = ListResponse<GoldChatListItem>;
 
 export interface GoldStoryDump {
+  candidate_generation_state?: "current_attempt" | "previous_attempt" | "not_generated";
   story_raw?: string;
   perspective?: string;
   funny_why?: string;
