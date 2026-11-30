@@ -31,7 +31,7 @@ _PROMPT = (
     "原片有明确手持/接过/喝的状态可以记录；看不清谁主动移交时只记可见结果，不猜杯子身份或主观动机。"
     "不必逐句转写原话，不凭高低声线机械分人。不可确定的非关键措辞或语气不构成critical_uncertainties；"
     "只有影响主体、否定、数量、因果或收束的真实不确定性才列入，不能猜补。"
-    "evidence_time_sec用当前半速输入局部秒数；事实依据可以来自同原片对往事的明确复述。"
+    "evidence_time_sec只作辅助定位，用当前半速输入局部秒数；无法可靠定位时填null，不猜时间。事实依据可以来自同原片对往事的明确复述。"
     "closing_fact_indices是facts数组中实际收束事实的1起始整数索引。required只标不能省略的不同关键事实。"
     "输出一个完整JSON对象，字段不得省略："
     '{"has_complete_event":true,"confidence":0.9,"source_type":"field|tutorial|mixed",'
@@ -81,6 +81,8 @@ def validate(data: Any, duration_sec: float) -> dict[str, Any]:
                 or any(not isinstance(v,str) or v not in known for v in fact["actor_ids"])):
             raise ModelOutputError("source record fact invalid")
         at=fact.get("evidence_time_sec")
+        if at is None and fact.get("evidence_time_status") == "unverified":
+            continue
         if type(at) not in (int,float) or not math.isfinite(at) or not 0 <= at <= duration_sec + 1:
             raise ModelOutputError("source record fact timestamp invalid")
     closing=data.get("closing_fact_indices")
@@ -114,6 +116,22 @@ def _atomic(path: Path, value: dict[str, Any]) -> None:
     temporary.replace(path)
 
 
+
+def _normalize_evidence_times(data: Any, duration_sec: float) -> None:
+    """A guessed time is not usable evidence and must not trigger new source facts."""
+    if not isinstance(data, dict) or not isinstance(data.get("facts"), list):
+        return
+    for fact in data["facts"]:
+        if not isinstance(fact, dict):
+            continue
+        value = fact.get("evidence_time_sec")
+        valid = type(value) in (int, float) and math.isfinite(value) and 0 <= value <= duration_sec + 1
+        if not valid:
+            fact["evidence_time_reported"] = value
+            fact["evidence_time_sec"] = None
+            fact["evidence_time_status"] = "unverified"
+
+
 def get_record(descriptor: dict[str, Any], *, force: bool=False) -> dict[str, Any]:
     media=source_media.prepare(descriptor)
     directory=Path(media["prepared_path"]).parent
@@ -128,6 +146,7 @@ def get_record(descriptor: dict[str, Any], *, force: bool=False) -> dict[str, An
         try:
             data=source_media.chat_json(_PROMPT, "只整理这份原片的来源事实，不输出任何改编稿。" + feedback,
                 descriptor=descriptor,operation="gold_source_fact_record")
+            _normalize_evidence_times(data, media["prepared_duration_sec"])
             validate(data,media["prepared_duration_sec"])
             proof=data.pop("_source_video_evidence")
             record={"version":VERSION,"model":source_media.MODEL,"input_video_sha256":media["original_sha256"],

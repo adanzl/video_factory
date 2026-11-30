@@ -2342,7 +2342,12 @@ _H4A_SYSTEM = (
     "允许不改变戏核的儿童角色与道具迁移，但原文仅有要求/口头承诺时，不能把契约或收束写成已执行成功。"
     "原儿童的姓名和性别可以映射为昭昭/灿灿，称谓需随映射一致；不能仅因女儿变弟弟判事实失真。"
     "这不允许颠倒原有问答、借还、指认或执行关系，也不允许把家长或其他成人的专属身份权限给儿童。"
-    "source_age_compatible只根据原素材戏核判断能否保留事实并适用于7–10岁；"
+    "目标是包含7–10岁姐弟及成年父母的四人家庭，不是要求原片所有角色都变成7–10岁儿童。"
+    "source_age_compatible判断原素材能否保留事实用于这个家庭的儿童参与场景；"
+    "家长职责继续由妈妈/爸爸承担且儿童有真实对手戏时，不因原片有成人身份或成人参加考试、工作而拒收。"
+    "mapped_roles_age_compatible须按实际speaker与source_role_cast逐项判断，妈妈/爸爸是成年人；"
+    "不能假设家长已经被改成儿童，不能要求儿童承担实际仍由家长承担的行为。"
+    "只按来源明示的考试、权限与状态判断，不猜成驾照或资格证。家长唯一主角且儿童无真实互动仍不适配。"
     "mapped_roles_age_compatible逐项检查实际契约与对白里的角色、身份、执行或承受的行为。"
     "原始转写中的身份与权限线索优先于摘要省略后的泛称；家长以监护身份训导、处罚或立规不能交给姐弟。"
     "需结合原文自称、亲属关系、权限与上下文判断，不能只因语气严厉就认定家长；关系未知也不能凭相邻句猜成姐弟。"
@@ -2529,6 +2534,19 @@ def _core_chat_json(system: str, user: str, **options: Any) -> dict[str, Any]:
             feedback="\n仅修正上次JSON协议错误："+str(exc)+"。完整返回原协议字段与两组差异数组，来源与候选不变，不预设通过，不把字段缺失当空数组。"
     raise AssertionError("unreachable core format retry")
 
+
+def _optional_age_evidence(data: dict[str, Any], field: str, lines: list[str]) -> tuple[str, dict[str, Any]]:
+    """Resolve auxiliary citations without inventing evidence or rerunning semantics."""
+    index = data.get(field + "_index")
+    if type(index) is int and 1 <= index <= len(lines):
+        return lines[index - 1], {"status": "verified", "index": index}
+    quote = data.get(field)
+    if isinstance(quote, str) and _normalized_evidence(quote) in {
+            _normalized_evidence(line) for line in lines}:
+        return quote.strip(), {"status": "verified", "reported_index": index}
+    return "", {"status": "unverified", "reported_index": index, "reported_quote": quote}
+
+
 def _audit_story_fit_once(
     *,
     video_title: str,
@@ -2586,7 +2604,12 @@ def _audit_story_fit_once(
         user += "\n【改编与事实的边界】\n" + _SOURCE_ADAPTATION_RULES
     age_options: dict[str, Any] = {}
     if (contract.get("source_role_ledger") or {}).get("source_actor_registry") is True:
-        age_options["model"] = _fact_text_model()
+        age_options.update(model=_fact_text_model(), thinking_enabled=True, max_tokens=4096)
+        from .source_record import audit_payload
+        aligned = audit_payload({"dialogue_seed": dialogue_seed}, contract)
+        user += "\n【实际演员绑定：父母为成年人，只审对应角色实际承担的行为】\n" + json.dumps(
+            {"source_actors": aligned["source_actors"], "actor_aliases": aligned["actor_aliases"],
+             "candidate": aligned["candidate"]}, ensure_ascii=False)
     data = _chat_json(_H4A_SYSTEM, user, **age_options)
     sibling_fit = _response_score(data, "sibling_fit", "H4a")
     age_fit = _response_score(data, "age_fit", "H4a")
@@ -2595,12 +2618,19 @@ def _audit_story_fit_once(
     llm_pass = _response_bool(data, "pass", "H4a")
     source_age = _response_bool(data, "source_age_compatible", "H4a")
     mapped_age = _response_bool(data, "mapped_roles_age_compatible", "H4a")
-    _resolve_indexed_evidence(data, "source_age_evidence", source_lines, "H4a")
-    _resolve_indexed_evidence(data, "mapped_age_evidence", role_actions, "H4a")
-    source_evidence = _response_evidence(data, "source_age_evidence", story_raw + "\n" + (transcript or description), "H4a")
-    mapped_evidence = _response_evidence(data, "mapped_age_evidence", "\n".join(role_actions), "H4a")
-    if _normalized_evidence(mapped_evidence) not in {_normalized_evidence(row) for row in role_actions}:
-        raise ModelOutputError("LLM H4a mapped_age_evidence must quote a complete role action")
+    age_evidence_diagnostics: dict[str, Any] = {}
+    if (contract.get("source_role_ledger") or {}).get("source_actor_registry") is True:
+        source_evidence, age_evidence_diagnostics["source_age_evidence"] = _optional_age_evidence(
+            data, "source_age_evidence", source_lines)
+        mapped_evidence, age_evidence_diagnostics["mapped_age_evidence"] = _optional_age_evidence(
+            data, "mapped_age_evidence", role_actions)
+    else:
+        _resolve_indexed_evidence(data, "source_age_evidence", source_lines, "H4a")
+        _resolve_indexed_evidence(data, "mapped_age_evidence", role_actions, "H4a")
+        source_evidence = _response_evidence(data, "source_age_evidence", story_raw + "\n" + (transcript or description), "H4a")
+        mapped_evidence = _response_evidence(data, "mapped_age_evidence", "\n".join(role_actions), "H4a")
+        if _normalized_evidence(mapped_evidence) not in {_normalized_evidence(row) for row in role_actions}:
+            raise ModelOutputError("LLM H4a mapped_age_evidence must quote a complete role action")
     age_reason = _response_reason(data, "age_reason", "H4a")
     raw_reasons = data.get("reject_reasons", [])
     if not isinstance(raw_reasons, list) or any(not isinstance(item, str) for item in raw_reasons):
@@ -2733,6 +2763,7 @@ def _audit_story_fit_once(
         "mapped_roles_age_compatible": mapped_age,
         "source_age_evidence": source_evidence,
         "mapped_age_evidence": mapped_evidence,
+        **({"age_evidence_diagnostics": age_evidence_diagnostics} if age_evidence_diagnostics else {}),
         "age_reason": age_reason,
         "sibling_fit": sibling_fit,
         "age_fit": age_fit,

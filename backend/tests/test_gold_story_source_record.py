@@ -299,3 +299,71 @@ def test_failed_source_display_and_export_never_fall_back_to_old_asr(tmp_path, b
     data = json.loads(Path(exported["json"]).read_text())
     assert data["transcript"] == "" and data["transcript_raw"]
     assert data["source_fact_record"] == bad_record
+
+
+@pytest.mark.parametrize("timestamp", [None, 900, -1, "01:30"])
+def test_unreliable_optional_time_does_not_reextract_or_change_source_facts(transport, monkeypatch, timestamp):
+    media, calls = transport
+    data = sample(); data["facts"][0]["evidence_time_sec"] = timestamp
+    expected_fact = data["facts"][0]["text"]
+    def chat(*a, **k):
+        calls.append(1)
+        return {**copy.deepcopy(data), "_source_video_evidence": {"receipt_path": "actual-receipt"}}
+    monkeypatch.setattr(source.source_media, "chat_json", chat)
+    result = source.get_record({})
+    fact = result["source"]["facts"][0]
+    assert len(calls) == 1
+    assert fact["text"] == expected_fact and fact["actor_ids"] == data["facts"][0]["actor_ids"]
+    assert fact["evidence_time_sec"] is None and fact["evidence_time_status"] == "unverified"
+    assert fact["evidence_time_reported"] == timestamp
+    assert source.get_record({}) == result and len(calls) == 1
+
+
+def test_fact_age_review_uses_actual_parent_cast_and_bounded_reasoning(monkeypatch):
+    from app.services.gold_story.collect import llm
+    ledger = source.compile_ledger(record())
+    contract = {"source_grounded": True, "source_role_ledger": ledger,
+                "source_role_cast": {"S1": "妈妈", "S2": "昭昭"}}
+    calls = []
+    def chat(system, user, **kwargs):
+        calls.append((system, user, kwargs))
+        if "core_event_supported" in system and "独立的改编事实审核员" in system:
+            return {"missing_source_facts": [], "unsupported_output_facts": [],
+                    "core_event_supported": True, "core_event_reason": "主体一致", "repair_scope": "seed"}
+        return {"pass": True, "source_age_compatible": True, "mapped_roles_age_compatible": True,
+                "source_age_evidence_index": 1, "mapped_age_evidence_index": 1,
+                "age_reason": "考试仍由成年妈妈承担，昭昭只报告分数", "sibling_fit": .9,
+                "age_fit": .9, "conflict_usable": .9, "mapping_fit": .9, "reject_reasons": []}
+    monkeypatch.setattr(llm, "_chat_json", chat)
+    monkeypatch.setattr(llm, "_fact_text_model", lambda: "qwen-test")
+    result = llm.audit_story_fit(video_title="家庭成绩", title="榜样", story_raw=source.story_text(record()),
+        conflict_core="妈妈考试", mechanism="M1", structure_type="A", speaker_map_note="妈妈仍为家长",
+        dialogue_seed=[{"speaker": "妈妈", "intent": "我考了16分。"}], beat=[],
+        scene_contract=contract, age_only=True)
+    assert result["source_age_compatible"] and result["mapped_roles_age_compatible"]
+    assert calls[0][2]["thinking_enabled"] is True and calls[0][2]["max_tokens"] == 4096
+    assert '父母为成年人' in calls[0][1] and '"S1"' in calls[0][1] and '"妈妈"' in calls[0][1]
+
+
+@pytest.mark.parametrize("index", [0, 999, "1", None, [1]])
+def test_age_citation_is_optional_but_negative_semantic_decision_still_rejects(monkeypatch, index):
+    from app.services.gold_story.collect import llm
+    contract = {"source_grounded": True, "source_role_ledger": source.compile_ledger(record()),
+                "source_role_cast": {"S1": "妈妈", "S2": "昭昭"}}
+    decision = {"pass": False, "source_age_compatible": False, "mapped_roles_age_compatible": False,
+                "source_age_evidence_index": index, "mapped_age_evidence_index": index,
+                "age_reason": "儿童承担成人资格行为", "sibling_fit": .2, "age_fit": .2,
+                "conflict_usable": .9, "mapping_fit": .2, "reject_reasons": ["不适龄"],
+                "core_event_supported": False, "core_event_reason": "原成人行为被交给儿童"}
+    calls = []
+    def chat(*a, **k): calls.append(1); return decision
+    monkeypatch.setattr(llm, "_chat_json", chat)
+    monkeypatch.setattr(llm, "_fact_text_model", lambda: "qwen-test")
+    result = llm.audit_story_fit(video_title="家庭", title="错误身份", story_raw=source.story_text(record()),
+        conflict_core="权限", mechanism="M1", structure_type="A", speaker_map_note="",
+        dialogue_seed=[{"speaker": "昭昭", "intent": "我独自考驾照。"}], beat=[], scene_contract=contract)
+    assert len(calls) == 1 and result["pass"] is False
+    assert result["source_age_compatible"] is False and result["mapped_roles_age_compatible"] is False
+    assert result["source_age_evidence"] == result["mapped_age_evidence"] == ""
+    assert result["age_evidence_diagnostics"]["source_age_evidence"] == {
+        "status": "unverified", "reported_index": index, "reported_quote": None}
