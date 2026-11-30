@@ -694,7 +694,7 @@ def process_candidate(
         h3, h3a, h3b = build_mapping()
     except ValueError as exc:
         if not isinstance(exc, llm_steps.SourceRejected):
-            return {**base, **_execution_failure(exc, "LLM")}
+            return {**base, **h0c_meta, **_execution_failure(exc, "LLM")}
         logger.info(
             "gold_story LLM reject bvid=%s reason=%s",
             candidate.source_id,
@@ -704,7 +704,7 @@ def process_candidate(
                 "diagnostics": {"transcript": transcript_for_h2, "source_event_plan": h0c_meta.get("transcript_event_plan"),
                                 **getattr(exc, "diagnostics", {})}}
     except Exception as exc:
-        return {**base, **_execution_failure(exc, "LLM")}
+        return {**base, **h0c_meta, **_execution_failure(exc, "LLM")}
 
     try:
         audit = gs_review.audit_story(
@@ -748,7 +748,7 @@ def process_candidate(
     except llm_steps.SourceRejected as exc:
         return {**base, **h0c_meta, "action": "reject", "stage": "H4a", "reason": str(exc)}
     except Exception as exc:
-        return {**base, **_execution_failure(exc, "H4a")}
+        return {**base, **h0c_meta, **_execution_failure(exc, "H4a")}
     insert_status = "active" if audit.get("pass") else "rejected"
 
     norm = engagement_norm(candidate.view_count, candidate.reply_count)

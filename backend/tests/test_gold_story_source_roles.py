@@ -263,3 +263,36 @@ def test_verified_parent_material_keeps_original_seed_without_budget_rewrite(mon
     assert len(calls)==1 and contract["mom_lines_max"]==3
     assert result["dialogue_seed"][1]["intent"]=="我拿了。"
     assert contract["source_parent_budget"]["source_refs"]==[2,4,6]
+
+
+def _mixed_source_line(split=True):
+    data={"roles":[{"id":"S1","kind":"parent","description":"询问照片者"},
+                   {"id":"S2","kind":"child","description":"回答照片者"}],
+          "line_groups":[{"role":"S1","kind":"speech","lines":[1]},
+                         {"role":"S2","kind":"speech","lines":[1]}],
+          "quote_turns":([{"line":1,"quote":"照片找到了吗？","role":"S1","kind":"speech"},
+                          {"line":1,"quote":"找到了，是妈妈。","role":"S2","kind":"speech"}] if split else []),
+          "reason":"同一ASR行含两个人的问答"}
+    return data,{1:"照片找到了吗？找到了，是妈妈。"}
+
+
+def test_valid_exact_quote_partition_overrides_conflicting_whole_line_groups():
+    data,evidence=_mixed_source_line()
+    result=roles._validate_ledger(data,evidence,{"source_hash":"frozen","closing_line":1,"required_lines":[1]})
+    assert [row["role"] for row in result["turns"]] == ["S1","S2"]
+    assert "".join(row["quote"] for row in result["turns"]) == evidence[1]
+    assert result["closing_turn_ids"] == [2]
+    assert roles.binding_errors([{"speaker":"妈妈","intent":"照片找到了吗？","source_refs":[1]}],result,{})
+
+
+def test_mixed_whole_line_without_quote_partition_still_fails_with_exact_source():
+    data,evidence=_mixed_source_line(split=False)
+    with pytest.raises(llm.ModelOutputError,match="multiple speakers in one source line") as error:
+        roles._validate_ledger(data,evidence,{"source_hash":"frozen","closing_line":1})
+    assert evidence[1] in str(error.value)
+
+
+def test_conflicting_whole_groups_do_not_allow_incomplete_quote_partition():
+    data,evidence=_mixed_source_line();data["quote_turns"].pop()
+    with pytest.raises(llm.ModelOutputError,match="omit source words"):
+        roles._validate_ledger(data,evidence,{"source_hash":"frozen","closing_line":1})

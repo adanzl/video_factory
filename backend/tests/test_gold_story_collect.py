@@ -2352,7 +2352,10 @@ def test_verified_upstream_stages_reuse_only_identical_task_inputs(tmp_path, mon
     def run():
         return p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
             existing_row={"id": 1, "payload": {}}, clip_transcript=clip, verified_stage_cache=cache)
-    assert run()["action"] == "error"
+    initial = run()
+    assert initial["action"] == "error"
+    assert initial["transcript_repair_lines"] == [{"speaker":"未知","text":source}]
+    assert initial["transcript_repair_audit"]["event_complete"] is True
     if change == "source":path.write_text(source + "妈妈答应了。")
     elif change == "source_id":candidate = replace(candidate, source_id="BV1CACHE0002")
     elif change == "title":candidate = replace(candidate, title="整理书本")

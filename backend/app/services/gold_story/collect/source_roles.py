@@ -34,6 +34,7 @@ def build_ledger(lines: list[dict[str, Any]], plan: dict[str, Any]) -> dict[str,
             "这只是关系逻辑规则，不能据此补原文缺失的发言。明确的父母/监护角色标parent，孩子标child，其他明确成人标adult_other，其余unknown。"
             "孤立无语义字符或包装文本标noise，不能把它解释成完整回应；语义不能确定但确是原话时literal_only=true，禁止扩写其意思。"
             "line_groups按整行归属分组，覆盖全部输入行；一行含多人发言时用quote_turns逐段引用原文连续片段，不能改字。"
+            "多人共用一行时，不能给同一整行重复贴不同角色；必须用quote_turns完整拆出各人片段，包含原有语气词与否定，不能按行号轮换。"
             "role是行为/发言所有者，narration表示叙述事实，speech表示可确认原话，noise不提供可改写台词依据。"
             '输出JSON：{"roles":[{"id":"S1","kind":"parent|child|adult_other|unknown","description":"原文依据和功能"}],'
             '"line_groups":[{"role":"S1","kind":"speech|narration|noise","literal_only":false,"lines":[1,3]}],'
@@ -80,6 +81,7 @@ def _validate_ledger(data: dict[str, Any], evidence: dict[int, str], plan: dict[
             raise llm.ModelOutputError("source roles literal_only must be a JSON boolean")
         return role, kind, literal_only
     whole: dict[int, tuple[str, str, bool]] = {}
+    whole_conflicts: set[int] = set()
     for group in groups:
         value = assignment(group)
         indices = group.get("lines")
@@ -89,7 +91,7 @@ def _validate_ledger(data: dict[str, Any], evidence: dict[int, str], plan: dict[
             if type(idx) is not int or idx not in evidence:
                 raise llm.ModelOutputError("source roles index outside evidence")
             if idx in whole and whole[idx] != value:
-                raise llm.ModelOutputError("source roles conflicting whole line assignments")
+                whole_conflicts.add(idx)
             whole[idx] = value
     pieces: dict[int, list[dict[str, Any]]] = {}
     for row in quoted:
@@ -117,6 +119,11 @@ def _validate_ledger(data: dict[str, Any], evidence: dict[int, str], plan: dict[
                 raise llm.ModelOutputError("source roles quote assignments omit source words")
             turns.extend(row for _, row in sorted(positioned, key=lambda item: item[0]))
         elif idx in whole:
+            if idx in whole_conflicts:
+                raise llm.ModelOutputError(
+                    "source roles conflicting whole line assignments: " + str(idx) + ":" + text
+                    + "; multiple speakers in one source line require quote_turns that partition the original words"
+                )
             role, kind, literal_only = whole[idx]
             turns.append({"source_line": idx, "quote": text, "role": role, "kind": kind, "literal_only": literal_only})
         else:
@@ -126,7 +133,7 @@ def _validate_ledger(data: dict[str, Any], evidence: dict[int, str], plan: dict[
     reason = llm._response_reason(data, "reason", "source roles")
     original = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
     closing = plan.get("closing_line")
-    closing_ids = [row["id"] for row in turns if row["source_line"] == closing and row["kind"] != "noise"]
+    closing_ids = [row["id"] for row in turns if row["source_line"] == closing and row["kind"] != "noise"][-1:]
     if not closing_ids:
         usable = [row for row in turns if row["kind"] != "noise"]
         closing_ids = [usable[-1]["id"]] if usable else []
