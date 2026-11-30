@@ -688,11 +688,11 @@ class ContractBudgetReplanRequired(ModelOutputError):
     """忠实种子无法满足当前家长额度，需要局部重建契约。"""
 
 
-def _chat_json(system: str, user: str, *, thinking_enabled: bool = False, model: str | None = None) -> dict[str, Any]:
+def _chat_json(system: str, user: str, *, thinking_enabled: bool = False, model: str | None = None, max_tokens: int | None = None) -> dict[str, Any]:
     try:
         options: dict[str, Any] = {
             "thinking_enabled": thinking_enabled, "temperature": 0.35,
-            "max_tokens": 10000 if thinking_enabled else None,
+            "max_tokens": max_tokens if max_tokens is not None else (10000 if thinking_enabled else None),
         }
         if model:
             options["model"] = model
@@ -1562,29 +1562,31 @@ def extract_story_raw(
 
 
 _SOURCE_ADAPTATION_RULES = (
-    "本流程是事件改编，不是逐字复刻。对原片已经发生的可见状态作等义口语表达、或旁观孩子复述眼前已确认状态，"
-    "不因原片没有同一句台词而当作新增事实；但不得由此新增目的、经历、承诺、否认、证词、因果或结局。"
-
-    "来源证据分三类：实际对白支持其言语行为，可见动作支持画面发生的动作，明确报告剧情的说明字幕/旁述支持其所报告的事件。"
-    "三类任一项可支持对应剧情事实，不要求必须由角色亲口复述，也不要求剧情说明再有付款等直接画面佐证。"
-    "报道式说明说某人已购买物品，可保留原片所报告的购买剧情；不能据此新增价款、付款方式或其它未报告细节。"
-    "剪辑内心戏、假想台词、吐槽、歌词、水印和引流不是报道式剧情说明，不能当成现场发言或新事实。"
-    "明确剧情说明也不是现场角色原话，不得把说明者或画外评论编成妈妈在场说话、干预。"
-    "原片仅有要求/口头承诺时不能写成已经执行；仅有物品存在不能推断其取得方式。"
-    "改变物权、发现新证据、执行交易或造成结局的动作须由上述三类来源支持，不能由改编契约自证。"
-    "中性室内地点、人物姓名和儿童性别可迁移；不改变事实的站位、看向说话人、看对方一眼、点头或随话微笑无需逐字出处。"
-    "中性表演不能引入新发现、动机或因果，也不能代替已有问答。看一眼后发现新证据仍属剧情事实。"
-    "来源核心亲子关系必须保留，不能改成姐弟互动；普通辅助角色可迁移，但不能交换问答方向、事实所有者和亲属权限。"
-    "未知标签本身不是否决理由，须结合完整来源辨认关系；不凭相邻句轮换猜身份。"
-    "契约确认的旁观孩子可有witness_only=true、source_origin=synthetic的中性短反应；不要求原片真有此旁观者，"
-    "但不得承担来源事件的提问、回答、所有权、实施或结局，也不提供来源事实证据。"
-    "交易条件、对方接受或拒绝、关键数量及实际收束须落实到种子；同义重复可压缩，独立承诺不可省略。"
-    "只写在契约或beat中不算实际台词已经生成，删掉旁观接话后原有关键事实与问答仍应完整。"
+    '本流程是事件改编，不是逐字复刻。对原片已经发生的可见状态作等义口语表达、或旁观孩子复述眼前已确认状态，不因原片没有同一句台词而当作新增事实；但不得由此新增目的、经历、承诺、否认、证'
+    '词、因果或结局。来源证据分三类：实际对白支持其言语行为，可见动作支持画面发生的动作，明确报告剧情的说明字幕/旁述支持其所报告的事件。三类任一项可支持对应剧情事实，不要求必须由角色亲'
+    '口复述，也不要求剧情说明再有付款等直接画面佐证。报道式说明说某人已购买物品，可保留原片所报告的购买剧情；不能据此新增价款、付款方式或其它未报告细节。剪辑内心戏、假想台词、吐槽、歌词'
+    '、水印和引流不是报道式剧情说明，不能当成现场发言或新事实。明确剧情说明也不是现场角色原话，不得把说明者或画外评论编成妈妈在场说话、干预。原片仅有要求/口头承诺时不能写成已经执行；仅'
+    '有物品存在不能推断其取得方式。改变物权、发现新证据、执行交易或造成结局的动作须由上述三类来源支持，不能由改编契约自证。中性室内地点、人物姓名和儿童性别可迁移；不改变事实的站位、看向'
+    '说话人、看对方一眼、点头或随话微笑无需逐字出处。中性表演不能引入新发现、动机或因果，也不能代替已有问答。看一眼后发现新证据仍属剧情事实。来源核心亲子关系必须保留，不能改成姐弟互动；'
+    '普通辅助角色可迁移，但不能交换问答方向、事实所有者和亲属权限。未知标签本身不是否决理由，须结合完整来源辨认关系；不凭相邻句轮换猜身份。契约确认的旁观孩子可有witness_only'
+    '=true、source_origin=synthetic的中性短反应；不要求原片真有此旁观者，但不能替原角色首次提问、首次回答或首次揭示关键事实，也不能改变所有权、实施与结局。原'
+    '角色已完整落实的事实可由旁观者作眼前状态复述；这种重复不另算新事实，也不能补证原角色缺漏。交易条件、对方接受或拒绝、关键数量及实际收束须落实到种子；同义重复可压缩，独立承诺不可省略'
+    '。不同事实可以按顺序放在同一行的不同分句中；发现后崩溃跑开仍保留发现与后续行动，不因没有另分惊讶一拍而报遗漏或倒序。判断问答须通读前后相邻上下文，对提问作回答或确认不是主动发起新行'
+    '为，明说已被问题暗示的对象不算新增认知。只写在契约或beat中不算实际台词已经生成，删掉旁观接话后原有关键事实与问答仍应完整。'
 )
 
 
-_SOURCE_FACT_RULES = '【固定来源事实模式，优先于逐字发言规则】turns是声画事实单元，不是原句台词。source_role_cast必须覆盖required_source_actor_ids，只能使用roles已有S编号，不能因turn.role=unknown返回空映射。fact_actor_ids是事实所属人/涉及人，不是每句话的说话人；允许别人读数、提问、转述，但事实所有人不变。例如孩子读母亲16分，仍是母亲16分，不能变成孩子16分。索取与拒绝两方不能合并，家长权限不能移给孩子。儿童姓名性别可按cast变化，普通转述可迁移；只被提及的人不要求新增其出场和台词。required_source_lines表示不同关键事实，不要求复述每条非关键问话。source_refs可引用有关turn.id辅助溯源，不用为引用数新增或重抽台词；实际意思由独立事实审核核对。所引用的quote是事实描述，应改成简洁自然的对白，不能整条照念叙述。关键条件、接受/拒绝、数字、否定和实际收束必须落实在种子。同一事实可以由多条等义短对白共同引用，不为引用数增加拍数；末条来源单元落实closing_turn_ids。允许witness_only旁观孩子作无新增事实短反应并标source_origin=synthetic；中性表演不是事件新增。intent是素材单元的对白意图或实际动作，不是定稿口播；observed事实可用动作单元落实，不发明角色声称。每个必保的可见状态须在实际种子有动作或对白依据，不可只在契约写。儿童长幼与性别称谓按固定人物关系整体映射，不因哥哥变弟弟而否决；索取/拒绝等事件分工仍保留。后续只对这份固定来源记录与实际输出，不重新识别视频人物或按影视记忆补剧情。'
+_SOURCE_FACT_RULES = '【固定来源事实模式，优先于逐字发言规则】turns是声画事实单元，不是原句台词。原片未明说是否知道或故意时，不写此前不知、故意诬陷等心理结论，只写可确认的发言与揭晓。已确认来源事实不再另建秘密/把柄角色槽位，本模式契约facts返回空数组；不要把普通答应或确认(admit)等同于承认秘密或过错，来源事实只使用账本编号。source_role_cast必须覆盖required_source_actor_ids，只能使用roles已有S编号，不能因turn.role=unknown返回空映射。fact_actor_ids是事实所属人/涉及人，不是每句话的说话人；允许别人读数、提问、转述，但事实所有人不变。例如孩子读母亲16分，仍是母亲16分，不能变成孩子16分。索取与拒绝两方不能合并，家长权限不能移给孩子。儿童姓名性别可按cast变化，普通转述可迁移；只被提及的人不要求新增其出场和台词。required_source_lines表示不同关键事实，不要求复述每条非关键问话。source_refs可引用有关turn.id辅助溯源，不用为引用数新增或重抽台词；实际意思由独立事实审核核对。所引用的quote是事实描述，应改成简洁自然的对白，不能整条照念叙述。关键条件、接受/拒绝、数字、否定和实际收束必须落实在种子。同一事实可以由多条等义短对白共同引用，不为引用数增加拍数；末条来源单元落实closing_turn_ids。允许witness_only旁观孩子作无新增事实短反应并标source_origin=synthetic；中性表演不是事件新增。intent是素材单元的对白意图或实际动作，不是定稿口播；observed事实可用动作单元落实，不发明角色声称。每个必保的可见状态须在实际种子有动作或对白依据，不可只在契约写。儿童长幼与性别称谓按固定人物关系整体映射，不因哥哥变弟弟而否决；索取/拒绝等事件分工仍保留。后续只对这份固定来源记录与实际输出，不重新识别视频人物或按影视记忆补剧情。'
 
+
+
+def _fact_text_model() -> str:
+    model=str(get_settings().gold_story_transcript_repair_model or "").strip()
+    if not model.lower().startswith("qwen"):
+        error=ModelOutputError("source facts requires configured Qwen text model")
+        error.retryable=False
+        raise error
+    return model
 
 def _source_transcript_context(source_transcript: str) -> str:
     if len(source_transcript) > 12000:
@@ -1618,10 +1620,13 @@ def structurize_story(
     elif source_role_ledger:
         user += "\n【程序保管的来源原句引用，未知身份须结合完整来源判断】\n" + json.dumps(source_role_ledger, ensure_ascii=False) + ("\n" + _SOURCE_FACT_RULES if source_role_ledger.get("source_actor_registry") is True else "")
         user += "\n原文为保真保留未知标签；已确认的功能关系见账本，不因标签未知而否定已确认的问答关系。结构是否适配仍按实际事件判断，不预设通过。"
-    source_model = get_settings().gold_story_transcript_repair_model if source_transcript else None
+    source_model = (_fact_text_model() if source_role_ledger and source_role_ledger.get("source_actor_registry") is True
+                    else get_settings().gold_story_transcript_repair_model if source_transcript else None)
     if source_model:
-        # 来源事件已独立复核，分类草案不再先消耗一次长思考；后续事实和年龄审核照常。
-        data = _chat_json(_H3_SYSTEM, user, thinking_enabled=False, model=source_model)
+        # 原片事实模式用一次有限推理辨识结构，兼容文本沿用原有调用策略。
+        fact_mode=bool(source_role_ledger and source_role_ledger.get("source_actor_registry") is True)
+        data = _chat_json(_H3_SYSTEM, user, thinking_enabled=fact_mode, model=source_model,
+                          **({"max_tokens":4096} if fact_mode else {}))
     else:
         try:
             data = _chat_json(_H3_SYSTEM, user, thinking_enabled=True)
@@ -1678,6 +1683,10 @@ def build_scene_contract(
 ) -> dict[str, Any]:
     """H3a：story_raw → 可拍场景契约。"""
     from app.services.gold_story.scene import remap_story_raw_sibling_roles
+    from functools import partial
+    chat = _chat_json
+    if source_role_ledger and source_role_ledger.get("source_actor_registry") is True:
+        chat = partial(_chat_json, model=_fact_text_model())
 
     story_raw = remap_story_raw_sibling_roles(story_raw)
     base_user = _H3A_USER.format(
@@ -1760,7 +1769,7 @@ def build_scene_contract(
             user += "\n【契约局部返修】" + planning_feedback
         if attempt and title_conflicts:
             user += title_retry_hint
-        data = _chat_json(system, user)
+        data = chat(system, user)
         if source_role_ledger:
             from .source_roles import validate_cast
             try:
@@ -1779,7 +1788,8 @@ def build_scene_contract(
         data["source_type"] = str(
             data.get("source_type") or source_type or "field"
         ).lower()
-        data["facts"] = normalize_fact_attributions(data.get("facts"))
+        data["facts"] = ([] if source_role_ledger and source_role_ledger.get("source_actor_registry") is True
+                         else normalize_fact_attributions(data.get("facts")))
         title_conflicts = fact_title_conflict_notes(
             data["facts"],
             video_title=video_title,
@@ -1927,6 +1937,9 @@ def build_scene_contract(
         data["source_grounded"] = True
     if source_role_ledger:
         data["source_role_ledger"] = source_role_ledger
+        if source_role_ledger.get("source_actor_registry") is True:
+            from .source_record import without_legacy_attribution
+            data = without_legacy_attribution(data)
     return data
 
 
@@ -1943,6 +1956,10 @@ def build_dialogue_seed(
     contract = scene_contract or {}
     source_grounded = contract.get("source_grounded") is True
     role_ledger = contract.get("source_role_ledger")
+    from functools import partial
+    chat = _chat_json
+    if role_ledger and role_ledger.get("source_actor_registry") is True:
+        chat = partial(_chat_json, model=_fact_text_model())
     user = _H3B_USER.format(
         video_title=str(video_title or "").strip() or "（未知）",
         scene_contract_json=json.dumps(contract, ensure_ascii=False, indent=2),
@@ -1978,14 +1995,14 @@ def build_dialogue_seed(
                  "required_source_lines列出的每条原文关键发言必须有素材单元引用并保留其意思；可合并同角色连续话，不能漏掉不同事实。"
                  "最后一条真实来源台词必须落实closing_turn_ids中的原文收束，不能只在closing_intent或beat_chain里写。"
                  "只有契约明确全组witness_only的旁观孩子可作无新事实短反应并不引用原文，其余台词不可虚贴synthetic绕过。")
-    data = _chat_json(_H3B_SYSTEM, user)
+    data = chat(_H3B_SYSTEM, user)
     if role_ledger and contract.get("source_role_cast"):
         from .source_roles import align_seed_cast
         data["dialogue_seed"], changes = align_seed_cast(_seed_rows(data), role_ledger, contract["source_role_cast"])
         data["source_role_alignment"] = changes
     address_errors = collect_character_address_errors(_seed_rows(data))
     if address_errors:
-        data = _chat_json(
+        data = chat(
             _H3B_SYSTEM,
             user + "\n【称谓绑定返修】" + "；".join(address_errors)
             + "。按固定人物关系重新生成完整素材种子，不能沿用错误称谓。",
@@ -2044,7 +2061,7 @@ def build_dialogue_seed(
     if sum(isinstance(r, dict) and r.get("speaker") == "妈妈" for r in seed) > mom_max:
         # 静默裁掉最后几句会丢失收束，且让后续填词永远无法忠实覆盖契约。
         protected_tail = seed[-1]
-        retry = _chat_json(_H3B_SYSTEM, user + "\n【家长额度返修】上一版妈妈台词超额。"
+        retry = chat(_H3B_SYSTEM, user + "\n【家长额度返修】上一版妈妈台词超额。"
                            f"最多{mom_max}句；只压缩同拍连续发言，不能删问答或收束。"
                            "最后一个素材单元必须原样保留："
                            + json.dumps(protected_tail, ensure_ascii=False)
@@ -2140,6 +2157,9 @@ def build_dialogue_seed(
     )
     if normalized_setting:
         data["setting"] = normalized_setting
+    if role_ledger and role_ledger.get("source_actor_registry") is True:
+        from .source_record import without_legacy_attribution
+        data = without_legacy_attribution(data)
     return data
 
 
@@ -2482,6 +2502,33 @@ def trim_story_raw(story_raw: str, *, max_chars: int = 380, min_chars: int = 80)
     raise error
 
 
+
+def _core_chat_json(system: str, user: str, **options: Any) -> dict[str, Any]:
+    """Repair only malformed core JSON once; never repeat the completed age audit or transport failures."""
+    feedback=""
+    for attempt in range(2):
+        data=_chat_json(system,user+feedback,**options)
+        if "core_event_reason" not in data and isinstance(data.get("core_reason"),str):
+            data={**data,"core_event_reason":data["core_reason"]}
+        try:
+            _response_bool(data,"core_event_supported","H4a core event")
+            _response_reason(data,"core_event_reason","H4a core event")
+            for key in ("missing_source_facts","unsupported_output_facts"):
+                items=data.get(key)
+                if not isinstance(items,list):
+                    raise ModelOutputError("LLM H4a core event invalid "+key)
+                for item in items:
+                    if not ((isinstance(item,str) and item.strip()) or
+                            (isinstance(item,dict) and any(isinstance(item.get(field),str) and item[field].strip()
+                              for field in ("difference","diff","reason","fact","issue")))):
+                        raise ModelOutputError("LLM H4a core event invalid "+key)
+            return data
+        except ModelOutputError as exc:
+            if attempt:
+                raise
+            feedback="\n仅修正上次JSON协议错误："+str(exc)+"。完整返回原协议字段与两组差异数组，来源与候选不变，不预设通过，不把字段缺失当空数组。"
+    raise AssertionError("unreachable core format retry")
+
 def _audit_story_fit_once(
     *,
     video_title: str,
@@ -2537,7 +2584,10 @@ def _audit_story_fit_once(
         raise ModelOutputError("H4a input_budget_exceeded")
     if contract.get("source_grounded") is True:
         user += "\n【改编与事实的边界】\n" + _SOURCE_ADAPTATION_RULES
-    data = _chat_json(_H4A_SYSTEM, user)
+    age_options: dict[str, Any] = {}
+    if (contract.get("source_role_ledger") or {}).get("source_actor_registry") is True:
+        age_options["model"] = _fact_text_model()
+    data = _chat_json(_H4A_SYSTEM, user, **age_options)
     sibling_fit = _response_score(data, "sibling_fit", "H4a")
     age_fit = _response_score(data, "age_fit", "H4a")
     conflict_usable = _response_score(data, "conflict_usable", "H4a")
@@ -2601,23 +2651,29 @@ def _audit_story_fit_once(
                 core_payload = audit_payload(core_payload, contract)
                 core_system = (
                     "你是独立的改编事实审核员，核对同一份固定来源事实与实际输出，不重新识别原片，也不按影视记忆推断。"
-                    "source_actors/source_facts是来源，candidate是待审输出。程序已按演员映射把候选人物还原为同一S编号，"
+                    "本次只审事件事实，不审核格式、文风或自然度，不能把表达形式问题写进事实差异数组。"
+                    "intent_or_action用叙述句、第三人称、括号动作或等义口语描述同一动作均可；笑起来与(笑)都能落实笑的动作，不要求特定动作写法。"
+                    "source_actors/source_facts是来源，candidate是待审输出。程序只把actor/addressee等结构化人物字段对齐到S/W编号，intent_or_action原文保持不变；台词姓名与亲属称谓按actor_aliases对照。S/W只是程序引用，不是角色说出的名字，不新增人物认知。"
                     "直接逐项比较S1/S2等实际行为主体。儿童姓名、性别和长幼称谓按actor_cast后的固定关系整体映射；原哥哥改成弟弟后向姐姐索取允许，只要索取方与被索取方仍是同一S编号。不能因表面称谓变化否决，父母/孩子身份与监护权限必须保留。"
                     "先查candidate.dialogue_seed：同一S编号是否仍为原来的索取者、拒绝者、命令者、成绩所有人，"
                     "不能把对立双方的行为合给同一人。actor是该素材单元的发起角色，intent_or_action是对白意图或可见动作，不是定稿口播。observed事实可以用动作单元落实，不当成角色声称或强求额外编一句台词。"
                     "允许别人提问、读数或转述，但事实所有人不能改变；孩子说母亲16分仍是母亲16分。"
+                    "事实所有人指动作承担者、持有人、索取/接受/拒绝方或成绩主人，不指谁先念出答案中的名词。"
+                    "来源为甲先提问、乙回应确认时，候选把确认展开为具体答案仍是甲问乙答，不能仅因乙说出身份就判主动首发。"
+                    "例如先问是否知道X就是Y，改成先问X是谁、再回答Y，在主体、身份事实和确认结果均不变时属于等义问答，不能判事实所有权转移。"
                     "再查候选标题、冲突、beat和契约是否新增或改变因果、物品状态、权限和结局。"
                     "关键事实、条件、接受/拒绝、数量、否定与收束必须落实在种子，不能只在计划里或只贴source_refs。"
                     "同义转述、非关键重复压缩和没有新事实的中性旁观表演允许。指控不是证实，答应不是执行。"
                     "原片没通过考试不能变成没参加考试或否认成绩；有人低分不能变成现场另一张试卷。"
                     + _SOURCE_ADAPTATION_RULES
                     + '只输出JSON：{"missing_source_facts":[],"unsupported_output_facts":[],"core_event_supported":true或false,'
-                      '"repair_scope":"seed|contract|structure","core_event_reason":"逐项事实编号、候选位置与具体差异"}。'
+                      '"repair_scope":"seed|contract|structure","core_event_reason":"通过时只写一句主体、关键事实与收束一致；失败只简述差异，不复述全部相同事实或重抄数组"}。'
                       '每项差异必须是对象，含output_path和difference：output_path准确定位candidate.title、candidate.conflict_core、candidate.beat[索引]、candidate.scene_contract.具体字段或candidate.dialogue_seed[索引]。同一差异出现在多个层时列出最早错误位置，不用契约路径代替已错的H3标题、冲突或beat。任一差异数组非空必须false，确无差异才true。'
                 )
-                core_options["model"] = get_settings().gold_story_transcript_repair_model
-            core_data = _chat_json(core_system, json.dumps(core_payload, ensure_ascii=False),
-                                   thinking_enabled=False, **core_options)
+                core_options["model"] = _fact_text_model()
+                core_options["max_tokens"] = 4096
+            core_data = _core_chat_json(core_system, json.dumps(core_payload, ensure_ascii=False),
+                                   thinking_enabled=bool((contract.get("source_role_ledger") or {}).get("source_actor_registry") is True), **core_options)
         if isinstance(core_data.get("repair_scope"), str) and core_data["repair_scope"] in {"seed", "contract", "structure"}:
             repair_scope = core_data["repair_scope"]
         core_supported = _response_bool(core_data, "core_event_supported", "H4a core event")

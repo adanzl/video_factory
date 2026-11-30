@@ -28,6 +28,7 @@ def source_model_boundary(monkeypatch):
     def unexpected(*a,**k):pytest.fail("unit test attempted an unmocked external model call")
     monkeypatch.setattr(source_media,"chat_json",unexpected)
     monkeypatch.setattr(llm,"_chat_json",unexpected)
+    monkeypatch.setattr(llm,"_fact_text_model",lambda:"qwen-test")
 
 
 def test_engagement_norm():

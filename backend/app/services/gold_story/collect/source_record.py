@@ -23,7 +23,7 @@ _PROMPT = (
     "角色用S1/S2匿名编号，kind为parent/child/adult_other/unknown。只列所选事件关键事实必需的人物，"
     "同义旁观追问者不需逐人列出，不能为凑人数引入照片或叙述中未真实出现的新人物。"
     "source_story与facts都用S编号指代人物，保留各自亲属/功能关系；不要依影视剧记忆猜名字。"
-    "事实的actor_ids表示事情涉及或属于谁，不等于每个字是谁念的。孩子报母亲分数不等于孩子得该分数；"
+    "事实写事件含义和可核实的角色分工，不凭语式推断主动揭示、试探或此前不知等心理结论；提问后回应或确认可归纳为同一问答确认事实，不把可改写的句式变成新的硬事实。事实的actor_ids表示事情涉及或属于谁，不等于每个字是谁念的。孩子报母亲分数不等于孩子得该分数；"
     "普通转述可归纳为事实，不能混淆请求者与拒绝者、提问者与被问者、物主与索取者。"
     "数字、否定、条件、接受/拒绝与最后回应是关键事实。含混短语须结合前后状态归纳完整语义，不只抄字串让后续再猜：没考过可能指没通过，不等于没参加或否认成绩；有人低分不等于现场出现另一张卷子。只有口头要求/答应不能写成已执行。"
     "区分原声、可见动作、明确报告剧情的说明字幕。说明字幕说已购买，可记录其所报告的购买剧情，"
@@ -209,22 +209,32 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
     ledger = contract["source_role_ledger"]
     source_cast = contract.get("source_role_cast") or {}
     inverse = {actor: owner for owner, actor in source_cast.items()}
+    adaptation=[]
+    for name in ("昭昭","灿灿"):
+        rows=[row for row in payload.get("dialogue_seed",[]) if isinstance(row,dict) and row.get("speaker")==name]
+        if name not in inverse and rows:
+            actor="W"+str(len(adaptation)+1)
+            inverse[name]=actor
+            adaptation.append({"id":actor,"name":name,"kind":"child","source_origin":"synthetic",
+                "policy":"witness_only: 可跟随原角色已经完成的问答和收束作无新事实反应，不能首次举证或替代原角色"})
     # Fixed product identities: Zhaozhao is the younger boy; Cancan the older girl.
     # Canonicalize their kinship addresses too, so the comparator cannot veto allowed surface casting.
     for address, actor in (("姐姐", "灿灿"), ("弟弟", "昭昭")):
         if actor in inverse:
             inverse[address] = inverse[actor]
-    aliases = re.compile("|".join(re.escape(value) for value in sorted(inverse, key=len, reverse=True))) if inverse else None
-    def canonical(value: Any) -> Any:
+    def canonical(value: Any, field: str | None = None) -> Any:
         if isinstance(value, str):
-            return aliases.sub(lambda match: inverse[match.group()], value) if aliases else value
+            # Align actor identity, never rewrite the actual words being audited.
+            return inverse.get(value,value) if field in {"speaker","addressee","characters"} else value
         if isinstance(value, list):
-            return [canonical(row) for row in value]
+            return [canonical(row,field) for row in value]
         if isinstance(value, dict):
-            return {("actor" if key == "speaker" else "intent_or_action" if key == "intent" else key): canonical(item) for key, item in value.items()
-                    if key not in {"source_role_ledger", "source_role_cast", "source_video_evidence"}}
+            return {("actor" if key == "speaker" else "intent_or_action" if key == "intent" else key): canonical(item,key) for key, item in value.items()
+                    if key not in {"source_role_ledger", "source_role_cast", "source_video_evidence", "fact_ref", "claim_role", "speech_act",
+                                    "mom_lines_max", "dad_lines_max", "source_parent_budget", "contract_confidence",
+                                    "source_grounded", "source_type", "story_type", "banned_literals"}}
         return value
-    return {"source_actors": ledger["roles"],
+    return {"source_actors": ledger["roles"], "adaptation_actors":adaptation, "actor_aliases":inverse,
             "source_facts": [{"id":row["id"], "text":row["quote"],
                               "claim_status":row.get("source_fact_kind") if row.get("source_fact_kind") in {"allegation", "denial"} else "source_event",
                               "actor_ids":row.get("fact_actor_ids", [])} for row in ledger["turns"]],
@@ -245,3 +255,13 @@ def repair_scope(findings: dict[str, Any]) -> str:
             root=path.split(".",1)[0].split("[",1)[0]
             scopes.append("seed" if root=="dialogue_seed" else "contract" if root=="scene_contract" else "structure")
     return max(scopes,key=rank.__getitem__) if scopes else "structure"
+
+
+def without_legacy_attribution(value: Any) -> Any:
+    """Source facts supersede generated secret/accuser slots; ordinary agreement is not guilt."""
+    if isinstance(value, dict):
+        return {key:without_legacy_attribution(item) for key,item in value.items()
+                if key not in {"fact_ref", "claim_role", "speech_act"}}
+    if isinstance(value, list):
+        return [without_legacy_attribution(item) for item in value]
+    return value

@@ -204,6 +204,27 @@ def _checkpoint_call(records: list[dict[str, Any]], stage: str, function, *args,
 
 
 
+
+def _saved_clip_input(candidate: VideoCandidate, config: Config, row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Recheck the same selected event, rather than silently choosing a different scene from the BV."""
+    import math
+    clip=((row or {}).get("payload") or {}).get("source_clip")
+    if not clip:
+        return None
+    if not isinstance(clip,dict) or clip.get("source_id",candidate.source_id)!=candidate.source_id:
+        raise ValueError("saved source clip identity mismatch")
+    start,end=clip.get("start_sec"),clip.get("end_sec")
+    if (type(start) not in (int,float) or type(end) not in (int,float)
+            or not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end or end-start>120):
+        raise ValueError("saved source clip range invalid")
+    workspace=config.gold_story_media_workspace
+    candidates=[workspace/"downloads"/(candidate.source_id+".mp4"),
+                workspace/"collection_index/downloads"/(candidate.source_id+".mp4")]
+    video=next((path for path in candidates if path.is_file()),candidates[0])
+    return {"transcript_path":str(config.gold_story_transcript_dir/(candidate.source_id+".txt")),
+            "video_path":str(video),"source_clip":copy.deepcopy(clip),
+            "event_window":{"start_sec":float(start),"end_sec":float(end)},"source_time_origin_sec":0,"existing_scope":True}
+
 @_collection_usage
 def process_candidate(
     candidate: VideoCandidate,
@@ -246,6 +267,12 @@ def process_candidate(
 
     if dry_run:
         return {**base, "action": "dry_run"}
+
+    if clip_transcript is None:
+        try:
+            clip_transcript=_saved_clip_input(candidate,cfg,existing_row)
+        except (ValueError,TypeError) as exc:
+            return {**base,**_execution_failure(exc,"source_material")}
 
     metadata_reason = automatic_candidate_reject_reason(candidate)
     if metadata_reason and not allow_collection and clip_transcript is None:
@@ -529,15 +556,11 @@ def process_candidate(
         audit = audit_with_funny_rejection(audit, funny_reason)
         payload["audit"] = audit
 
-    if clip_transcript is not None and insert_status != "active":
+    if clip_transcript is not None and not clip_transcript.get("existing_scope") and insert_status != "active":
         return {**base, "action": "reject", "stage": "H4a", "reason": "audit_failed",
                 "audit_reasons": audit.get("reject_reasons") or [], "source_clip": clip_transcript.get("source_clip")}
 
     transcript_backend = "qwen-omni-source-facts"
-    if tx:
-        transcript_backend = str(
-            tx.get("transcript_backend") or tx.get("engine") or "faster-whisper"
-        )
 
     if overwrite_existing and existing_row:
         gid = int(existing_row["id"])

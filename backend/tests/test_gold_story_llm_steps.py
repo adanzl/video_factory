@@ -1657,7 +1657,6 @@ def test_source_witness_reactions_are_programmatically_marked_as_adaptation(monk
     witness=[r for r in actual if r["speaker"]=="灿灿"]
     assert witness and all(r.get("source_origin")=="synthetic"for r in witness)
     assert [(r["speaker"],r["intent"])for r in actual]==[(r["speaker"],r["intent"])for r in seed]
-    assert "witness_only"in llm_steps._SOURCE_ADAPTATION_RULES and "不提供来源事实证据"in llm_steps._SOURCE_ADAPTATION_RULES
 
 
 @pytest.mark.parametrize("supported", [True, False])

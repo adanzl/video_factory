@@ -141,7 +141,7 @@ def test_comparator_uses_same_source_ids_without_reassigning_fact_owner():
     payload={"transcript":"not a second source", "story_raw":"not a second source",
              "dialogue_seed":[{"speaker":"昭昭","intent":"妈妈得16分","source_refs":[1]}],"scene_contract":contract}
     canonical=source.audit_payload(payload,contract)
-    assert canonical["candidate"]["dialogue_seed"][0]=={"actor":"S2","intent_or_action":"S1得16分","source_refs":[1]}
+    assert canonical["candidate"]["dialogue_seed"][0]=={"actor":"S2","intent_or_action":"妈妈得16分","source_refs":[1]}
     assert canonical["source_facts"][0]["text"]=="S2读出S1的16分。"
     assert "story_raw" not in canonical["candidate"] and "transcript" not in canonical["candidate"]
     assert "source_role_ledger" not in canonical["candidate"]["scene_contract"]
@@ -160,7 +160,8 @@ def test_fixed_kinship_address_is_canonicalized_to_existing_source_actor():
     ledger=source.compile_ledger(record())
     contract={"source_role_ledger":ledger,"source_role_cast":{"S1":"灿灿","S2":"昭昭"}}
     value=source.audit_payload({"dialogue_seed":[{"speaker":"昭昭","intent":"姐姐给我"}]},contract)
-    assert value["candidate"]["dialogue_seed"][0]=={"actor":"S2","intent_or_action":"S1给我"}
+    assert value["candidate"]["dialogue_seed"][0]=={"actor":"S2","intent_or_action":"姐姐给我"}
+    assert value["actor_aliases"]["姐姐"]=="S1"
 
 
 @pytest.mark.parametrize("paths,expected",[
@@ -196,3 +197,68 @@ def test_impossible_fixed_cast_is_content_unavailable_before_generation(kinds):
     data=record();data["source"]["actors"]=[{"id":f"S{i}","kind":kind,"label":"关键角色"} for i,kind in enumerate(kinds,1)]
     for fact in data["source"]["facts"]:fact["actor_ids"]=[f"S{i}" for i in range(1,len(kinds)+1)]
     with pytest.raises(SourceRejected,match="source_cast_capacity_unavailable"):source.compile_ledger(data)
+
+
+def test_ordinary_agreement_is_not_rebound_to_a_secret_holder():
+    value={"facts":[],"source_role_ledger":{"turns":[{"id":1,"quote":"母亲答应给孩子买零食"}]},
+           "dialogue_seed":[{"speaker":"妈妈","intent":"行，给你买","speech_act":"admit",
+                             "claim_role":"secret_holder","fact_ref":"F1","source_refs":[1]}]}
+    cleaned=source.without_legacy_attribution(value)
+    assert cleaned["dialogue_seed"]==[{"speaker":"妈妈","intent":"行，给你买","source_refs":[1]}]
+    assert cleaned["source_role_ledger"]==value["source_role_ledger"]
+    assert value["dialogue_seed"][0]["speech_act"]=="admit"
+
+
+def test_reimport_reuses_original_selected_clip_and_original_clock(tmp_path):
+    from app.config import Config
+    from app.services.gold_story.collect.pipeline import _saved_clip_input
+    from app.services.gold_story.collect.search import VideoCandidate
+    cfg=Config();cfg.gold_story_media_workspace=tmp_path;cfg.gold_story_transcript_dir=tmp_path/"transcripts"
+    video=tmp_path/"collection_index/downloads/BV1CLIP0001.mp4";video.parent.mkdir(parents=True);video.write_bytes(b"original")
+    candidate=VideoCandidate(source="bili",source_id="BV1CLIP0001",url="",title="合集",description="",view_count=1,reply_count=1,keyword="")
+    row={"payload":{"source_clip":{"source_id":candidate.source_id,"start_sec":82.86,"end_sec":94.78}}}
+    saved=_saved_clip_input(candidate,cfg,row)
+    assert saved["video_path"]==str(video)
+    assert saved["event_window"]=={"start_sec":82.86,"end_sec":94.78} and saved["source_time_origin_sec"]==0
+    assert saved["source_clip"]==row["payload"]["source_clip"]
+    row["payload"]["source_clip"]["end_sec"]=999
+    with pytest.raises(ValueError):_saved_clip_input(candidate,cfg,row)
+
+
+def test_core_format_retry_is_local_and_preserves_semantic_rejection(monkeypatch):
+    from app.services.gold_story.collect import llm
+    calls=[]
+    valid={"core_event_supported":False,"core_event_reason":"主体错误","missing_source_facts":[],
+           "unsupported_output_facts":[{"output_path":"candidate.dialogue_seed[0]","difference":"合并主体"}]}
+    def chat(system,user,**kw):calls.append(user);return {} if len(calls)==1 else valid
+    monkeypatch.setattr(llm,"_chat_json",chat)
+    result=llm._core_chat_json("rules","same source and draft")
+    assert result==valid and len(calls)==2 and calls[1].startswith(calls[0])
+
+
+def test_core_transport_failure_does_not_become_format_retry(monkeypatch):
+    from app.services.gold_story.collect import llm
+    calls=[]
+    def chat(*a,**k):calls.append(1);raise TimeoutError("provider timeout")
+    monkeypatch.setattr(llm,"_chat_json",chat)
+    with pytest.raises(TimeoutError):llm._core_chat_json("rules","source")
+    assert len(calls)==1
+
+
+@pytest.mark.parametrize("model",[None,"","deepseek-other"])
+def test_fact_text_route_does_not_silently_fall_back_to_another_model(monkeypatch,model):
+    from types import SimpleNamespace
+    from app.services.gold_story.collect import llm
+    monkeypatch.setattr(llm,"get_settings",lambda:SimpleNamespace(gold_story_transcript_repair_model=model))
+    with pytest.raises(ModelOutputError) as caught:llm._fact_text_model()
+    assert caught.value.retryable is False
+
+
+def test_additional_witness_has_explicit_adaptation_identity_without_source_evidence():
+    ledger=source.compile_ledger(record());contract={"source_role_ledger":ledger,"source_role_cast":{"S1":"妈妈","S2":"灿灿"}}
+    result=source.audit_payload({"dialogue_seed":[{"speaker":"灿灿","intent":"确认原有事实"},
+                  {"speaker":"昭昭","intent":"哈哈哈","source_origin":"synthetic"}]},contract)
+    assert result["candidate"]["dialogue_seed"][1]["actor"]=="W1"
+    assert result["adaptation_actors"][0]["source_origin"]=="synthetic"
+    assert set(result["source_actors"])=={"S1","S2"}
+    assert all("W1" not in row["actor_ids"] for row in result["source_facts"])

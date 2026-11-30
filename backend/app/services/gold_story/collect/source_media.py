@@ -47,12 +47,23 @@ def prepare(descriptor: dict[str, Any]) -> dict[str, Any]:
     """同一任务只准备一次；原片缺失时复用既有下载器，不重新 ASR/OCR。"""
     cfg = get_settings()
     source = Path(descriptor["video_path"])
+    if not source.is_file() and not descriptor.get("source_clip"):
+        standard=cfg.gold_story_media_workspace/"downloads"/(str(descriptor["source_id"])+".mp4")
+        if standard.is_file():
+            source=standard
+            descriptor["video_path"]=str(source)
     if not source.is_file():
-        if descriptor.get("source_clip"):
+        full_window=descriptor.get("event_window") is not None and descriptor.get("source_time_origin_sec")==0
+        if descriptor.get("source_clip") and not full_window:
             raise FileNotFoundError("source clip video missing: " + str(source))
         from app.services.gold_story.transcript.download import download_media, parse_media_ref
+        download_config=cfg
+        if full_window:
+            import copy
+            download_config=copy.copy(cfg)
+            download_config.gold_story_max_duration_sec=cfg.gold_story_collection_max_duration_sec
         downloaded = download_media(parse_media_ref(str(descriptor["source_id"]),
-            platform=str(descriptor.get("platform") or "bili")), cfg)
+            platform=str(descriptor.get("platform") or "bili")), download_config)
         source = downloaded.video_path
         descriptor["video_path"] = str(source)
     stat = source.stat()
