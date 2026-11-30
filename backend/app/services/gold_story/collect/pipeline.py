@@ -200,6 +200,21 @@ def _repair_transcript_with_audit(*, title: str, transcript: str, description: s
                 transcript=transcript, repaired=format_dialogue_transcript(repaired["lines"]),
                 **({"event_plan": repaired["event_plan"]} if repaired.get("event_plan") else {}),
             )
+            if repaired.get("event_plan"):
+                discarded = set(audit.get("discardable_source_lines", []))
+                plan = repaired["event_plan"]
+                pairs = list(zip(plan.get("kept_lines", []), repaired["lines"]))
+                removed = [idx for idx, _ in pairs if idx in discarded]
+                if removed:
+                    repaired["lines"] = [row for idx, row in pairs if idx not in discarded]
+                    noise = {row["line"]: row for row in plan.get("noise_lines", [])}
+                    noise.update({idx: {"line": idx, "reason": audit["noise_review_reason"]} for idx in removed})
+                    repaired["event_plan"] = {**plan, "kept_lines": [idx for idx, _ in pairs if idx not in discarded],
+                        "required_lines": [idx for idx in plan.get("required_lines", []) if idx not in discarded],
+                        "noise_lines": list(noise.values())}
+                    repaired["scene_line_indices"] = repaired["event_plan"]["kept_lines"]
+                    repaired["unusable_lines"] = len(noise)
+                    audit["independently_removed_noise_lines"] = removed
             if repaired.get("event_plan") and type(audit.get("closing_line")) is int:
                 # 最终收束采用独立原文审核的定位，不让定位员较早的终点覆盖已保留的后续回应。
                 repaired["event_plan"] = {**repaired["event_plan"],
@@ -607,7 +622,7 @@ def process_candidate(
         event_plan = h0c_meta.get("transcript_event_plan")
         if isinstance(event_plan, dict) and event_plan.get("version") == "literal_source_event_v2":
             from .source_roles import build_ledger
-            role_key = _verified_stage_key("source_roles_v1", cfg, event_plan, h0c_meta["transcript_repair_lines"])
+            role_key = _verified_stage_key("source_roles_v2", cfg, event_plan, h0c_meta["transcript_repair_lines"])
             cached_roles = stage_cache.get("source_roles")
             if cached_roles and cached_roles["key"] == role_key:
                 role_ledger = copy.deepcopy(cached_roles["value"])

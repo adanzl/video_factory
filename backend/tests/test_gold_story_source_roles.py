@@ -9,7 +9,7 @@ def ledger():
           "line_groups":[{"role":"S1","kind":"speech","literal_only":False,"lines":[1,3]},
                          {"role":"S2","kind":"speech","literal_only":False,"lines":[2,4,6]},
                          {"role":"unknown","kind":"noise","literal_only":True,"lines":[5]}],"quote_turns":[],"reason":"问答方向明确"}
-    return roles._validate_ledger(data,evidence,{"source_hash":"frozen","closing_line":6})
+    return roles._validate_ledger(data,evidence,{"source_hash":"frozen","closing_line":6,"required_lines":[1,2,3,4,6]})
 
 
 def seed():
@@ -107,16 +107,29 @@ def test_reveal_or_key_question_cannot_disappear_while_closing_remains():
     assert any("原文关键发言" in e for e in roles.binding_errors(rows,source,{}))
 
 
+def blind_response(groups):
+    return {"roles":[{"id":"S1","kind":"unknown","description":"原话提问者"},
+                     {"id":"S2","kind":"child","description":"原话回答者"}],
+            "line_groups":[{"role":role,"kind":kind,"literal_only":False,"lines":lines}
+                           for role,kind,lines in groups], "quote_turns":[],"reason":"逐句问答方向依据"}
+
+
 def test_unconfirmed_identity_remains_unknown_instead_of_false_hard_binding(monkeypatch):
     source=ledger();source["roles"]["S1"]["kind"]="parent"
-    monkeypatch.setattr(llm,"_chat_json",lambda *_a,**_k:{"conflicting_turn_ids":[],"uncertain_turn_ids":[1],"uncertain_role_kinds":["S1"],"reason":"无年龄依据，首句归属也含混"})
+    response=blind_response([("unknown","speech",[1]),("S1","speech",[3]),("S2","speech",[2,4,6]),("unknown","noise",[5])])
+    def chat(_system,user,**kwargs):
+        assert "description" not in user and "roles" not in user
+        assert kwargs["thinking_enabled"] is True
+        return response
+    monkeypatch.setattr(llm,"_chat_json",chat)
     result=roles.review_ledger(source)
     assert result["roles"]["S1"]["kind"]=="unknown"
     assert result["turns"][0]["role"]=="unknown"
 
 
 def test_independent_contradiction_cannot_become_hard_role_binding(monkeypatch):
-    monkeypatch.setattr(llm,"_chat_json",lambda *_a,**_k:{"conflicting_turn_ids":[2],"uncertain_turn_ids":[],"uncertain_role_kinds":[],"reason":"明确颠倒问答方"})
+    response=blind_response([("S1","speech",[1,2,3]),("S2","speech",[4,6]),("unknown","noise",[5])])
+    monkeypatch.setattr(llm,"_chat_json",lambda *_a,**_k:response)
     with pytest.raises(llm.ModelOutputError,match="conflicting ownership"):
         roles.review_ledger(ledger())
 
@@ -176,3 +189,15 @@ def test_narration_is_fact_evidence_not_an_extra_dialogue_actor():
     source["roles"]["S3"]={"id":"S3","kind":"unknown","description":"旁白叙述"}
     assert roles.validate_cast({"S1":"昭昭","S2":"灿灿"},source)
     assert not roles.binding_errors(seed(),source,{})
+
+
+def test_laughter_reaction_is_not_rejected_by_literal_string_equality():
+    source=ledger();turn=source["turns"][4];turn.update(quote="哈哈哈",kind="speech",literal_only=True)
+    rows=seed();rows.insert(3,{"speaker":"灿灿","intent":"听完笑出声","source_refs":[5]})
+    assert not roles.binding_errors(rows,source,{})
+
+
+def test_unused_nonessential_source_speaker_does_not_require_extra_cast():
+    source=ledger();source["roles"]["S3"]={"kind":"adult_other","description":"非关键旁支发言"}
+    source["turns"].append({"id":7,"source_line":7,"quote":"路过问好","role":"S3","kind":"speech","literal_only":False})
+    assert roles.validate_cast({"S1":"昭昭","S2":"灿灿"},source)

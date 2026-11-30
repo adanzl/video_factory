@@ -144,3 +144,15 @@ def test_contradictory_discardable_and_required_fields_are_repaired_locally(monk
     monkeypatch.setattr(llm,"_chat_json",review)
     assert source_event.review_event(transcript=SOURCE,repaired=format_dialogue_transcript(result["lines"]),plan=result["event_plan"])["event_complete"]
     assert len(calls)==2 and "contradictory required vs discardable" in calls[1]
+
+
+def test_independent_global_noise_pruning_keeps_exact_meaningful_original(monkeypatch):
+    from app.services.gold_story.collect import pipeline
+    monkeypatch.setattr(llm,"_h0c_chat_json",lambda *_a:plan_response(end_line=6,noise_lines=[]))
+    monkeypatch.setattr(llm,"_chat_json",lambda *_a:review_response())
+    repaired,audit=pipeline._repair_transcript_with_audit(title="照片",transcript=SOURCE,description="",feedback="")
+    assert [row["text"] for row in repaired["lines"]]==SOURCE.splitlines()[:5]
+    assert repaired["event_plan"]["kept_lines"]==[1,2,3,4,5]
+    assert repaired["scene_line_indices"]==[1,2,3,4,5]
+    assert repaired["event_plan"]["noise_lines"][-1]["line"]==6
+    assert audit["independently_removed_noise_lines"]==[6]

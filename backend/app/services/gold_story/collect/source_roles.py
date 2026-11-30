@@ -8,7 +8,7 @@ from typing import Any
 
 from . import llm
 
-VERSION = "source_role_ledger_v1"
+VERSION = "source_role_ledger_v2"
 
 
 class RoleBindingError(llm.ModelOutputError):
@@ -159,11 +159,12 @@ def binding_errors(seed: list[Any], ledger: dict[str, Any], contract: dict[str, 
             turn = turns[ref]
             if turn["kind"] == "noise":
                 errors.append(f"seed[{idx}]把来源杂质{ref}:{turn['quote']}当成台词依据")
-            if turn["literal_only"] and llm._normalized_evidence(str(row.get("intent") or "")) != llm._normalized_evidence(turn["quote"]):
-                errors.append(f"seed[{idx}]扩写了含义未确认的原话{ref}:{turn['quote']}")
             owner = turn["role"]
             if owner != "unknown" and turn["kind"] == "speech":
                 owners.add(owner);actors.setdefault(owner,set()).add(str(speaker))
+                cast = contract.get("source_role_cast")
+                if isinstance(cast, dict) and cast.get(owner) != speaker:
+                    errors.append(f"seed[{idx}]与已确认演员映射不一致或缺少{owner}映射")
                 kind = roles[owner]["kind"]
                 if kind in {"parent","adult_other"} and speaker not in {"妈妈","爸爸"}:
                     errors.append(f"seed[{idx}]把原文成人角色{owner}交给{speaker}")
@@ -188,44 +189,66 @@ def binding_errors(seed: list[Any], ledger: dict[str, Any], contract: dict[str, 
 
 
 def review_ledger(ledger: dict[str, Any]) -> dict[str, Any]:
-    """在看生成稿之前独立复核归属，含混身份不变成硬约束。"""
+    """只向独立重建者提供原话，避免前一模型的解释成为答案暗示。"""
+    evidence = {turn["id"]: turn["quote"] for turn in ledger["turns"]}
     data = llm._chat_json(
-        "你是独立的原文说话人归属复核员。只审原文及待核实的匿名角色账本，不改编，不补剧情。"
-        "每条turn的quote是原文；roles.description和reason只是上一模型的推断，不能当来源证据。"
-        "检查同一功能角色是否被错拆、不同角色是否错并、提问和回答的我/你方向是否颠倒。"
-        "不能仅凭轮换、台词像家长、提及某人或自己熟悉的影视情节就确认身份。"
-        "有明确反证才列conflicting_turn_ids；原文无法确定所有者列uncertain_turn_ids，不能强猜。"
-        "parent/child/adult_other的年龄身份若无明确称谓和上下文依据，列uncertain_role_kinds，对该角色只保留unknown年龄。"
-        "只输出JSON：{\"conflicting_turn_ids\":[],\"uncertain_turn_ids\":[],\"uncertain_role_kinds\":[],"
-        "\"reason\":\"逐项给出原文依据；不确定不等于素材不合格\"}。",
-        json.dumps({"roles": ledger["roles"], "turns": [
-            {key: row[key] for key in ("id", "quote", "role", "kind")} for row in ledger["turns"]]}, ensure_ascii=False),
-        thinking_enabled=False,
+        "你是原话发言功能角色的独立重建者。输入只有原话，不含前一模型的身份推断。"
+        "先逐句确定我/你指向及问答关系，再把同一功能角色编号S1/S2；绝不能按相邻句轮换人物。"
+        "直接回答问题的是被问者，追问者不能忽然变成被追问者；承接说明应与先前表达同一诉求者一致。"
+        "反问、引用他人原话与叙述事实要明确区分，不能凭影视记忆、台词像家长或提及某人猜身份。"
+        "角色归属含混用role=unknown；年龄无明确依据kind=unknown；孤立杂质kind=noise，不补成回应。"
+        "roles列表只列S1/S2等已确认角色，不为unknown另造角色声明；unknown只用于归属字段。"
+        "只按实际文字重建，短笑声身份不确定保持unknown。输出roles、line_groups、quote_turns、reason。"
+        'JSON协议：{"roles":[{"id":"S1","kind":"parent|child|adult_other|unknown","description":"原话依据"}],'
+        '"line_groups":[{"role":"S1","kind":"speech|narration|noise","literal_only":false,"lines":[1,3]}],'
+        '"quote_turns":[],"reason":"逐步说明问答指向"}。整行分组须覆盖全部原话索引；'
+        "一行多角色时quote_turns逐字拆分连续原话，不能改字。",
+        json.dumps([{"line": idx, "text": text} for idx, text in evidence.items()], ensure_ascii=False),
+        thinking_enabled=True,
     )
-    ids = {row["id"] for row in ledger["turns"]}
-    for key in ("conflicting_turn_ids", "uncertain_turn_ids"):
-        values = data.get(key)
-        if not isinstance(values, list) or any(type(idx) is not int or idx not in ids for idx in values):
-            raise llm.ModelOutputError("source roles review invalid " + key)
-    kinds = data.get("uncertain_role_kinds")
-    if not isinstance(kinds, list) or any(not isinstance(role, str) or role not in ledger["roles"] for role in kinds):
-        raise llm.ModelOutputError("source roles review invalid uncertain_role_kinds")
-    llm._response_reason(data, "reason", "source roles review")
-    if data["conflicting_turn_ids"]:
-        raise llm.ModelOutputError("source roles conflicting ownership: " + json.dumps(data, ensure_ascii=False))
-    for row in ledger["turns"]:
-        if row["id"] in data["uncertain_turn_ids"]:
-            row["role"] = "unknown"
-    for role in kinds:
-        ledger["roles"][role]["kind"] = "unknown"
-    ledger["ownership_review"] = data
+    independent = _validate_ledger(data, evidence, {"source_hash": ledger["source_hash"],
+                                                  "closing_line": ledger["closing_turn_ids"][-1]})
+    independent_owners: dict[int, set[str]] = {}
+    for turn in independent["turns"]:
+        independent_owners.setdefault(turn["source_line"], set()).add(turn["role"] if turn["kind"] == "speech" else "unknown")
+    agreed: dict[str, list[dict[str, Any]]] = {}
+    conflicts = []
+    compared = []
+    for turn in ledger["turns"]:
+        owners = independent_owners[turn["id"]]
+        if len(owners) != 1 or "unknown" in owners or turn["kind"] != "speech":
+            turn["role"] = "unknown"
+            continue
+        other = next(iter(owners))
+        if turn["role"] == "unknown":
+            continue
+        for previous, previous_other in compared:
+            if (turn["role"] == previous["role"]) != (other == previous_other):
+                conflicts.append([previous["id"], turn["id"]])
+        compared.append((turn, other))
+        agreed.setdefault(turn["role"], []).append(independent["roles"][other])
+    if conflicts:
+        raise llm.ModelOutputError("source roles conflicting ownership: " + json.dumps(
+            {"conflicts": conflicts[:10], "independent_groups": data["line_groups"], "reason": data["reason"]}, ensure_ascii=False))
+    for role, matches in agreed.items():
+        kinds = {match["kind"] for match in matches}
+        if kinds != {ledger["roles"][role]["kind"]}:
+            ledger["roles"][role]["kind"] = "unknown"
+    ledger["ownership_review"] = {"version": "blind_source_roles_v1",
+                                  "groups": [{"role": role, "turn_ids": [idx for idx, owners in independent_owners.items() if owners == {role}],
+                                              "kind": info["kind"]} for role, info in independent["roles"].items()],
+                                  "conflicting_turn_ids": [], "reason": independent["reason"]}
     return ledger
 
 
 def validate_cast(cast: Any, ledger: dict[str, Any]) -> dict[str, str]:
     owners = {turn["role"] for turn in ledger["turns"] if turn["role"] != "unknown" and turn["kind"] == "speech"}
-    if not isinstance(cast, dict) or set(cast) != owners:
-        raise llm.ModelOutputError("source role cast must assign exactly all confirmed owners: " + str(sorted(owners)))
+    required_lines = set(ledger.get("required_source_lines", []))
+    required_ids = set(ledger["closing_turn_ids"])
+    required_owners = {turn["role"] for turn in ledger["turns"]
+                       if turn["role"] in owners and (turn["source_line"] in required_lines or turn["id"] in required_ids)}
+    if not isinstance(cast, dict) or not required_owners.issubset(cast) or not set(cast).issubset(owners):
+        raise llm.ModelOutputError("source role cast must cover required source owners, without invented owners: " + str(sorted(required_owners)))
     if any(not isinstance(actor, str) or actor not in {"昭昭", "灿灿", "妈妈", "爸爸"} for actor in cast.values()):
         raise llm.ModelOutputError("source role cast invalid actor")
     if len(set(cast.values())) != len(cast):
@@ -250,7 +273,11 @@ def align_seed_cast(seed: list[Any], ledger: dict[str, Any], cast: dict[str, str
         valid = isinstance(refs, list) and refs and all(type(ref) is int and ref in turns for ref in refs)
         owners = {turns[ref]["role"] for ref in refs if turns[ref]["kind"] == "speech" and turns[ref]["role"] != "unknown"} if valid else set()
         if len(owners) == 1:
-            actor = cast[next(iter(owners))]
+            owner = next(iter(owners))
+            if owner not in cast:
+                result.append(row)
+                continue
+            actor = cast[owner]
             if row.get("speaker") != actor:
                 changes.append({"row": index, "old": row.get("speaker"), "new": actor})
                 row = {**row, "speaker": actor}

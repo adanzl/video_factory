@@ -1671,7 +1671,7 @@ def build_scene_contract(
     if source_role_ledger:
         base_user += "\n【先于改编固定的原文角色账本】\n" + json.dumps(source_role_ledger, ensure_ascii=False)
         base_user += "\n同一来源role的发言不可拆给不同演员，不同来源role不可合并；成人/孩子身份及最后closing_turn_ids必须保留。noise不可扩写为回应。"
-        base_user += '\nJSON必须额外返回source_role_cast对象，key为账本中实际出现的已确认S编号，value为唯一拍摄角色名。所有已确认来源角色须各自一一对应，beat_chain按这个映射写。'
+        base_user += '\nJSON必须额外返回source_role_cast对象，key为本稿实际使用的已确认S编号，value为唯一拍摄角色名。required_source_lines和closing_turn_ids涉及的角色必须有映射；未使用的非关键旁支角色可不映射，不为凑齐原视频全体演员而额外安排出场。所有使用角色各自一一对应，beat_chain按这个映射写。'
     constraints = h3.get("generation_constraints")
     if source_feedback or isinstance(constraints, dict):
         base_user += (
@@ -1931,7 +1931,7 @@ def build_dialogue_seed(
         user += _source_transcript_context(source_transcript)
     if role_ledger:
         user += ("\n【来源发言硬绑定】每条真实来源台词增加source_refs整数列表，引用source_role_ledger.turns的id。"
-                 "同一来源role只能映射同一演员，不同来源role不能合并。成人不能转给孩子。noise不得当台词依据，literal_only只能照录。"
+                 "同一来源role只能映射同一演员，不同来源role不能合并。成人不能转给孩子。noise不得当台词依据，literal_only不得补造具体意思。"
                  "required_source_lines列出的每条原文关键发言必须有素材单元引用并保留其意思；可合并同角色连续话，不能漏掉不同事实。"
                  "最后一条真实来源台词必须落实closing_turn_ids中的原文收束，不能只在closing_intent或beat_chain里写。"
                  "只有契约明确全组witness_only的旁观孩子可作无新事实短反应并不引用原文，其余台词不可虚贴synthetic绕过。")
@@ -2518,6 +2518,9 @@ def _audit_story_fit_once(
                 "先只看dialogue_seed，独立逐条对照原文：检查起因、关键问答、揭晓及最后实际回应是否落实；"
                 "其他输出里的beat、closing_intent和契约只是计划，绝不能作为台词已生成的证据。"
                 "原文的最后否认、回应若只在计划中而不在实际种子中，core_event_supported必须false。"
+                "逐条核对source_refs引用的原话与实际intent是否语义相符，引用本身不是事实支持的豁免。"
+                "允许语义等价的说法及笑声等无新事实反应，不要求intent逐字相同；literal_only不允许把含混字串补成具体断言。"
+                "片尾包装、水印、背景音乐或祝福不应被改成角色新增的事件回应。"
                 "之后再检查结构化标题、冲突、beat、契约是否新增事件、颠倒行为归属或改变因果与结局。"
                 "特别分开核对言语行为与实际执行：来源只有要求/口头承诺时，输出只能表示提出要求/答应/准备，"
                 "不能直接描述随后做了该动作；承诺不是执行证据，契约摘要也没有豁免。"

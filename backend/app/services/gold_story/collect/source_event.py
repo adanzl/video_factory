@@ -160,9 +160,12 @@ def _review_event_once(*, transcript: str, repaired: str, plan: dict[str, Any], 
         "同一物品争执引发情绪回应、让步、安抚或继续协商仍可能是同一因果链；不能因话题转到情绪又回到物品就当两件事。"
         "单独审核outside_events中每个被排除的范围：它与候选是否确无因果和指代依赖，独立性不成立时independent=false。"
         "other_event_checks须逐个返回原范围及独立性理由，不能照抄定位员的排除结论。"
+        "另外独立寻找原文中的所有包装和杂质，不限于定位员已标记的excluded_noise。"
         "逐项核查excluded_noise；可理解的请求、回应、同意、数量、具体物品和交易过程即使不直接构成笑点，也不是噪声。"
-        "将excluded_noise明确分成两组：discardable_source_lines为确可删除的无义字串、水印、片尾包装；meaningful_source_lines为有意义、必须保留的原话。"
-        "两组须互斥并完整覆盖excluded_noise；noise_review_reason分别解释分类依据，不能把可删除行放入必须保留组。"
+        "discardable_source_lines列出原文所有确可删除的无义字串、水印、片尾包装行号，包含定位员遗漏但你独立确认的包装。"
+        "meaningful_source_lines列出excluded_noise中实为有意义、必须保留的原话行号。"
+        "两组须互斥，合计必须覆盖excluded_noise；额外discardable行号可来自原文其他位置。"
+        "noise_review_reason分别解释分类依据；可删除行不应出现在required_lines或opening/closing锚点中。"
         "不能把同事件的协商、付款或情绪反应称作噪声；确为另一完整事件也只能走独立事件排除，不能混入噪声。"
         "faithful判断候选是否引入或改写事实；event_complete判断同一事件前因后果是否覆盖。"
         "不同完整事件、明确引流和无义杂质可以省略；不得因少了别的事件或少了来源本来没有的动作而拒绝。"
@@ -190,9 +193,10 @@ def _review_event_once(*, transcript: str, repaired: str, plan: dict[str, Any], 
     excluded_noise = {row["line"] for row in plan.get("noise_lines", [])}
     llm._response_reason(review, "noise_review_reason", "source event noise review")
     if (not isinstance(discardable, list) or not isinstance(meaningful, list)
-            or any(type(i) is not int or i not in excluded_noise for i in discardable + meaningful)
+            or any(type(i) is not int or not 1 <= i <= len(lines) for i in discardable)
+            or any(type(i) is not int or i not in excluded_noise for i in meaningful)
             or set(discardable) & set(meaningful)
-            or set(discardable) | set(meaningful) != excluded_noise):
+            or not excluded_noise.issubset(set(discardable) | set(meaningful))):
         raise llm.ModelOutputError("source event review invalid noise partition")
     if needed & set(discardable):
         raise llm.ModelOutputError("source event review contradictory required vs discardable source lines: " + str(sorted(needed & set(discardable))))
@@ -221,4 +225,4 @@ def _review_event_once(*, transcript: str, repaired: str, plan: dict[str, Any], 
         details = "\n".join(str(i) + ":" + lines[i - 1] for i in missing)
         raise llm.TranscriptRepairRejected("transcript repair unfaithful: incomplete source event: " + reason
                                           + ("\n必须保留的原文：" + details if details else ""))
-    return {**review, "event_plan_version": VERSION, "omitted_event_evidence": [], "required_source_lines": required}
+    return {**review, "event_plan_version": VERSION, "omitted_event_evidence": [], "required_source_lines": sorted(needed)}
