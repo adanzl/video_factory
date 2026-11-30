@@ -851,7 +851,7 @@ def _audit_response(response, monkeypatch, *, default_age=True, **overrides):
     monkeypatch.setattr(llm_steps, "_check_audit_evidence", lambda *_a: "")
     if default_age:
         response = {"source_age_compatible": True, "mapped_roles_age_compatible": True,
-                    "core_event_supported": True, "core_event_reason": "核心事件与来源一致",
+                    "missing_source_facts": [], "unsupported_output_facts": [], "core_event_supported": True, "core_event_reason": "核心事件与来源一致",
                     "source_age_evidence": "姐弟一起整理书桌。", "mapped_age_evidence": "昭昭：擦桌子",
                     "age_reason": "姐弟整理书桌，儿童负责擦桌子符合年龄", **response}
     monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **kw: response)
@@ -899,7 +899,7 @@ def test_source_audit_schema_failure_does_not_become_source_rejection(monkeypatc
 
 def _high_fit_scores(**changes):
     return {"pass": True, "sibling_fit": 0.95, "age_fit": 0.95,
-            "core_event_supported": True, "core_event_reason": "核心事件与来源一致",
+            "missing_source_facts": [], "unsupported_output_facts": [], "core_event_supported": True, "core_event_reason": "核心事件与来源一致",
             "conflict_usable": 0.95, "mapping_fit": 0.95, "reject_reasons": [], **changes}
 
 
@@ -1242,7 +1242,7 @@ def test_independent_core_review_overrides_combined_approval(monkeypatch):
         assert '独立的改编事实审核员' in system
         assert kwargs.get('thinking_enabled') is False
         assert '四维' not in user and '原视频标题' not in user
-        return {'core_event_supported': False, 'core_event_reason': '原文只答应，契约却说已完成'}
+        return {'missing_source_facts': [], 'unsupported_output_facts': [], 'core_event_supported': False, 'core_event_reason': '原文只答应，契约却说已完成'}
     monkeypatch.setattr(llm_steps, '_chat_json', chat)
     result = llm_steps.audit_story_fit(video_title='合集标题', title='收书', story_raw='姐姐答应稍后收书。',
         conflict_core='收书', mechanism='M4', structure_type='G', speaker_map_note='',
@@ -1286,7 +1286,7 @@ def test_partially_wrong_reason_keeps_verified_veto_and_corrects_feedback(monkey
     import copy
     arguments = _evidence_review_arguments()
     original = copy.deepcopy(arguments)
-    audit = {'pass': False, 'core_event_supported': False,
+    audit = {'pass': False, 'missing_source_facts': [], 'unsupported_output_facts': [], 'core_event_supported': False,
              'reject_reasons': ['core_event_unfaithful: 指错字段但确有新增事件']}
     monkeypatch.setattr(llm_steps, '_chat_json', lambda *a: {'checks': [
         _evidence_check(verdict='partially_supported', reason='实际错误在契约，不在标题；保留该事实否决')
@@ -1300,7 +1300,7 @@ def test_partially_wrong_reason_keeps_verified_veto_and_corrects_feedback(monkey
 
 def test_evidence_review_format_retry_preserves_input_and_caps_attempts(monkeypatch):
     calls = []
-    audit = {'pass': False, 'core_event_supported': False, 'reject_reasons': ['原否决']}
+    audit = {'pass': False, 'missing_source_facts': [], 'unsupported_output_facts': [], 'core_event_supported': False, 'reject_reasons': ['原否决']}
     def review(system, user):
         calls.append(user)
         if len(calls) == 1:
@@ -1321,7 +1321,7 @@ def test_core_review_receives_original_identity_evidence_and_correction(monkeypa
             data = json.loads(user)
             assert data['transcript'] == source
             assert data['evidence_review_feedback'] == '按原身份核对'
-            return {'core_event_supported': False, 'core_event_reason': '摘要漏了父亲身份，契约不能把家长决定转给姐姐'}
+            return {'missing_source_facts': [], 'unsupported_output_facts': [], 'core_event_supported': False, 'core_event_reason': '摘要漏了父亲身份，契约不能把家长决定转给姐姐'}
         return dict(**{'pass': True}, source_age_compatible=True, mapped_roles_age_compatible=True,
             sibling_fit=.9, age_fit=.9, conflict_usable=.9, mapping_fit=.9,
             source_age_evidence_index=1, mapped_age_evidence_index=1, age_reason='儿童日常', reject_reasons=[])
@@ -1487,7 +1487,7 @@ def test_source_grounded_fidelity_remains_required_without_fit_scoring(monkeypat
                     "source_age_compatible": True, "mapped_roles_age_compatible": True,
                     "source_age_evidence": "姐弟一起整理书桌。", "mapped_age_evidence": "昭昭：擦桌子",
                     "age_reason": "儿童整理书桌符合年龄"}
-        return {"core_event_supported": supported,
+        return {"missing_source_facts": [], "unsupported_output_facts": [], "core_event_supported": supported,
                 "core_event_reason": "原文与输出事件一致" if supported else "输出新增了原文未发生的行动"}
     monkeypatch.setattr(llm_steps, "_chat_json", chat)
     result = llm_steps._audit_story_fit_once(
@@ -2072,3 +2072,39 @@ def test_frame_priority_does_not_bypass_negative_evidence_review(monkeypatch):
     result=llm_steps.reconcile_transcripts(evidence)
     assert result["source"]=="asr" and result["text"]==evidence[1]["text"]
     assert len(result["source_attempts"])==2
+
+
+@pytest.mark.parametrize("field", ["missing_source_facts", "unsupported_output_facts"])
+def test_core_issues_override_inconsistent_green_flag(monkeypatch, field):
+    result = _audit_response(_high_fit_scores(**{
+        "core_event_supported": True, "core_event_reason": "已指出实际缺陷但误报true",
+        field: ["原文的独立承诺未落实到实际种子"]}), monkeypatch)
+    assert not result["pass"]
+    assert result["core_event_supported"] is False
+    assert field in result["core_event_issues"][0]
+
+
+def test_core_issue_lists_are_required_not_assumed_empty(monkeypatch):
+    response = {**_high_fit_scores(core_event_supported=True, core_event_reason="未列核对结果"),
+        "source_age_compatible": True, "mapped_roles_age_compatible": True,
+        "source_age_evidence": "姐弟一起整理书桌。", "mapped_age_evidence": "昭昭：擦桌子",
+        "age_reason": "儿童整理书桌"}
+    response.pop("missing_source_facts", None)
+    response.pop("unsupported_output_facts", None)
+    with pytest.raises(llm_steps.ModelOutputError, match="core event invalid"):
+        _audit_response(response, monkeypatch, default_age=False,
+            scene_contract={"source_grounded": True})
+
+
+def test_rejection_evidence_uses_indices_without_model_echo(monkeypatch):
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a, **_kw: {
+        "checks": [{"claim_index": 1, "verdict": "supported", "source_index": 1,
+                    "output_index": 1, "reason": "原话只有承诺，标题却写成已经完成"}]})
+    audit = {"pass": False, "core_event_supported": False,
+             "reject_reasons": ["core_event_unfaithful: 承诺被写成已经完成"]}
+    feedback = llm_steps._check_audit_evidence_once(
+        {"story_raw": "姐姐答应稍后收书。", "title": "姐姐已经收完书"}, audit)
+    assert feedback == "" and audit["evidence_checked"] is True
+    assert audit["pass"] is False
+    assert "姐姐答应稍后收书。" in audit["core_event_reason"]
+    assert "姐姐已经收完书" in audit["core_event_reason"]

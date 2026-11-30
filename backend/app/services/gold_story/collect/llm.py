@@ -1558,6 +1558,8 @@ def extract_story_raw(
 _SOURCE_ADAPTATION_RULES = (
     "仅为拍摄安排且不改变事件机制的中性室内地点、人物姓名和儿童性别可迁移；"
     "这些舞台设定不能描述成来源已发生的新行为、动机、事实断言或结局。"
+    "来源只有对白或原声时，不得推断护杯、递物、转身另拿、走近等具体肢体动作；台词暗示物品存在不等于该动作已经发生。"
+    "种子的intent可简述有依据的言语行为，但不得用导演动作包装补入来源没有的事件。"
     "讲解者、剪辑字幕与画外评论不是现场角色发言，不能把评论编成妈妈在场说话或干预。"
     "按完整原文语义判断功能角色：缺姓名标签或speaker为未知本身不是否决理由；"
     "只有上下文唯一约束了谁问谁答、谁要求谁、谁拥有或实施，并且亲属权限未变时才能映射。"
@@ -1567,6 +1569,8 @@ _SOURCE_ADAPTATION_RULES = (
     "不得让旁观者承担源事件的提问者、所有者、实施者或结局，也不得新增经历、理由、物件或改变原问答方向。"
     "witness_only拍和source_origin=synthetic的seed只按改编边界审核，不能作为来源事实证据；"
     "若删去这些接话，来源的所有关键事实、不同问答与收束仍须完整，不得借标记漏掉真实内容。"
+    "交易或协商中的条件、对方是否同意及关键数量属于事件事实；不能只留索取条件、直接跳到后续索取物品。"
+    "允许压缩同义重复，但实际种子须保留交换条件和接受/拒绝的回应；只写在契约或拍表中不算保留。"
 )
 
 
@@ -1993,6 +1997,13 @@ def build_dialogue_seed(
     if len(seed) < SEED_MIN:
         raise ModelOutputError("H3b dialogue_seed too short")
     mom_max = max(0, int(contract.get("mom_lines_max") or 0))
+    if role_ledger:
+        from .source_roles import verified_parent_budget
+        budget = verified_parent_budget(seed, role_ledger, contract.get("source_role_cast"), "妈妈")
+        if budget and budget["material_rows"] > mom_max:
+            contract["source_parent_budget"] = {**budget, "previous_max": mom_max}
+            mom_max = budget["material_rows"]
+            contract["mom_lines_max"] = mom_max
     if sum(isinstance(r, dict) and r.get("speaker") == "妈妈" for r in seed) > mom_max:
         # 静默裁掉最后几句会丢失收束，且让后续填词永远无法忠实覆盖契约。
         protected_tail = seed[-1]
@@ -2011,7 +2022,7 @@ def build_dialogue_seed(
             raise ContractBudgetReplanRequired("H3b 家长台词超额且无法保留完整收束，须重建契约预算")
         revised, conflicts = filter_fact_bound_rows(revised, facts)
         if conflicts:
-            raise ModelOutputError("H3b 家长额度返修改变了素材事实角色")
+            raise ContractBudgetReplanRequired("H3b 家长额度返修改变了素材事实角色，须按原文重建契约预算")
         seed = revised
     # 单孩+家长稿：补齐同侧第二孩，免得模型自编第二个孩子的立场。
     # 例外：N 类家长当追问方时契约为两人手（家长×单孩），此时补第二孩会与契约
@@ -2510,16 +2521,23 @@ def _audit_story_fit_once(
     reasons = [] if age_only else [reason.strip() for reason in raw_reasons if reason.strip()]
     core_supported = None
     core_reason = ""
+    core_issues: list[str] = []
     # 来源约束稿不能因关闭适配度评分而跳过事实保真。
     if not age_only or contract.get("source_grounded") is True:
         core_data = data
-        if source_age and mapped_age:
+        independent_core = source_age and mapped_age
+        if independent_core:
             # 核心事实单独审核，不让年龄适配与四维评分稀释来源要求。
             core_data = _chat_json(
                 "你是独立的改编事实审核员，只检查正文与结构化输出的事件事实及状态，不评分年龄或喜剧效果。"
                 "先只看dialogue_seed，独立逐条对照原文：检查起因、关键问答、揭晓及最后实际回应是否落实；"
                 "其他输出里的beat、closing_intent和契约只是计划，绝不能作为台词已生成的证据。"
+                "这里的计划仅说明不能证明正文已生成，不是事实保真豁免：标题、冲突、beat和契约中的具体事件也必须有来源依据。"
+                "若上游把口头答应写成已付款、已交付，或补入原声未证实的肢体动作，即使种子没有写，也必须false并明确指出上游需重建。"
                 "原文的最后否认、回应若只在计划中而不在实际种子中，core_event_supported必须false。"
+                "完整性与无新增是两项独立要求：遗漏关键事实即不完整，不能以种子没有声称该事实已发生为理由放行。"
+                "交易和协商须核对条件、接受或拒绝及关键数量；若只保留索取条件而删去对方答应或拒绝，必须false。"
+                "即使契约和beat保留了该回应，实际种子未落实仍须false；同义重复可压缩，独立承诺不可省略。"
                 "逐条核对source_refs引用的原话与实际intent是否语义相符，引用本身不是事实支持的豁免。"
                 "允许语义等价的说法及笑声等无新事实反应，不要求intent逐字相同；literal_only不允许把含混字串补成具体断言。"
                 "片尾包装、水印、背景音乐或祝福不应被改成角色新增的事件回应。"
@@ -2533,7 +2551,9 @@ def _audit_story_fit_once(
                 "儿童姓名/性别可映射成昭昭/灿灿，相关自称与亲属称谓须一致，不能只因原儿童性别不同就否决；"
                 "允许的是角色表面属性，问答方向、行为归属、亲属权限和结局仍必须保留。"
                 + (_SOURCE_ADAPTATION_RULES if contract.get("source_grounded") is True else "")
-                + '只输出JSON：{"core_event_supported":true或false,"core_event_reason":"具体逐项证据，失败时列出需重建之处"}。',
+                + '先列出所有缺失关键事实missing_source_facts和无依据输出unsupported_output_facts，每项写具体原话/输出位置和差异。'
+                '两组无问题才为空数组；任一非空时core_event_supported必须false，不得在理由中指出遗漏却给true。'
+                '只输出JSON：{"missing_source_facts":[],"unsupported_output_facts":[],"core_event_supported":true或false,"core_event_reason":"具体逐项证据，失败时列出需重建之处"}。',
                 json.dumps({"story_raw": story_raw, "transcript": transcript, "title": title, "conflict_core": conflict_core,
                             "beat": beat, "scene_contract": contract, "dialogue_seed": dialogue_seed,
                             "evidence_review_feedback": evidence_feedback}, ensure_ascii=False),
@@ -2541,6 +2561,15 @@ def _audit_story_fit_once(
             )
         core_supported = _response_bool(core_data, "core_event_supported", "H4a core event")
         core_reason = _response_reason(core_data, "core_event_reason", "H4a core event")
+        if independent_core:
+            for key in ("missing_source_facts", "unsupported_output_facts"):
+                findings = core_data.get(key)
+                if not isinstance(findings, list) or any(not isinstance(item, str) or not item.strip() for item in findings):
+                    raise ModelOutputError("LLM H4a core event invalid " + key)
+                core_issues.extend(key + ": " + item.strip() for item in findings)
+            if core_issues:
+                core_supported = False
+                core_reason += "；" + "；".join(core_issues)
         if not core_supported:
             reasons.append("core_event_unfaithful: " + core_reason)
     if not source_age:
@@ -2567,6 +2596,7 @@ def _audit_story_fit_once(
         "pass": passed,
         "core_event_supported": core_supported,
         "core_event_reason": core_reason,
+        "core_event_issues": core_issues,
         "age_audit_version": "role_age_v1",
         "source_age_compatible": source_age,
         "mapped_roles_age_compatible": mapped_age,
@@ -2632,13 +2662,11 @@ def _check_audit_evidence_once(arguments: dict[str, Any], audit: dict[str, Any],
         "区分‘来源里没有这个事件’与‘输出里没有这个角色’：输出存在角色不能反驳来源没有该事件。"
         "若理由指出的问题确实存在但部分引用位置/表述不准，用partially_supported，必须指出实际错误的输出索引，reason只写证据支持的问题；"
         "若找不到实质问题、只是错认speaker或误读原文，用contradicted。不得把单纯改名当作新角色新事件。"
-        "每条claim恰好返回一项，引用最相关的原文和输出索引（从1开始）；source_quote必须是所引原文的连续原句，"
+        "每条claim恰好返回一项，只返回最相关的原文和输出索引（从1开始），原句和说话人由代码按索引回填，不重复抄写。"
         "即使不同claim内容重复也不能合并，checks数量必须等于claims数量。"
         "一个claim含多个子问题时仍只返回一项check，选择最关键的证据并在reason内合并说明，不能拆成相同claim_index的多项。"
-        "output_quote须逐字复制输出text全文，output_speaker须逐字复制对应speaker（可为空）。"
         '只输出JSON：{"checks":[{"claim_index":1,"verdict":"supported|partially_supported|contradicted|unresolved",'
-        '"source_index":1,"source_quote":"原文片段","output_index":1,"output_speaker":"原输出speaker",'
-        '"output_quote":"原输出text","reason":"说明具体吻合或矛盾，不推测"}]}。', prompt,
+        '"source_index":1,"output_index":1,"reason":"说明具体吻合或矛盾，不推测"}]}。', prompt,
     )
     checks = review.get("checks")
     if not isinstance(checks, list) or len(checks) != len(claims):
@@ -2661,9 +2689,10 @@ def _check_audit_evidence_once(arguments: dict[str, Any], audit: dict[str, Any],
             raise ModelOutputError("H4a evidence review duplicate claim")
         seen.add(ci)
         output = outputs[oi - 1]
-        quote = check.get("source_quote")
+        quote = check.get("source_quote", source_lines[si - 1])
         if (not isinstance(quote, str) or not quote.strip() or quote not in source_lines[si - 1]
-                or check.get("output_speaker") != output["speaker"] or check.get("output_quote") != output["text"]):
+                or check.get("output_speaker", output["speaker"]) != output["speaker"]
+                or check.get("output_quote", output["text"]) != output["text"]):
             raise ModelOutputError("H4a evidence review quote mismatch")
         reason = _response_reason(check, "reason", "evidence review")
         verdict = check.get("verdict")

@@ -223,3 +223,43 @@ def test_omitted_optional_literal_flag_is_not_a_source_content_failure():
           "line_groups":[{"role":"S1","kind":"speech","lines":[1]}],"quote_turns":[],"reason":"原声可确认"}
     result=roles._validate_ledger(data,{1:"不是我"},{"source_hash":"source","closing_line":1})
     assert result["turns"][0]["quote"]=="不是我" and result["turns"][0]["literal_only"] is False
+
+
+def audio_parent_source():
+    source=ledger();source["roles"]["S2"]["kind"]="parent"
+    source["original_audio"]={"version":"original_audio_roles_v1","audio_sha256":"a"*64,
+                              "usage":{"prompt_tokens_details":{"audio_tokens":12}}}
+    rows=seed()
+    for row in rows:
+        if row["speaker"]=="灿灿":row["speaker"]="妈妈"
+    return source,rows,{"S1":"昭昭","S2":"妈妈"}
+
+
+def test_parent_budget_requires_distinct_actual_audio_material():
+    source,rows,cast=audio_parent_source()
+    assert roles.verified_parent_budget(rows,source,cast,"妈妈")["material_rows"]==3
+    rows.append(dict(rows[1]))
+    assert roles.verified_parent_budget(rows,source,cast,"妈妈") is None
+
+
+def test_guessed_or_wrongly_assigned_parent_material_cannot_raise_budget():
+    source,rows,cast=audio_parent_source();source.pop("original_audio")
+    assert roles.verified_parent_budget(rows,source,cast,"妈妈") is None
+    source,rows,cast=audio_parent_source();rows[1]["source_refs"]=[1]
+    assert roles.verified_parent_budget(rows,source,cast,"妈妈") is None
+
+
+def test_verified_parent_material_keeps_original_seed_without_budget_rewrite(monkeypatch):
+    source,rows,cast=audio_parent_source()
+    rows.append({"speaker":"灿灿","intent":"听明白了","source_origin":"synthetic"})
+    contract={"source_grounded":True,"source_role_ledger":source,"source_role_cast":cast,"mom_lines_max":1,
+              "characters":["昭昭","灿灿","妈妈"],"beat_chain":[{"speaker":"灿灿","witness_only":True}],"location":"客厅"}
+    calls=[]
+    def chat(*_a):
+        calls.append(1)
+        return {"dialogue_seed":rows,"dialogue_confidence":.9}
+    monkeypatch.setattr(llm,"_chat_json",chat)
+    result=llm.build_dialogue_seed(story_raw="书的借用与损坏问答",h3={},scene_contract=contract)
+    assert len(calls)==1 and contract["mom_lines_max"]==3
+    assert result["dialogue_seed"][1]["intent"]=="我拿了。"
+    assert contract["source_parent_budget"]["source_refs"]==[2,4,6]

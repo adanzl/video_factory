@@ -25,17 +25,19 @@ def select_event(*, transcript: str, feedback: str = "") -> dict[str, Any]:
     data = llm._h0c_chat_json(
         "你是原始转写事件定位员。只返回原文行号，不改写正文，不分配未知说话人。"
         "先区分完整事件，再选择含有明确问题或起因、关键回应及实际收束的一件事。"
-        "同一对象或同一争议的追问、揭穿、改口、身份揭晓和最终回应属于同一事件，必须包含。"
+        "当前问题尚未解决时，继续追问、揭穿、改口、身份揭晓和最终回应属于同一事件，必须包含。"
         "不能在找到物品、拿出照片、念出分数、表达想哭等中间状态截断，若后面有同事件解释或揭晓必须保留。"
         "短问答已有具体回答即可收束，不要求新增升级、动作或他人再回应。"
         "补回前因不等于把片尾包装也当结局；未被人物实际讨论的祝福、歌词、水印和引流不得冒充角色发言或收束。"
         "选段开头须覆盖触发这次回应的问题；开场预告与后文重复时按实际事件顺序选择。"
         "优先选择已有完整冲突与反转的事件，不因事件后半段更短或更易理解就丢掉关键前因。"
         "只可把确无事件含义的水印、广告、孤立乱码列入noise_lines；真实人物、否定、数量、问答和结果不可删除。"
-        "other_events仅列与所选事件无因果或指代依赖的其它完整事件范围，并引用原文说明独立性。"
+        "other_events列出其它完整事件范围，并说明所选事件为何可以自足。前后场主题相关或有历史因果，不等于必须合并。"
+        "若后场已在原话中完整重新交代必要前因，并有自己的问题、回应及收束，可独立选后场；不能依赖被排除段中尚未交代的事实。"
         "未被标明为噪声或其它完整事件的范围外原文仍会保留，不得默默截去前因或揭晓。"
         "不清楚的关键事实不能靠猜；无法确认完整事件时has_complete_event=false，recognition_uncertain说明是否因识别含混。"
-        "opening_line是实际起因/问题，closing_line是最后实际回应/揭晓；required_lines包含所有不同关键事实的行号。"
+        "opening_line是实际起因/问题，closing_line是最后实际回应/揭晓；required_lines只标本事件不可缺的关键事实，不是所有有意义句子的清单。"
+        "寒暄、与主线无关的词语解释和同义重复追问可不列为必保行，但不得把它们改称噪声删除；交换条件、接受或拒绝条件的回应、关键数量、否定、揭晓及最后回应仍必须保留。"
         "start_line到end_line须连续包含这些行，不得跨场景拼接。confidence为识别与事件定位可信度，不是幽默评分。"
         '只输出JSON：{"has_complete_event":true或false,"recognition_uncertain":true或false,'
         '"start_line":1,"end_line":5,"opening_line":1,"closing_line":5,"required_lines":[1,3,5],'
@@ -104,7 +106,13 @@ def select_event(*, transcript: str, feedback: str = "") -> dict[str, Any]:
     if unexplained:
         first, last = min(first, min(unexplained)), max(last, max(unexplained))
     if any(first <= i <= last for i in other_lines):
-        raise llm.ModelOutputError("source event unexplained context crosses declared other event")
+        outside = [i for i in unexplained if not proposed_range[0] <= i <= proposed_range[1]]
+        details = [{"line": i, "text": lines[i - 1][:100]} for i in outside[:20]]
+        raise llm.ModelOutputError(
+            "source event unexplained context crosses declared other event; "
+            "unclassified_source_lines=" + json.dumps(details, ensure_ascii=False)
+            + "; classify these original lines explicitly without silently deleting meaningful context"
+        )
     source_type = data.get("source_type")
     if source_type not in {"field", "tutorial", "mixed"}:
         raise llm.ModelOutputError("source event invalid source type")
@@ -154,11 +162,16 @@ def _review_event_once(*, transcript: str, repaired: str, plan: dict[str, Any], 
     review = llm._chat_json(
         "你是独立的原事件覆盖审核员。原文是唯一事实依据，候选只须保留其中一个完整事件。"
         "先从原文辨认候选所属事件，再独立定位该事件起因、关键回应、身份/原因揭晓和最后实际回应的原文行号。"
-        "同一对象、争议或目的的后续揭穿和解释不可当成另一场景；不因候选通顺就认可其边界。"
+        "候选当前问题尚未解决时，完成它的后续揭穿和解释不可当成另一场景；不因候选通顺就认可其边界。"
         "候选若只保留找到、看到、哭、要饮料等中间状态，而漏掉原文已有的解释或揭晓，必须event_complete=false。"
+        "必要前因指缺少后便无法理解当前问题及回答的事实，不是所有相关背景、伏笔、动机补充或后续影响。"
+        "当前问题已经回答并实际收束，另场再发起新的问题，可分别成事；不能只因共用对象或存在因果关系就强制合并。"
+        "例如已完整询问并揭晓考试成绩，后场另问某人为何躲房间，可是另一事件；但照片只说找到了而尚未揭晓照片里是谁，仍不能截断。"
         "opening_line和closing_line按完整原文独立判断，不能照抄候选边界；required_lines列出所有不可遗漏的关键发言。"
+        "交换条件、对方接受或拒绝的回应以及关键数量均是必保事实；不是只保留要求而省略是否答应。"
         "同一物品争执引发情绪回应、让步、安抚或继续协商仍可能是同一因果链；不能因话题转到情绪又回到物品就当两件事。"
-        "单独审核outside_events中每个被排除的范围：它与候选是否确无因果和指代依赖，独立性不成立时independent=false。"
+        "单独审核outside_events中每个被排除范围：候选能否只凭自身原话理解起因、关键回应、揭晓及收束。"
+        "相关前后场若候选已完整复述所需前因，可自足；未在候选交代的必要事实仍只在被排除段时independent=false。"
         "other_event_checks须逐个返回原范围及独立性理由，不能照抄定位员的排除结论。"
         "另外独立寻找原文中的所有包装和杂质，不限于定位员已标记的excluded_noise。"
         "逐项核查excluded_noise；可理解的请求、回应、同意、数量、具体物品和交易过程即使不直接构成笑点，也不是噪声。"
@@ -197,7 +210,12 @@ def _review_event_once(*, transcript: str, repaired: str, plan: dict[str, Any], 
             or any(type(i) is not int or i not in excluded_noise for i in meaningful)
             or set(discardable) & set(meaningful)
             or not excluded_noise.issubset(set(discardable) | set(meaningful))):
-        raise llm.ModelOutputError("source event review invalid noise partition")
+        details = {"excluded_noise": sorted(excluded_noise), "discardable_source_lines": discardable,
+                   "meaningful_source_lines": meaningful}
+        raise llm.ModelOutputError("source event review invalid noise partition; "
+                                  + json.dumps(details, ensure_ascii=False)
+                                  + "; meaningful_source_lines must classify only excluded_noise; "
+                                  "both arrays must be disjoint and cover every excluded_noise index")
     if needed & set(discardable):
         raise llm.ModelOutputError("source event review contradictory required vs discardable source lines: " + str(sorted(needed & set(discardable))))
     needed.update(meaningful)

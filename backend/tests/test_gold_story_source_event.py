@@ -156,3 +156,16 @@ def test_independent_global_noise_pruning_keeps_exact_meaningful_original(monkey
     assert repaired["scene_line_indices"]==[1,2,3,4,5]
     assert repaired["event_plan"]["noise_lines"][-1]["line"]==6
     assert audit["independently_removed_noise_lines"]==[6]
+
+
+def test_missing_outside_classification_feedback_quotes_original_gap(monkeypatch):
+    source = "孤立字串\n另一个问题\n另一件事结束\n这件事的问题\n这件事的回答"
+    monkeypatch.setattr(llm, "_h0c_chat_json", lambda *_a: plan_response(
+        start_line=4, end_line=5, opening_line=4, closing_line=5,
+        required_lines=[4, 5], noise_lines=[],
+        other_events=[{"start_line": 2, "end_line": 3, "reason": "另一完整问答"}]))
+    with pytest.raises(llm.ModelOutputError) as error:
+        source_event.select_event(transcript=source)
+    assert '"line": 1' in str(error.value)
+    assert "孤立字串" in str(error.value)
+    assert "classify these original lines explicitly" in str(error.value)

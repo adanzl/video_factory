@@ -289,3 +289,35 @@ def align_seed_cast(seed: list[Any], ledger: dict[str, Any], cast: dict[str, str
                     row.pop("addressee", None)
         result.append(row)
     return result, changes
+
+
+def verified_parent_budget(seed: list[Any], ledger: Any, cast: Any, speaker: str) -> dict[str, Any] | None:
+    """仅按原声确认、互不重复且归属正确的素材单元补齐预算。"""
+    if not isinstance(ledger, dict) or not isinstance(cast, dict):
+        return None
+    audio = ledger.get("original_audio") or {}
+    usage = audio.get("usage") or {}
+    if (audio.get("version") != "original_audio_roles_v1"
+            or not re.fullmatch(r"[0-9a-f]{64}", str(audio.get("audio_sha256") or ""))
+            or (usage.get("prompt_tokens_details") or {}).get("audio_tokens", 0) <= 0):
+        return None
+    turns = {row["id"]: row for row in ledger.get("turns", [])}
+    roles = ledger.get("roles") or {}
+    owned = [row for row in seed if isinstance(row, dict) and row.get("speaker") == speaker]
+    seen: set[int] = set()
+    for row in owned:
+        refs = row.get("source_refs")
+        if (row.get("source_origin") == "synthetic" or not isinstance(refs, list) or not refs
+                or any(type(ref) is not int or ref not in turns for ref in refs) or set(refs) & seen):
+            return None
+        for ref in refs:
+            turn = turns[ref]
+            owner = turn.get("role")
+            if (turn.get("kind") != "speech" or cast.get(owner) != speaker
+                    or (roles.get(owner) or {}).get("kind") != "parent"):
+                return None
+        seen.update(refs)
+    if not owned:
+        return None
+    return {"source": "verified_original_audio_units", "speaker": speaker,
+            "material_rows": len(owned), "source_refs": sorted(seen), "audio_sha256": audio["audio_sha256"]}
