@@ -187,6 +187,25 @@ def _verified_stage_key(stage: str, config: Config, *inputs: Any) -> str:
     return hashlib.sha256(body.encode()).hexdigest()
 
 
+def _checkpoint_call(records: list[dict[str, Any]], stage: str, function, *args, **kwargs):
+    """保留已产出的真实阶段结果，后续失败不抹掉审核证据。"""
+    record: dict[str, Any] = {"stage": stage, "state": "running"}
+    records.append(record)
+    started = time.monotonic()
+    try:
+        result = function(*args, **kwargs)
+        record.update(state="done", result=copy.deepcopy(result))
+        return result
+    except Exception as exc:
+        record.update(state="error", error=str(exc), error_type=type(exc).__name__)
+        seed = getattr(exc, "seed", None)
+        if seed is not None:
+            record["rejected_dialogue_seed"] = copy.deepcopy(seed)
+        raise
+    finally:
+        record["elapsed_sec"] = round(time.monotonic() - started, 3)
+
+
 def _repair_transcript_with_audit(*, title: str, transcript: str, description: str,
                                   feedback: str) -> tuple[dict[str, Any], dict[str, Any]]:
     """语义返修仅重做整理，已完成的下载、识别和来源裁决不重复。"""
@@ -395,6 +414,7 @@ def process_candidate(
         "transcript_scene_evidence": None,
         "transcript_resolution": None,
         "transcript_resolution_repair_audit": None,
+        "collection_stage_records": [],
         "source_clip": (tx or {}).get("source_clip"),
     }
     cross_check = (tx or {}).get("cross_check")
@@ -627,17 +647,21 @@ def process_candidate(
             if cached_roles and cached_roles["key"] == role_key:
                 role_ledger = copy.deepcopy(cached_roles["value"])
             else:
-                role_ledger = build_ledger(h0c_meta["transcript_repair_lines"], event_plan)
+                role_ledger = _checkpoint_call(
+                    h0c_meta["collection_stage_records"], "source_roles", build_ledger,
+                    h0c_meta["transcript_repair_lines"], event_plan)
                 stage_cache["source_roles"] = {"key": role_key, "value": copy.deepcopy(role_ledger)}
         def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False, roles_replanned: bool = False, previous_structure: dict[str, Any] | None = None):
-            h3 = copy.deepcopy(previous_structure) if previous_structure is not None else llm_steps.structurize_story(
+            h3 = copy.deepcopy(previous_structure) if previous_structure is not None else _checkpoint_call(
+                h0c_meta["collection_stage_records"], "H3", llm_steps.structurize_story,
                 title=candidate.title,
                 story_raw=h2["story_raw"],
                 source_feedback=source_feedback,
                 source_transcript=transcript_for_h2,
                 source_role_ledger=role_ledger,
             )
-            h3a = llm_steps.build_scene_contract(
+            h3a = _checkpoint_call(
+                h0c_meta["collection_stage_records"], "H3a", llm_steps.build_scene_contract,
                 story_raw=h2["story_raw"],
                 h3=h3,
                 source_type=source_type,
@@ -660,7 +684,8 @@ def process_candidate(
                 h3a = dict(h3a)
                 h3a["story_type"] = str(h3.get("structure_type") or h3a.get("story_type"))
             try:
-                h3b = llm_steps.build_dialogue_seed(
+                h3b = _checkpoint_call(
+                    h0c_meta["collection_stage_records"], "H3b", llm_steps.build_dialogue_seed,
                     story_raw=h2["story_raw"],
                     h3=h3,
                     scene_contract=h3a,
@@ -707,7 +732,8 @@ def process_candidate(
         return {**base, **h0c_meta, **_execution_failure(exc, "LLM")}
 
     try:
-        audit = gs_review.audit_story(
+        audit = _checkpoint_call(
+            h0c_meta["collection_stage_records"], "H4a", gs_review.audit_story,
             title=str(h3.get("title") or candidate.title),
             video_title=candidate.title,
             story_raw=story_raw_text,
@@ -733,7 +759,8 @@ def process_candidate(
                 feedback += "\n来源证据：" + str(core_review.get("source_age_evidence") or "")
             feedback += "\n" + core_feedback
             h3, h3a, h3b = build_mapping(feedback)
-            audit = gs_review.audit_story(
+            audit = _checkpoint_call(
+                h0c_meta["collection_stage_records"], "H4a", gs_review.audit_story,
                 title=str(h3.get("title") or candidate.title),
                 video_title=candidate.title,
                 story_raw=story_raw_text,
