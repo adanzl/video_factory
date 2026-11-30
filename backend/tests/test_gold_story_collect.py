@@ -2039,8 +2039,11 @@ def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tm
     candidate = VideoCandidate(source="bili", source_id=sid, url="", title="姐弟买奶茶", description="", view_count=200000, reply_count=100, keyword="姐弟")
     monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *_a: None)
     monkeypatch.setattr(ocr, "ocr_models_ready", lambda *_a, **_k: mode != "models_missing")
-    if mode == "reconciled_dual":
-        monkeypatch.setattr(p.llm_steps, "reconcile_transcripts", lambda *_a, **_k: {"status": "resolved", "text": "含混语音"})
+    if mode in {"reconciled_dual", "dual_already", "cached_ocr"}:
+        def existing_evidence(*_a, **_k):
+            return {"status": "resolved", "source": "ocr" if mode == "cached_ocr" else "asr",
+                    "text": "完整字幕" if mode == "cached_ocr" else "含混语音"}
+        monkeypatch.setattr(p.llm_steps, "reconcile_transcripts", existing_evidence)
     transcribed = []
     def transcribe(*_a, **kwargs):
         transcribed.append(kwargs)
@@ -2075,7 +2078,7 @@ def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tm
     monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
     result = p.process_candidate(candidate, config=cfg, existing_row={"id": 1, "payload": {}}, overwrite_existing=True, skip_transcript=mode == "skip_transcript")
     recovery = mode in {"recovered", "still_uncertain", "uncertain_scene", "cached_ocr"}
-    assert len(transcribed) == int(recovery)
+    assert len(transcribed) == int(recovery and mode != "cached_ocr")
     assert len(repaired) == (2 if recovery else 1)
     assert cfg.gold_story_transcript_cross_check == (mode == "dual_already")
     assert result["action"] == ("error" if mode == "protocol_error" else "reject")
@@ -2539,7 +2542,8 @@ def test_semantic_source_failure_is_local_rejection_without_upstream_retry(tmp_p
 
 
 @pytest.mark.parametrize("mode", ["recover", "same", "unresolved", "protocol"])
-def test_h0c_reselects_existing_source_once_without_new_ocr(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize("lexical_pass", [False, True])
+def test_h0c_reselects_existing_source_once_without_new_ocr(tmp_path, monkeypatch, mode, lexical_pass):
     from app.config import Config
     from app.services.gold_story.collect import pipeline as p
     from app.services.gold_story.collect.search import VideoCandidate
@@ -2548,7 +2552,7 @@ def test_h0c_reselects_existing_source_once_without_new_ocr(tmp_path, monkeypatc
     cfg.gold_story_transcript_cross_check=True
     sid="BV1RESELECT1";path=tmp_path/(sid+".txt");path.write_text("含混语音")
     evidence=[{"source":"asr","text":"含混语音"},{"source":"ocr","text":"完整问答"}]
-    metadata={"cross_check":{"available":True,"passed":False},"transcript_candidates":evidence,"transcript_backend":"asr"}
+    metadata={"cross_check":{"available":True,"passed":lexical_pass},"transcript_candidates":evidence,"transcript_backend":"asr"}
     monkeypatch.setattr(tx,"read_transcript_metadata",lambda *a:metadata)
     monkeypatch.setattr(p,"automatic_candidate_reject_reason",lambda *a:None)
     monkeypatch.setattr(p,"transcribe_bilibili",lambda *a,**k:pytest.fail("不得重跑转写"))

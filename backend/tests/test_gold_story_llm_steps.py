@@ -1124,7 +1124,7 @@ def test_complete_scene_cannot_admit_vague_without_marker(monkeypatch, text):
     assert text in str(exc.value)
 
 
-@pytest.mark.parametrize("old_version", ["whole_source_v1", "whole_source_v2", "whole_source_v3"])
+@pytest.mark.parametrize("old_version", ["whole_source_v1", "whole_source_v2", "whole_source_v3", "whole_source_v4"])
 def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch, old_version):
     import hashlib
     import json
@@ -1140,7 +1140,7 @@ def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch, old_version):
     monkeypatch.setattr(llm_steps, '_chat_json', chat)
     result = llm_steps.reconcile_transcripts(evidence, previous=old)
     assert len(calls) == 2 and result['status'] == 'resolved'
-    assert result['version'] == 'whole_source_v4' and result['text'] == evidence[0]['text']
+    assert result['version'] == 'whole_source_v5' and result['text'] == evidence[0]['text']
 
 
 @pytest.mark.parametrize('end,next_start,duration,expected', [(20,20.4,800,20.4),(20,25,800,21),(20,19,800,20),(120,125,800,120),(20,None,20.2,20.2)])

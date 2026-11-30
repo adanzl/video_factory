@@ -875,8 +875,8 @@ def reconcile_transcripts(
                          "segments": row.get("segments") or [],
                          "avg_confidence": row.get("avg_confidence"), "engine": row.get("engine")})
     raw = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
-    signature = hashlib.sha256(("whole_source_v4\n" + raw).encode()).hexdigest()
-    base = {"version": "whole_source_v4", "evidence_hash": signature}
+    signature = hashlib.sha256(("whole_source_v5\n" + raw).encode()).hexdigest()
+    base = {"version": "whole_source_v5", "evidence_hash": signature}
     # 分段字段名只写一次，保留全文、每段原文、时序和置信度；不截断证据。
     # 缓存仍按原始证据计算，序列化压缩不改变来源身份。
     compact_evidence = []
