@@ -1,0 +1,198 @@
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from app.services.gold_story.collect import source_record as source
+from app.services.gold_story.collect import source_roles
+from app.services.gold_story.collect.llm import ModelOutputError, ModelOutputTruncated, SourceRejected
+
+
+def sample():
+    return {"has_complete_event": True, "confidence": .9, "source_type": "field",
+        "source_story": "这是模型概述，不能覆盖固定事实", "reason": "原片含完整事件", "critical_uncertainties": [],
+        "actors": [{"id":"S1","kind":"parent","label":"母亲"},{"id":"S2","kind":"child","label":"孩子"}],
+        "facts": [{"actor_ids":["S1","S2"],"text":"S2读出S1的16分。","kind":"spoken","required":True,"evidence_time_sec":2},
+                  {"actor_ids":["S1"],"text":"S1确认16分后躲进房间。","kind":"observed","required":True,"evidence_time_sec":4}],
+        "closing_fact_indices":[2]}
+
+
+def record():
+    return {"version":source.VERSION,"model":source.source_media.MODEL,"input_video_sha256":"a"*64,
+            "event_window":None,"source":sample(),"evidence":{"receipt_path":"actual-http-receipt"},"record_hash":"fixed"}
+
+
+@pytest.fixture
+def transport(tmp_path, monkeypatch):
+    media={"prepared_path":str(tmp_path/"source.mp4"),"prepared_duration_sec":10,"original_sha256":"a"*64}
+    monkeypatch.setattr(source.source_media,"prepare",lambda _d:media)
+    calls=[]
+    def chat(*a,**k):
+        calls.append((a,k));return {**sample(),"_source_video_evidence":{"receipt_path":"actual-http-receipt"}}
+    monkeypatch.setattr(source.source_media,"chat_json",chat)
+    return media,calls
+
+
+def test_source_cache_reuses_one_real_consumption_and_force_is_explicit(transport):
+    media,calls=transport;descriptor={"source_id":"original"}
+    first=source.get_record(descriptor)
+    assert first==source.get_record(descriptor) and len(calls)==1
+    assert first["evidence"]["receipt_path"]=="actual-http-receipt"
+    source.get_record(descriptor,force=True)
+    assert len(calls)==2
+
+
+def test_cache_identity_does_not_accept_mutated_fact_or_wrong_video(transport):
+    media,_=transport;source.get_record({})
+    path=Path(media["prepared_path"]).parent/(source.VERSION+".json")
+    data=json.loads(path.read_text());data["source"]["facts"][0]["text"]="孩子16分";path.write_text(json.dumps(data))
+    with pytest.raises(ModelOutputError,match="identity"):source.get_record({})
+
+
+@pytest.mark.parametrize("mutation",[
+    lambda d:d.pop("critical_uncertainties"),lambda d:d.update(confidence=True),
+    lambda d:d["actors"].append(copy.deepcopy(d["actors"][0])),
+    lambda d:d["facts"][0].update(actor_ids=["S9"]),lambda d:d["facts"][0].update(evidence_time_sec=99),
+    lambda d:d.update(closing_fact_indices=[]),lambda d:d["facts"][0].update(required="true"),
+])
+def test_source_protocol_requires_real_identity_and_explicit_fields(mutation):
+    data=sample();mutation(data)
+    with pytest.raises(ModelOutputError):source.validate(data,10)
+
+
+def test_protocol_repair_is_local_once_without_changing_source(transport,monkeypatch):
+    _,calls=transport
+    def chat(*a,**kw):
+        calls.append((a,kw));return {**(sample() if len(calls)>1 else {}),"_source_video_evidence":{}}
+    monkeypatch.setattr(source.source_media,"chat_json",chat)
+    source.get_record({"source_id":"unchanged"})
+    assert len(calls)==2 and all(call[1]["descriptor"]["source_id"]=="unchanged" for call in calls)
+    assert "协议校验失败" in calls[1][0][1]
+
+
+@pytest.mark.parametrize("error",[ModelOutputTruncated("cut"),TimeoutError("network")])
+def test_network_and_truncation_do_not_trigger_format_replay(transport,monkeypatch,error):
+    _,calls=transport
+    def chat(*a,**k):calls.append(1);raise error
+    monkeypatch.setattr(source.source_media,"chat_json",chat)
+    with pytest.raises(type(error)):source.get_record({})
+    assert len(calls)==1
+
+
+@pytest.mark.parametrize("field,value",[("has_complete_event",False),("confidence",.1),("critical_uncertainties",["归属不清"])])
+def test_unusable_source_is_content_rejection_and_preserves_reason(field,value):
+    data=record();data["source"][field]=value
+    with pytest.raises(SourceRejected):source.require_usable(data)
+
+
+def test_fact_compiler_preserves_owner_without_forcing_reporter_and_does_not_use_summary():
+    data=record();ledger=source.compile_ledger(data)
+    assert ledger["required_source_actor_ids"]==["S1","S2"]
+    assert ledger["required_source_lines"]==[1,2] and ledger["closing_turn_ids"]==[2]
+    assert ledger["turns"][0]["role"]=="unknown" and ledger["turns"][0]["fact_actor_ids"]==["S1","S2"]
+    assert "16分" in source.story_text(data) and "模型概述" not in source.format_source(data)
+    cast=source_roles.validate_cast({"S1":"妈妈","S2":"昭昭"},ledger)
+    seed=[{"speaker":"昭昭","intent":"妈妈你16分","source_refs":[1]},
+          {"speaker":"妈妈","intent":"我躲进房间","source_refs":[2]}]
+    assert source_roles.binding_errors(seed,ledger,{"source_role_cast":cast})==[]
+    with pytest.raises(ModelOutputError):source_roles.validate_cast({"S1":"昭昭","S2":"妈妈"},ledger)
+    with pytest.raises(ModelOutputError):source_roles.validate_cast({"S1":"妈妈"},ledger)
+
+
+def test_reviewed_correction_is_shared_and_retains_original_proposal(transport):
+    media,calls=transport;media["original_file_duration_sec"]=5
+    original=source.get_record({});corrected=copy.deepcopy(original["source"])
+    corrected["facts"][0]["text"]="孩子读出母亲的16分，成绩不属于孩子。"
+    reviewed=source.save_reviewed({},original,corrected,
+        observations=[{"original_time_sec":2,"observation":"母亲持成绩单说我得十六分"}])
+    assert source.get_record({})==reviewed and len(calls)==1
+    assert reviewed["review"]["base_record_hash"]==original["record_hash"]
+    proposal=json.loads((Path(media["prepared_path"]).parent/(source.VERSION+".json")).read_text())
+    assert proposal==original
+    with pytest.raises(ValueError):source.save_reviewed({},original,corrected,observations=[])
+
+
+@pytest.mark.parametrize("error,action,kind",[
+    (SourceRejected("critical source uncertainty"),"reject",None),
+    (ModelOutputError("invalid source schema"),"error","model_output"),
+    (TimeoutError("provider timed out"),"error","execution")])
+def test_formal_video_entry_does_not_fall_back_to_old_transcript_repair(monkeypatch,tmp_path,error,action,kind):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    cfg=Config();cfg.gold_story_transcript_dir=tmp_path;cfg.gold_story_media_workspace=tmp_path/"media"
+    candidate=VideoCandidate(source="bili",source_id="BV1SOURCE001",url="",title="家庭日常",description="",
+                             view_count=1,reply_count=1,keyword="")
+    calls=[]
+    def extract(*a,**k):calls.append(1);raise error
+    monkeypatch.setattr(source,"get_record",extract)
+    monkeypatch.setattr(p.llm_steps,"structurize_story",lambda **k:pytest.fail("bad source reached structure"))
+    monkeypatch.setattr(p.llm_steps,"repair_transcript",lambda **k:pytest.fail("old source repair must not run"))
+    monkeypatch.setattr(p.llm_steps,"extract_story_raw",lambda **k:pytest.fail("old summary extraction must not run"))
+    result=p.process_candidate(candidate,config=cfg,overwrite_existing=True,existing_row={"id":1,"payload":{}})
+    assert result["action"]==action and len(calls)==1
+    if kind:assert result["failure_kind"]==kind and result["stage"]=="source_facts"
+
+
+def test_comparator_uses_same_source_ids_without_reassigning_fact_owner():
+    ledger=source.compile_ledger(record())
+    contract={"source_role_ledger":ledger,"source_role_cast":{"S1":"妈妈","S2":"昭昭"}}
+    payload={"transcript":"not a second source", "story_raw":"not a second source",
+             "dialogue_seed":[{"speaker":"昭昭","intent":"妈妈得16分","source_refs":[1]}],"scene_contract":contract}
+    canonical=source.audit_payload(payload,contract)
+    assert canonical["candidate"]["dialogue_seed"][0]=={"actor":"S2","intent_or_action":"S1得16分","source_refs":[1]}
+    assert canonical["source_facts"][0]["text"]=="S2读出S1的16分。"
+    assert "story_raw" not in canonical["candidate"] and "transcript" not in canonical["candidate"]
+    assert "source_role_ledger" not in canonical["candidate"]["scene_contract"]
+    assert payload["dialogue_seed"][0]["speaker"]=="昭昭"
+
+
+def test_fact_paraphrase_has_no_second_citation_coverage_gate():
+    ledger=source.compile_ledger(record())
+    seed=[{"speaker":"昭昭","intent":"妈妈你16分"},{"speaker":"妈妈","intent":"没通过考试，哭着进屋"}]
+    assert source_roles.binding_errors(seed,ledger,{})==[]
+    # This only removes the duplicate citation gate. Source cast and final semantic audit remain mandatory.
+    with pytest.raises(ModelOutputError):source_roles.validate_cast({},ledger)
+
+
+def test_fixed_kinship_address_is_canonicalized_to_existing_source_actor():
+    ledger=source.compile_ledger(record())
+    contract={"source_role_ledger":ledger,"source_role_cast":{"S1":"灿灿","S2":"昭昭"}}
+    value=source.audit_payload({"dialogue_seed":[{"speaker":"昭昭","intent":"姐姐给我"}]},contract)
+    assert value["candidate"]["dialogue_seed"][0]=={"actor":"S2","intent_or_action":"S1给我"}
+
+
+@pytest.mark.parametrize("paths,expected",[
+    (["candidate.dialogue_seed[2]"],"seed"),
+    (["candidate.scene_contract.conflict"],"contract"),
+    (["candidate.scene_contract.conflict","candidate.beat[1]"],"structure"),
+    (["title"],"structure"),([""],"structure"),
+])
+def test_repair_scope_uses_earliest_actual_output_not_model_prose(paths,expected):
+    assert source.repair_scope({"unsupported_output_facts":[{"output_path":p,"difference":"wrong owner"} for p in paths]})==expected
+
+
+def test_display_and_export_use_fixed_facts_instead_of_stale_repair(tmp_path):
+    from app.config import Config
+    from app.services.gold_story.export_story import load_transcript_for_row,export_story_files
+    cfg=Config();cfg.gold_story_transcript_dir=tmp_path/"transcripts";cfg.gold_story_transcript_dir.mkdir()
+    stale=cfg.gold_story_transcript_dir/"original.repaired.txt";stale.write_text("旧的错误整理稿")
+    row={"id":1,"source_id":"original","title":"来源事实","payload":{
+        "source_flow_version":source.VERSION,"source_fact_record":record(),"transcript_status":"source_video_facts",
+        "transcript_repaired_path":str(stale)}}
+    display=load_transcript_for_row(row,config=cfg)
+    assert display["has_transcript"] is True and display["has_repaired"] is False
+    assert "16分" in display["transcript"] and "旧的错误" not in display["transcript"]
+    assert display["transcript_repaired_path"] is None
+    exported=export_story_files(source_id="original",row=row,config=cfg)
+    exported_json=json.loads(Path(exported["json"]).read_text())
+    assert "16分" in exported_json["transcript"] and exported_json["source_fact_record"]==record()
+    assert exported_json["transcript_repaired"]==""
+
+
+@pytest.mark.parametrize("kinds",[["parent"]*3,["child"]*3,["unknown"]*5])
+def test_impossible_fixed_cast_is_content_unavailable_before_generation(kinds):
+    data=record();data["source"]["actors"]=[{"id":f"S{i}","kind":kind,"label":"关键角色"} for i,kind in enumerate(kinds,1)]
+    for fact in data["source"]["facts"]:fact["actor_ids"]=[f"S{i}" for i in range(1,len(kinds)+1)]
+    with pytest.raises(SourceRejected,match="source_cast_capacity_unavailable"):source.compile_ledger(data)

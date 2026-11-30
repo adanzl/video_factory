@@ -42,6 +42,8 @@ def _load_repaired_transcript_text(
 ) -> str:
     cfg = config or Config()
     payload = cast(dict[str, Any], row.get("payload") or {})
+    if payload.get("source_flow_version") == "source_facts_v1":
+        return ""
     if payload.get("transcript_status") == "unusable":
         return ""
     if "transcript_repaired_path" in payload and not payload["transcript_repaired_path"]:
@@ -53,6 +55,13 @@ def _load_repaired_transcript_text(
         else cfg.gold_story_transcript_dir / f"{source_id}.repaired.txt"
     )
     return _read_transcript_file(path)
+
+
+def _source_record_text(payload: dict[str, Any]) -> str:
+    if payload.get("source_flow_version") != "source_facts_v1":
+        return ""
+    from app.services.gold_story.collect.source_record import format_source
+    return format_source(payload["source_fact_record"])
 
 
 def load_transcript_for_row(
@@ -70,7 +79,7 @@ def load_transcript_for_row(
         row=row,
         config=cfg,
     )
-    transcript_main = "" if payload.get("transcript_status") == "unusable" else (transcript_repaired or transcript_raw)
+    transcript_main = "" if payload.get("transcript_status") == "unusable" else (_source_record_text(payload) or transcript_repaired or transcript_raw)
 
     raw_path = str(row.get("transcript_path") or "").strip()
     default_raw = cfg.gold_story_transcript_dir / f"{sid}.txt"
@@ -105,7 +114,9 @@ def load_transcript_for_row(
         "transcript_status": payload.get("transcript_status"),
         "transcript_failure_reason": payload.get("transcript_failure_reason"),
         "source_inputs": payload.get("source_inputs"),
-        "has_transcript": bool(transcript_raw or transcript_repaired),
+        "source_flow_version": payload.get("source_flow_version"),
+        "source_fact_record": payload.get("source_fact_record"),
+        "has_transcript": bool(transcript_main or transcript_raw or transcript_repaired),
         "has_repaired": bool(transcript_repaired),
         "transcript_raw": raw_display,
         "transcript_repaired": repaired_display,
@@ -130,7 +141,7 @@ def export_story_files(
         row=row,
         config=config,
     )
-    transcript_main = "" if payload.get("transcript_status") == "unusable" else (transcript_repaired or transcript_raw)
+    transcript_main = "" if payload.get("transcript_status") == "unusable" else (_source_record_text(payload) or transcript_repaired or transcript_raw)
     transcript_raw_display = format_transcript_display(transcript_raw)
     transcript_main_display = format_transcript_display(transcript_main)
     export = {
@@ -146,6 +157,8 @@ def export_story_files(
         "auto_score": row.get("auto_score"),
         "story_raw": payload.get("story_raw") or row.get("story_raw") or "",
         "source_type": payload.get("source_type"),
+        "source_flow_version": payload.get("source_flow_version"),
+        "source_fact_record": payload.get("source_fact_record"),
         "source_clip": payload.get("source_clip"),
         "transcript_repair_lines": payload.get("transcript_repair_lines"),
         "transcript_repair_audit": payload.get("transcript_repair_audit"),

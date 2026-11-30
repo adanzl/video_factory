@@ -10,6 +10,26 @@ from app.services.gold_story.collect import (
 )
 
 
+
+def _set_source(monkeypatch, text):
+    from app.services.gold_story.collect import source_record
+    data = {"version":source_record.VERSION,"record_hash":"fixed","input_video_sha256":"a"*64,"evidence":{},
+            "source":{"has_complete_event":True,"confidence":.9,"source_type":"field","source_story":"unused summary",
+                "actors":[],"facts":[{"text":text,"actor_ids":[],"kind":"spoken","required":True,"evidence_time_sec":0}],
+                "closing_fact_indices":[1],"critical_uncertainties":[],"reason":"synthetic source"}}
+    monkeypatch.setattr(source_record,"get_record",lambda *a,**k:data)
+    return data
+
+
+@pytest.fixture(autouse=True)
+def source_model_boundary(monkeypatch):
+    from app.services.gold_story.collect import llm, source_media
+    _set_source(monkeypatch,"姐姐问弟弟，弟弟答应稍后收书，姐姐同意。")
+    def unexpected(*a,**k):pytest.fail("unit test attempted an unmocked external model call")
+    monkeypatch.setattr(source_media,"chat_json",unexpected)
+    monkeypatch.setattr(llm,"_chat_json",unexpected)
+
+
 def test_engagement_norm():
     assert engagement_norm(500_000, 500) == 1.0
     assert engagement_norm(0, 0) == 0.0
@@ -38,127 +58,6 @@ def test_h0c_failure_preserves_resolution_without_whole_source_replay(monkeypatc
     assert result["action"] == "error" and result["stage"] == "H0c"
 
 
-@pytest.mark.parametrize("failure", ["cross_check", "cross_resolved", "repair", "repair_audit", "clip_audit", "recovered", "cross_missing", "cross_unavailable"])
-@pytest.mark.parametrize("independent", ["none", "replies", "description"])
-@pytest.mark.parametrize("cached", [False, True])
-def test_reimport_never_uses_bad_transcript_or_stale_repair_metadata(
-    tmp_path, monkeypatch, failure, independent, cached,
-):
-    import json
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-
-    cfg = Config()
-    cfg.gold_story_transcript_dir = tmp_path / "transcripts"
-    cfg.gold_story_transcript_dir.mkdir()
-    cfg.gold_story_media_workspace = tmp_path / "media"
-    cfg.gold_story_transcript_repair = True
-    sid = "BV1pA4m1378V"
-    transcript_path = cfg.gold_story_transcript_dir / f"{sid}.txt"
-    transcript_path.write_text("时间地区点赞数与听不清碎片", encoding="utf-8")
-    cross = {"available": True, "passed": failure not in {"cross_check", "cross_resolved"}, "agreement": 0.043 if failure in {"cross_check", "cross_resolved"} else 0.9}
-    if failure == "cross_missing":
-        cross = None
-    elif failure == "cross_unavailable":
-        cross = {"available": False}
-    is_failure = failure in {"cross_check", "repair", "repair_audit"}
-    metadata_dir = cfg.gold_story_media_workspace / "metadata"
-    metadata_dir.mkdir(parents=True)
-    (metadata_dir / f"{sid}.json").write_text(json.dumps({"transcript_path": str(transcript_path), "cross_check": cross}))
-    existing = {"id": 10, "source_id": sid, "payload": {"transcript_repair_confidence": 0.8,
-                "transcript_repair_notes": "上一次的修复说明", "transcript_repaired_path": "old.repaired.txt",
-                "transcript_cross_check": {"available": True, "passed": True}}}
-    if not is_failure:
-        existing["payload"].update({"transcript_status": "unusable", "transcript_failure_reason": "上一轮失败"})
-    candidate = VideoCandidate(
-        source="bili", source_id=sid, url=f"https://www.bilibili.com/video/{sid}",
-        title="姐弟日常", description="简介中有完整的独立故事" if independent == "description" else "",
-        view_count=200000, reply_count=100, keyword="姐弟",
-        top_replies=("热评中有完整的独立故事",) if independent == "replies" else (),
-    )
-    monkeypatch.setattr(p, "transcribe_bilibili", lambda *_a, **_kw: {
-        "action": "ok", "transcript_path": str(transcript_path), "cross_check": cross, "transcript_backend": "ocr",
-    })
-    def audit(**_kw):
-        if failure == "repair_audit":
-            raise p.llm_steps.ModelOutputError("transcript repair unfaithful: invented speaker")
-        return {"faithful": True, "reason": "原文可核实"}
-    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", audit)
-    if failure == "cross_resolved":
-        monkeypatch.setattr(p.llm_steps, "reconcile_transcripts", lambda *_a, **_kw: {
-            "status": "resolved", "source": "ocr", "text": "独立审核确认的OCR原文"})
-        def audit_repair(**kwargs):
-            assert kwargs["transcript"] == "独立审核确认的OCR原文"
-            assert kwargs["repaired"] == "昭昭：本轮有效修复稿"
-            return {"faithful": True, "reason": "原文可核实"}
-        monkeypatch.setattr(p.llm_steps, "review_transcript_repair", audit_repair)
-    def repair(**_kw):
-        assert failure != "cross_check", "明确不可靠的转写不应再消耗修复调用"
-        if failure == "cross_resolved":
-            assert _kw["transcript"] == "独立审核确认的OCR原文"
-        if failure == "repair":
-            raise p.llm_steps.SourceRejected("H0c low repair_confidence=0.20")
-        return {"lines": [{"speaker": "昭昭", "text": "本轮有效修复稿"}],
-                "repair_confidence": 0.9, "repair_notes": "本轮修复成功"}
-    monkeypatch.setattr(p.llm_steps, "repair_transcript", repair)
-    extracted = []
-    def extract(**kwargs):
-        extracted.append(kwargs)
-        assert kwargs["transcript"] == ("" if is_failure else "昭昭：本轮有效修复稿")
-        return {"story_raw": "来自独立来源的完整故事" * 12, "source_type": "mixed"}
-    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
-    monkeypatch.setattr(p.llm_steps, "review_story_source", lambda **_kw: {"faithful": True})
-    monkeypatch.setattr(p.repo_gold_story, "find_near_duplicate", lambda *_a, **_kw: None)
-    monkeypatch.setattr(p.llm_steps, "structurize_story", lambda **_kw: {"mechanism": "M6", "structure_type": "N"})
-    monkeypatch.setattr(p.llm_steps, "build_scene_contract", lambda **_kw: {})
-    monkeypatch.setattr(p, "sync_h3_from_scene_contract", lambda h3, *_a, **_kw: (h3, []))
-    monkeypatch.setattr(p.llm_steps, "build_dialogue_seed", lambda **_kw: {})
-    monkeypatch.setattr(p.gs_review, "audit_story", lambda **_kw: {"pass": failure != "clip_audit"})
-    monkeypatch.setattr(p, "passes_funny_gate_from_payload", lambda *_a, **_kw: (True, "ok"))
-    saved = []
-    def update(_gid, **kwargs):
-        saved.append(kwargs)
-        return {"auto_score": 0.8}
-    monkeypatch.setattr(p.repo_gold_story, "update_story_from_pipeline", update)
-    monkeypatch.setattr(p.repo_gold_story, "get_story", lambda _gid: existing)
-    monkeypatch.setattr(p, "export_story_files", lambda **_kw: {})
-
-    result = p.process_candidate(candidate, config=cfg, overwrite_existing=True,
-                                 force_transcript=not cached, existing_row=existing,
-                                 clip_transcript=({"transcript_path": str(transcript_path), "cross_check": cross,
-                                                   "source_clip": {"start_sec": 10, "end_sec": 40}}
-                                                  if failure == "clip_audit" else None))
-    if failure == "clip_audit":
-        assert result["action"] == "reject" and result["stage"] == "H4a"
-        assert result["source_clip"] == {"start_sec": 10, "end_sec": 40}
-        assert len(extracted) == 1 and saved == []
-    elif is_failure:
-        assert result["action"] == ("error" if failure == "repair_audit" else "reject")
-        if failure == "repair_audit":
-            assert "unfaithful" in result["error"]
-            assert result["retryable"] is True
-        else:
-            assert result["reason"] == ("transcript_conflict" if failure == "cross_check" else "source_unusable")
-        if failure == "cross_check":
-            assert result["retryable"] is False
-        assert result["stage"] == ("H0b" if failure == "cross_check" else "H0c")
-        assert extracted == saved == []
-        assert existing["payload"]["transcript_repair_confidence"] == 0.8
-    else:
-        assert result["action"] == "ok"
-        assert len(extracted) == len(saved) == 1
-        payload = saved[0]["payload"]
-        assert payload["transcript_cross_check"] == cross
-        if failure == "cross_resolved":
-            assert payload["transcript_resolution"]["source"] == "ocr"
-            assert payload["transcript_resolution_repair_audit"]["faithful"] is True
-        assert payload["transcript_repair_audit"]["faithful"] is True
-        assert payload["transcript_status"] == "usable"
-        assert payload["source_inputs"] == ["transcript"] + ([] if independent == "none" else [independent])
-        assert payload["transcript_repair_confidence"] == 0.9
-        assert payload["transcript_repair_notes"] == "本轮修复成功"
-        assert payload["transcript_failure_reason"] is None
 
 
 def test_h1_passes_with_high_view():
@@ -279,7 +178,6 @@ def test_enqueue_pending_before_ocr(app_ctx, monkeypatch):
         calls.append("ocr")
         raise AssertionError("enqueue must not OCR")
 
-    monkeypatch.setattr(pl, "transcribe_bilibili", boom)
     monkeypatch.setattr(
         pl,
         "collect_candidates",
@@ -602,7 +500,6 @@ def test_collect_preview_does_not_write_database_files_or_cursor(app_ctx, tmp_pa
     before = sql.fetchall("SELECT * FROM gold_story"); sql.commit()
     monkeypatch.setattr(search, "search_bilibili", lambda *a, **k: [])
     monkeypatch.setattr(p, "write_candidate_list", lambda *a: pytest.fail("preview wrote file"))
-    monkeypatch.setattr(p, "transcribe_bilibili", lambda *a, **k: pytest.fail("preview transcribed"))
     assert p.run_collect_pipeline(config=cfg, dry_run=True)["enqueued"] == 0
     report = p.drain_pending_stories(config=cfg, dry_run=True)
     assert report["results"] == [{"id": gid, "source_id": "BV1RETRY0001", "action": "dry_run"}]
@@ -907,28 +804,6 @@ def test_cli_preview_does_not_recover_jobs_or_migrate_schema(app_ctx, monkeypatc
     assert '"enqueued": 0' in capsys.readouterr().out
 
 
-def test_unfaithful_extraction_is_repaired_once_then_blocked_before_structure(tmp_path, monkeypatch):
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    cfg = Config(); cfg.gold_story_transcript_dir = tmp_path; cfg.gold_story_transcript_repair = False
-    sid = "BV1RETRY0001"; (tmp_path / (sid + '.txt')).write_text("妈妈：关灯睡觉\n孩子：知道了")
-    candidate = VideoCandidate(source="bili", source_id=sid, url="", title="姐弟日常", description="", view_count=0, reply_count=0, keyword="")
-    monkeypatch.setattr(p, "_existing_source", lambda *a: False)
-    attempts = []
-    def extract(**kwargs):
-        attempts.append(kwargs)
-        return {"story_raw": "门铃响了，孩子跑出去开门。"}
-    def audit(**kwargs): raise p.llm_steps.ModelOutputError("H2 source_unfaithful: 门铃响了")
-    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
-    monkeypatch.setattr(p.llm_steps, "review_story_source", audit)
-    monkeypatch.setattr(p.llm_steps, "structurize_story", lambda **k: pytest.fail("unfaithful source reached H3"))
-    result = p.process_candidate(candidate, config=cfg)
-    assert result["action"] == "error" and "source_unfaithful" in result["error"]
-    assert result["retryable"] is True
-    assert len(attempts) == 2
-    assert not attempts[0]["source_feedback"]
-    assert "门铃响了" in attempts[1]["source_feedback"]
 
 
 def test_reimport_blocks_legacy_flat_export_without_payload_path(app_ctx, tmp_path, monkeypatch):
@@ -1085,6 +960,7 @@ def test_reimport_dedupe_excludes_self_before_selecting_best_match(app_ctx, tmp_
     monkeypatch.setattr(p.llm_steps, "review_story_source", lambda **k: {"faithful": True})
     monkeypatch.setattr(p.llm_steps, "structurize_story", lambda **k: pytest.fail("duplicate reached H3"))
     candidate = VideoCandidate(source="bili", source_id="BV1BATCH0001", url="", title="姐弟日常", description="", view_count=1, reply_count=1, keyword="")
+    _set_source(monkeypatch, text)
     result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True, existing_row=row)
     assert result["reason"] == "duplicate_similar_story"
     assert result["similar_source_id"] == "BV1BATCH0002"
@@ -1211,10 +1087,10 @@ def test_invalid_model_response_is_execution_failure_not_rejected_source(app_ctx
     cfg = Config(); cfg.gold_story_transcript_dir = tmp_path; cfg.gold_story_transcript_repair = True
     sid = "BV1SCHEMA001"; (tmp_path / (sid + '.txt')).write_text("妈妈：关灯睡觉\n孩子：知道了")
     candidate = VideoCandidate(source="bili", source_id=sid, url="", title="姐弟日常", description="", view_count=1, reply_count=1, keyword="")
-    monkeypatch.setattr(p.llm_steps, "_chat_json", lambda *a: {})
+    monkeypatch.setattr(p.llm_steps, "_chat_json", lambda *a, **k: {})
     result = p.process_candidate(candidate, config=cfg)
-    assert result["action"] == "error" and result["stage"] == "H0c"
-    assert result["error"].startswith("LLM ")
+    assert result["action"] == "error" and result["stage"] == "H3"
+    assert "invalid mechanism" in result["error"]
 
 
 @pytest.mark.parametrize("title", [
@@ -1275,11 +1151,10 @@ def test_malformed_h3_is_retryable_execution_failure(monkeypatch):
     cfg = Config(); cfg.gold_story_transcript_repair = False
     candidate = VideoCandidate(source="bili", source_id="BV1SCHEMA002", url="", title="姐弟日常",
                                description="", view_count=1, reply_count=1, keyword="")
-    monkeypatch.setattr(p, "_read_transcript", lambda *a: "姐姐和弟弟争遥控器")
-    monkeypatch.setattr(p, "transcribe_bilibili", lambda *a, **k: {"action": "ok"})
     monkeypatch.setattr(p.llm_steps, "extract_story_raw", lambda **k: {"story_raw": "姐弟争遥控器" * 20})
     monkeypatch.setattr(p.llm_steps, "review_story_source", lambda **k: {"faithful": True})
     monkeypatch.setattr(p.repo_gold_story, "find_near_duplicate", lambda *a, **k: None)
+    from app.services.gold_story.collect import source_media
     monkeypatch.setattr(p.llm_steps, "_chat_json", lambda *a, **k: {"mechanism": "BAD"})
     result = p.process_candidate(candidate, config=cfg, existing_row={"id": 1, "payload": {}},
                                  overwrite_existing=True, force_transcript=True)
@@ -1297,8 +1172,6 @@ def test_pipeline_preserves_content_audit_when_funny_gate_fails(monkeypatch, con
     row = {"id": 1, "source_id": "BV1AUDIT0001", "payload": {}}
     candidate = VideoCandidate(source="bili", source_id=row["source_id"], url="", title="姐弟日常",
                                description="", view_count=1, reply_count=1, keyword="")
-    monkeypatch.setattr(p, "_read_transcript", lambda *a: "姐姐和弟弟争遥控器")
-    monkeypatch.setattr(p, "transcribe_bilibili", lambda *a, **k: {"action": "ok"})
     monkeypatch.setattr(p.llm_steps, "extract_story_raw", lambda **k: {"story_raw": "姐弟争遥控器" * 20})
     monkeypatch.setattr(p.llm_steps, "review_story_source", lambda **k: {"faithful": True})
     monkeypatch.setattr(p.repo_gold_story, "find_near_duplicate", lambda *a, **k: None)
@@ -1316,7 +1189,7 @@ def test_pipeline_preserves_content_audit_when_funny_gate_fails(monkeypatch, con
         return {"auto_score": 0.5}
     monkeypatch.setattr(p.repo_gold_story, "update_story_from_pipeline", save)
     monkeypatch.setattr(p.repo_gold_story, "get_story", lambda *a: row)
-    monkeypatch.setattr(p, "_export_collection_result", lambda *a: {})
+    monkeypatch.setattr(p, "_export_collection_result", lambda *a, **k: {})
     result = p.process_candidate(candidate, config=cfg, existing_row=row, overwrite_existing=True, force_transcript=True)
     assert result["status"] == "rejected"
     assert saved[0]["reject_reasons"] == reasons + ["low_funny_signal:0.01<0.1"]
@@ -1492,32 +1365,6 @@ def test_new_duplicate_bv_gets_own_record_and_keeps_target_untouched(app_ctx, mo
     assert repo.get_story(result["id"])["payload"]["audit"]["duplicate_id"] == other
 
 
-def test_source_age_rejection_stops_before_mapping_and_retries(tmp_path, monkeypatch):
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    cfg = Config()
-    cfg.gold_story_transcript_dir = tmp_path
-    cfg.gold_story_media_workspace = tmp_path / "media"
-    cfg.gold_story_transcript_repair = False
-    candidate = VideoCandidate(source="bili", source_id="BV1AGECHECK1", url="", title="家庭趣事",
-                               description="", view_count=1, reply_count=1, keyword="")
-    (tmp_path / f"{candidate.source_id}.txt").write_text("成年女儿临产，父亲先拖地。")
-    monkeypatch.setattr(p, "_existing_source", lambda *_a: False)
-    monkeypatch.setattr(p, "_build_candidate_from_bvid", lambda *_a, **_kw: candidate)
-    extracted = []
-    def extract(**_kwargs):
-        extracted.append(True)
-        return {"story_raw": "成年女儿临产，父亲先拖地。"}
-    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
-    def reject(**_kwargs):
-        raise p.llm_steps.SourceRejected("H2 age_incompatible_core: 成年生育戏核不适用儿童")
-    monkeypatch.setattr(p.llm_steps, "review_story_source", reject)
-    monkeypatch.setattr(p.llm_steps, "structurize_story", lambda **_kw: pytest.fail("拒绝的来源不能映射"))
-    monkeypatch.setattr(p.time, "sleep", lambda *_a: pytest.fail("不应重试素材拒绝"))
-    result, _ = p._run_reimport_attempts(candidate.source_id, config=cfg, force_transcript=False)
-    assert result["action"] == "reject" and result["attempts"] == 1
-    assert "age_incompatible_core" in result["reason"] and extracted == [True]
 
 
 @pytest.mark.parametrize('manual', [True, False])
@@ -1549,7 +1396,7 @@ def test_collection_attempts_next_clip_without_persisting_failed_candidate(monke
     cfg.gold_story_collection_max_duration_sec = 1800
     clips = [{'start_sec': s, 'end_sec': s + 20, 'eligible': False,
               'index_review': {'reason': '旧粗索引误判'}} for s in (10, 50)]
-    monkeypatch.setattr(tr, 'collection_source', lambda *a: {'segments': [], 'duration_sec': 793})
+    monkeypatch.setattr(tr, 'collection_source', lambda *a: {'segments': [], 'duration_sec': 793, 'video_path': '/synthetic/original.mp4'})
     monkeypatch.setattr(p.llm_steps, 'select_collection_clips', lambda *a, **kw: clips)
     monkeypatch.setattr(tr, 'transcribe_collection_clip', lambda sid, media, clip, cfg: {'source_clip': clip})
     calls = []
@@ -1585,7 +1432,7 @@ def test_collection_model_failure_does_not_replay_the_clip(monkeypatch, tmp_path
                                description='', view_count=1, reply_count=1, keyword='', duration_sec=800)
     cfg = Config(); cfg.gold_story_media_workspace = tmp_path; cfg.gold_story_collection_max_duration_sec = 1800
     clip = {'start_sec': 10, 'end_sec': 40, 'eligible': True}
-    monkeypatch.setattr(tr, 'collection_source', lambda *a: {'segments': [], 'duration_sec': 800})
+    monkeypatch.setattr(tr, 'collection_source', lambda *a: {'segments': [], 'duration_sec': 800, 'video_path': '/synthetic/original.mp4'})
     monkeypatch.setattr(p.llm_steps, 'select_collection_clips', lambda *a, **kw: [clip])
     transcribed = []
     def transcribe(*a):
@@ -1599,7 +1446,8 @@ def test_collection_model_failure_does_not_replay_the_clip(monkeypatch, tmp_path
         return {'action': 'error', 'stage': 'LLM', 'error': 'invalid evidence', 'retryable': True}
     monkeypatch.setattr(p, 'process_candidate', process)
     result = p._process_collection(candidate, config=cfg, existing_row=None, overwrite_existing=False)
-    assert len(calls) == 1 and len(transcribed) == 1
+    assert len(calls) == 1 and len(transcribed) == 0
+    assert calls[0]["clip_transcript"]["event_window"] == {"start_sec": 10.0, "end_sec": 40.0}
     assert result['action'] == 'error' and result['stage'] == 'LLM'
 
 
@@ -1618,7 +1466,7 @@ def test_collection_exhausted_retry_distinguishes_content_from_execution(monkeyp
                                description='', view_count=1, reply_count=1, keyword='', duration_sec=800)
     cfg = Config(); cfg.gold_story_media_workspace = tmp_path; cfg.gold_story_collection_max_duration_sec = 1800
     clips = [{'start_sec': 10, 'end_sec': 30}, {'start_sec': 50, 'end_sec': 70}]
-    monkeypatch.setattr(tr, 'collection_source', lambda *a: {'segments': [], 'duration_sec': 800})
+    monkeypatch.setattr(tr, 'collection_source', lambda *a: {'segments': [], 'duration_sec': 800, 'video_path': '/synthetic/original.mp4'})
     monkeypatch.setattr(p.llm_steps, 'select_collection_clips', lambda *a, **kw: clips)
     transcribed, attempted = [], []
     def transcribe(sid, media, clip, config):
@@ -1637,7 +1485,7 @@ def test_collection_exhausted_retry_distinguishes_content_from_execution(monkeyp
     monkeypatch.setattr(p.time, 'sleep', lambda *a: None)
     result = p._process_collection(candidate, config=cfg, existing_row=None, overwrite_existing=False)
     assert attempted == ([10, 50] if continue_next else [10])
-    assert transcribed == ([10, 50] if continue_next else [10])
+    assert transcribed == []  # same original windows go directly to Omni; no clip transcription
     assert result['action'] == ('ok' if continue_next else 'error')
 
 
@@ -1659,17 +1507,17 @@ def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_pa
     feedback = []
     def structure(**kwargs):
         assert kwargs['story_raw'] == source
-        assert kwargs.get('source_transcript', kwargs.get('transcript')) == source
+        assert source in kwargs.get('source_transcript', kwargs.get('transcript'))
         feedback.append(kwargs['source_feedback'])
         return {'mechanism': 'M4', 'structure_type': 'G', 'title': '收书', 'conflict_core': '答应稍后收书'}
     monkeypatch.setattr(p.llm_steps, 'structurize_story', structure)
     contract_feedback, seed_feedback = [], []
     def contract(**kwargs):
-        assert kwargs['source_transcript'] == source
+        assert source in kwargs['source_transcript']
         contract_feedback.append(kwargs['source_feedback'])
         return {}
     def seed(**kwargs):
-        assert kwargs['source_transcript'] == source
+        assert source in kwargs['source_transcript']
         seed_feedback.append(kwargs['source_feedback'])
         return {}
     monkeypatch.setattr(p.llm_steps, 'build_scene_contract', contract)
@@ -1678,7 +1526,7 @@ def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_pa
     audits = []
     def audit(**kwargs):
         assert kwargs['story_raw'] == source
-        assert kwargs.get('source_transcript', kwargs.get('transcript')) == source
+        assert source in kwargs.get('source_transcript', kwargs.get('transcript'))
         audits.append(kwargs)
         passed = len(audits) == 2 and recover
         return {'pass': passed, 'llm': {'core_event_supported': passed or core_ok,
@@ -1695,10 +1543,11 @@ def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_pa
     monkeypatch.setattr(p.repo_gold_story, 'update_story_from_pipeline', update)
     monkeypatch.setattr(p.repo_gold_story, 'get_story', lambda *a: {'id': 123, 'source_id': candidate.source_id})
     monkeypatch.setattr(p, 'export_story_files', lambda **k: {})
+    _set_source(monkeypatch, source)
     result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
         existing_row={'id': 123, 'payload': {}}, clip_transcript={'transcript_path': str(path), 'source_clip': {}})
     assert len(audits) == (2 if age_ok else 1)
-    effective_scope = 'contract' if not mapped_ok else repair_scope
+    effective_scope = 'contract' if not mapped_ok and repair_scope == 'seed' else repair_scope
     assert len(feedback) == (2 if age_ok and effective_scope == 'structure' else 1)
     assert feedback[0] == ''
     assert len(contract_feedback) == (2 if age_ok and effective_scope != 'seed' else 1)
@@ -1896,8 +1745,6 @@ def test_pipeline_does_not_count_score_rejection_as_success(monkeypatch):
     row = {"id": 1, "source_id": "BV1AUDIT0001", "payload": {}}
     candidate = VideoCandidate(source="bili", source_id=row["source_id"], url="", title="姐弟日常",
                                description="", view_count=1, reply_count=1, keyword="")
-    monkeypatch.setattr(p, "_read_transcript", lambda *a: "姐姐和弟弟争遥控器")
-    monkeypatch.setattr(p, "transcribe_bilibili", lambda *a, **k: {"action": "ok"})
     monkeypatch.setattr(p.llm_steps, "extract_story_raw", lambda **k: {"story_raw": "姐弟争遥控器" * 20})
     monkeypatch.setattr(p.llm_steps, "review_story_source", lambda **k: {"faithful": True})
     monkeypatch.setattr(p.repo_gold_story, "find_near_duplicate", lambda *a, **k: None)
@@ -1915,7 +1762,7 @@ def test_pipeline_does_not_count_score_rejection_as_success(monkeypatch):
         return {"auto_score": 0.4672, "status": "rejected", "reason": "auto_score_below_threshold"}
     monkeypatch.setattr(p.repo_gold_story, "update_story_from_pipeline", save)
     monkeypatch.setattr(p.repo_gold_story, "get_story", lambda *a: row)
-    monkeypatch.setattr(p, "_export_collection_result", lambda *a: {})
+    monkeypatch.setattr(p, "_export_collection_result", lambda *a, **k: {})
     result = p.process_candidate(candidate, config=cfg, existing_row=row, overwrite_existing=True, force_transcript=True)
     assert result["status"] == "rejected"
     assert result["action"] == "reject"
@@ -1938,7 +1785,6 @@ def test_automatic_metadata_gate_runs_before_transcription(monkeypatch, signals,
     assert search.automatic_candidate_reject_reason(c) == expected
     if expected:
         monkeypatch.setattr(p, "_existing_source", lambda *a: False)
-        monkeypatch.setattr(p, "transcribe_bilibili", lambda *a, **k: pytest.fail("should not transcribe"))
         assert p.process_candidate(c)["reason"] == expected
         assert search.automatic_candidate_reject_reason(replace(c, selection_signals={})) == ""
 
@@ -1950,7 +1796,7 @@ def test_queue_rebuild_preserves_screening_only_for_same_title(monkeypatch):
     monkeypatch.setattr(p, 'fetch_top_replies', lambda *a, **k: [])
     monkeypatch.setattr(p, '_bili_http', lambda *a: None)
     monkeypatch.setattr(p, 'compute_audience_funny_metrics', lambda **k: None)
-    monkeypatch.setattr(p, 'metrics_to_payload', lambda *a: {})
+    monkeypatch.setattr(p, 'metrics_to_payload', lambda *a, **k: {})
     row = {'payload': {'bili_title': '合集', 'candidate_screening': {'source_kind': 'compilation'}}}
     assert p._build_candidate_from_bvid('BVmeta', config=Config(), existing_row=row).selection_signals == {'source_kind': 'compilation'}
     row['payload']['bili_title'] = '旧标题'
@@ -1985,112 +1831,8 @@ def test_reimport_progress_counts_match_completed_outcomes(monkeypatch):
         assert result[key]==states[-1][key]
 
 
-def test_collect_asr_quality_version_change_invokes_cached_migration(tmp_path,monkeypatch):
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    from app.services.gold_story.transcript import transcript as tx
-    cfg=Config();cfg.gold_story_asr_provider="fun-asr";cfg.gold_story_transcript_cross_check=False
-    cfg.gold_story_transcript_dir=tmp_path;sid="BV1CACHE0001"
-    (tmp_path/(sid+".txt")).write_text("旧缓存原文。")
-    monkeypatch.setattr(tx,"read_transcript_metadata",lambda *a:{"asr_provider":"fun-asr","asr_text_format":p.TEXT_FORMAT_VERSION,"asr_quality_version":"previous"})
-    monkeypatch.setattr(p,"automatic_candidate_reject_reason",lambda *a:None)
-    monkeypatch.setattr(p,"title_reject_reason",lambda *a:None)
-    calls=[]
-    def migrate(*args,**kwargs):
-        calls.append(kwargs)
-        raise p.NoSpeechError("test stops after verifying migration entry")
-    monkeypatch.setattr(p,"transcribe_bilibili",migrate)
-    candidate=VideoCandidate(source="bili",source_id=sid,url="",title="来源",description="",view_count=1,reply_count=1,keyword="")
-    result=p.process_candidate(candidate,config=cfg,existing_row={"id":1,"payload":{}},overwrite_existing=True)
-    assert len(calls)==1 and calls[0]["skip_existing"] is True
-    assert result["reason"]=="source_unusable:no_speech"
 
 
-@pytest.mark.parametrize("mode", ["recovered", "still_uncertain", "models_missing", "ocr_disabled", "dual_already", "protocol_error", "skip_transcript", "no_event", "uncertain_scene", "cached_ocr", "reconciled_dual"])
-def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tmp_path, monkeypatch, mode):
-    import json
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    from app.services.gold_story.transcript import ocr
-    from app.services.gold_story.transcript.aliyun import TEXT_FORMAT_VERSION
-    from app.services.gold_story.transcript.merge import ASR_QUALITY_VERSION
-
-    cfg = Config()
-    cfg.gold_story_asr_provider = "fun-asr"
-    cfg.gold_story_transcript_cross_check = mode == "dual_already"
-    cfg.gold_story_ocr_enabled = mode != "ocr_disabled"
-    cfg.gold_story_transcript_repair = True
-    cfg.gold_story_transcript_dir = tmp_path / "transcripts"
-    cfg.gold_story_media_workspace = tmp_path / "media"
-    cfg.gold_story_transcript_dir.mkdir()
-    sid = "BV1pA4m1378V"
-    tx = cfg.gold_story_transcript_dir / f"{sid}.txt"
-    tx.write_text("含混语音")
-    meta = cfg.gold_story_media_workspace / "metadata"
-    meta.mkdir(parents=True)
-    cross = {"available": False, "reason": "asr_primary_subtitle_check_not_requested"}
-    if mode in {"dual_already", "cached_ocr", "reconciled_dual"}:
-        cross = {"available": True, "passed": mode != "reconciled_dual"}
-    (meta / f"{sid}.json").write_text(json.dumps({"transcript_path": str(tx), "cross_check": cross,
-        "transcript_backend": "ocr" if mode == "dual_already" else "asr",
-        "transcript_candidates": [{"source": "asr", "text": "含混语音"}, {"source": "ocr", "text": "完整字幕"}] if mode in {"dual_already", "cached_ocr", "reconciled_dual"} else [],
-        "asr_provider": "fun-asr", "asr_text_format": TEXT_FORMAT_VERSION, "asr_quality_version": ASR_QUALITY_VERSION}))
-    video = cfg.gold_story_media_workspace / "downloads" / f"{sid}.mp4"
-    video.parent.mkdir();video.write_bytes(b"existing media")
-    candidate = VideoCandidate(source="bili", source_id=sid, url="", title="姐弟买奶茶", description="", view_count=200000, reply_count=100, keyword="姐弟")
-    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *_a: None)
-    monkeypatch.setattr(ocr, "ocr_models_ready", lambda *_a, **_k: mode != "models_missing")
-    if mode in {"reconciled_dual", "dual_already", "cached_ocr"}:
-        def existing_evidence(*_a, **_k):
-            return {"status": "resolved", "source": "ocr" if mode == "cached_ocr" else "asr",
-                    "text": "完整字幕" if mode == "cached_ocr" else "含混语音"}
-        monkeypatch.setattr(p.llm_steps, "reconcile_transcripts", existing_evidence)
-    transcribed = []
-    def transcribe(*_a, **kwargs):
-        transcribed.append(kwargs)
-        assert kwargs["config"].gold_story_transcript_cross_check is True
-        assert kwargs["skip_existing"] is False
-        assert kwargs["require_subtitles"] is True
-        tx.write_text("完整字幕")
-        return {"action": "ok", "transcript_path": str(tx), "cross_check": {"available": True, "passed": True}}
-    monkeypatch.setattr(p, "transcribe_bilibili", transcribe)
-    repaired = []
-    def repair(**kwargs):
-        repaired.append(kwargs["transcript"])
-        if mode == "protocol_error":
-            raise p.llm_steps.ModelOutputError("invalid protocol")
-        if mode == "no_event":
-            raise p.llm_steps.SourceRejected("H0c source_unusable: no complete source scene")
-        if kwargs["transcript"] == "含混语音" or mode == "still_uncertain":
-            if mode == "uncertain_scene":
-                raise p.llm_steps.SourceRejected("H0c source_unusable: no complete source scene", recognition_uncertain=True)
-            raise p.llm_steps.SourceRejected("H0c source_unusable: scene contains uncertain lines")
-        return {"lines": [{"speaker": "昭昭", "text": "完整字幕"}], "repair_confidence": .9}
-    monkeypatch.setattr(p.llm_steps, "repair_transcript", repair)
-    audited = []
-    def audit(**kwargs):
-        audited.append(kwargs)
-        return {"faithful": True, "event_complete": True}
-    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", audit)
-    extracted = []
-    def extract(**kwargs):
-        extracted.append(kwargs)
-        raise p.llm_steps.SourceRejected("H2 not suitable")
-    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
-    result = p.process_candidate(candidate, config=cfg, existing_row={"id": 1, "payload": {}}, overwrite_existing=True, skip_transcript=mode == "skip_transcript")
-    recovery = mode in {"recovered", "still_uncertain", "uncertain_scene", "cached_ocr"}
-    assert len(transcribed) == int(recovery and mode != "cached_ocr")
-    assert len(repaired) == (2 if recovery and mode != "cached_ocr" else 1)
-    assert cfg.gold_story_transcript_cross_check == (mode == "dual_already")
-    assert result["action"] == ("error" if mode == "protocol_error" else "reject")
-    if mode in {"recovered", "uncertain_scene", "cached_ocr"}:
-        assert len(audited) == 1 and len(extracted) == 1
-        assert extracted[0]["transcript"] == "昭昭：完整字幕"
-        assert result["reason"] == "H2 not suitable"
-    else:
-        assert not audited and not extracted
 
 
 @pytest.mark.parametrize("failure", ["source", "protocol", "timeout"])
@@ -2122,6 +1864,7 @@ def test_mapping_rebuild_preserves_source_rejection_vs_execution_errors(tmp_path
     monkeypatch.setattr(p, 'sync_h3_from_scene_contract', lambda h3, *a, **k: (h3, []))
     monkeypatch.setattr(p.gs_review, 'audit_story', lambda **k: {'pass': False, 'llm': {
         'source_age_compatible': True, 'core_event_supported': False, 'core_event_reason': '错误改变了行为结果'}})
+    _set_source(monkeypatch, source)
     result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
         existing_row={'id': 123, 'payload': {}}, clip_transcript={'transcript_path': str(path), 'source_clip': {}})
     assert len(contracts) == (3 if failure == "protocol" else 2)
@@ -2178,9 +1921,10 @@ def test_parent_budget_replans_locally_once_without_reextracting(tmp_path, monke
         audits.append(kwargs)
         raise p.llm_steps.SourceRejected("audit reached")
     monkeypatch.setattr(p.gs_review, "audit_story", audit)
+    _set_source(monkeypatch, source)
     result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
         existing_row={"id": 123, "payload": {}}, clip_transcript={"transcript_path": str(path), "source_clip": {}})
-    assert len(extracted) == 1
+    assert len(extracted) == 0  # source is already fixed; H2 must not run
     assert len(plans) == 1
     assert len(seeds) == (2 if failure in {"recovered", "budget", "protocol"} else 1)
     assert len(audits) == int(failure == "recovered")
@@ -2225,188 +1969,12 @@ def test_candidate_negative_review_downgrades_only_that_candidate(monkeypatch):
     assert all(row.selection_signals is None for row in candidates)
 
 
-@pytest.mark.parametrize("final_age_pass", [False, True])
-def test_source_age_hint_reaches_final_gate_without_approving_rejected_mapping(app_ctx, tmp_path, monkeypatch, final_age_pass):
-    from app.config import Config
-    from app.repositories import repo_gold_story as repo
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    sid = "BV1AGEHINT01"
-    source = "孩子问爸爸为什么总打击自己，爸爸问孩子希望怎样，孩子请爸爸先听自己说完。" * 8
-    cfg = Config()
-    cfg.gold_story_transcript_repair = False
-    cfg.gold_story_transcript_dir = tmp_path
-    (tmp_path / (sid + ".txt")).write_text(source)
-    candidate = VideoCandidate(source="bili", source_id=sid, url="", title="亲子问答", description="", view_count=1, reply_count=1, keyword="", funny_metrics={"funny_signal": .9})
-    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
-    monkeypatch.setattr(p.llm_steps, "extract_story_raw", lambda **k: {"story_raw": source, "extract_confidence": .95})
-    monkeypatch.setattr(p.llm_steps, "_chat_json", lambda *a, **k: {
-        "faithful": True, "speaker_attribution_supported": True, "recognition_noise_excluded": True,
-        "noise_review_reason": "无识别噪声", "unsupported_claims": [],
-        "child_adaptation_suitable": False, "child_adaptation_evidence_index": 1,
-        "child_adaptation_reason": "尚需核对实际父母角色映射"})
-    monkeypatch.setattr(p.llm_steps, "structurize_story", lambda **k: {"mechanism": "M6", "structure_type": "A", "structure_confidence": .95})
-    monkeypatch.setattr(p.llm_steps, "build_scene_contract", lambda **k: {})
-    monkeypatch.setattr(p, "sync_h3_from_scene_contract", lambda h3, *a, **k: (h3, []))
-    monkeypatch.setattr(p.llm_steps, "build_dialogue_seed", lambda **k: {"dialogue_confidence": .95})
-    audited = []
-    def audit(**kwargs):
-        audited.append(kwargs)
-        return {"pass": final_age_pass, "reject_reasons": [] if final_age_pass else ["mapped_roles_age_incompatible"]}
-    monkeypatch.setattr(p.gs_review, "audit_story", audit)
-    monkeypatch.setattr(p, "passes_funny_gate_from_payload", lambda *a, **k: (True, "ok"))
-    result = p.process_candidate(candidate, config=cfg, skip_transcript=True)
-    assert len(audited) == 1
-    stored = repo.get_by_source_id(source_id=sid)
-    assert stored["status"] == ("active" if final_age_pass else "rejected")
-    payload = stored["payload"]
-    assert payload["source_fidelity_audit"]["age_requires_mapping_review"] is True
-    assert payload["audit"]["pass"] is final_age_pass
-    assert result["status"] == stored["status"]
 
 
-@pytest.mark.parametrize("mode", ["recovered", "unverified", "protocol", "timeout"])
-def test_repair_semantic_feedback_stays_local_and_does_not_hide_execution_errors(tmp_path, monkeypatch, mode):
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    source = "妈妈问书收好了没有，孩子回答收好了。" * 10
-    path = tmp_path / "source.txt"
-    path.write_text(source)
-    repaired_path = path.with_suffix(".repaired.txt")
-    repaired_path.write_text("previous verified text")
-    cfg = Config()
-    cfg.gold_story_transcript_repair = True
-    cfg.gold_story_transcript_dir = tmp_path
-    candidate = VideoCandidate(source="bili", source_id="BV1AUDIT001", url="", title="收书", description="", view_count=1, reply_count=1, keyword="")
-    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
-    repairs = []
-    def repair(**kwargs):
-        repairs.append(kwargs)
-        return {"lines": [{"speaker": "未知", "text": source}], "repair_confidence": .9}
-    monkeypatch.setattr(p.llm_steps, "repair_transcript", repair)
-    audits = []
-    def audit(**kwargs):
-        audits.append(kwargs)
-        if mode == "protocol":
-            raise p.llm_steps.ModelOutputError("invalid audit schema")
-        if mode == "timeout":
-            raise TimeoutError("cloud timeout")
-        if len(audits) == 1 or mode == "unverified":
-            raise p.llm_steps.TranscriptRepairRejected("遗漏同一事件后续回应")
-        return {"faithful": True, "event_complete": True}
-    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", audit)
-    extracted = []
-    def extract(**kwargs):
-        extracted.append(kwargs)
-        raise p.llm_steps.SourceRejected("stop after verified repair")
-    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
-    result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
-        existing_row={"id": 1, "payload": {}},
-        clip_transcript={"transcript_path": str(path), "source_clip": {}})
-    expected = 2 if mode in {"recovered", "unverified"} else 1
-    assert len(repairs) == len(audits) == expected
-    assert all(item["transcript"] == source for item in repairs)
-    assert len(extracted) == int(mode == "recovered")
-    if expected == 2:
-        assert "遗漏同一事件后续回应" in repairs[1]["feedback"]
-    assert result["action"] == ("reject" if mode in {"recovered", "unverified"} else "error")
-    if mode == "unverified":
-        assert "repair_unverified" in result["error"]
-    if mode != "recovered":
-        assert repaired_path.read_text() == "previous verified text"
-    if mode in {"protocol", "timeout"}:
-        assert result["failure_kind"] == ("model_output" if mode == "protocol" else "execution")
 
 
-@pytest.mark.parametrize("change", ["none", "source", "source_id", "title", "description", "model", "min_chars", "clip_scope", "new_task"])
-def test_verified_upstream_stages_reuse_only_identical_task_inputs(tmp_path, monkeypatch, change):
-    from dataclasses import replace
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    source = "妈妈问孩子书是否收好了，孩子回答已经收好。" * 8
-    path = tmp_path / "source.txt"
-    path.write_text(source)
-    cfg = Config();cfg.gold_story_transcript_repair = True;cfg.gold_story_transcript_dir = tmp_path
-    candidate = VideoCandidate(source="bili", source_id="BV1CACHE0001", url="", title="收书", description="", view_count=1, reply_count=1, keyword="")
-    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
-    calls = {"repair": 0, "extract": 0, "mapping": 0, "dedupe": 0}
-    def repair(**kwargs):
-        calls["repair"] += 1
-        return {"lines": [{"speaker": "未知", "text": kwargs["transcript"]}], "repair_confidence": .9}
-    def extract(**kwargs):
-        calls["extract"] += 1
-        return {"story_raw": kwargs["transcript"], "extract_confidence": .9}
-    def mapping(**kwargs):
-        calls["mapping"] += 1
-        raise p.llm_steps.ModelOutputError("downstream mapping invalid")
-    def dedupe(*args, **kwargs):
-        calls["dedupe"] += 1
-        return None
-    monkeypatch.setattr(p.llm_steps, "repair_transcript", repair)
-    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", lambda **k: {"faithful": True, "event_complete": True})
-    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
-    monkeypatch.setattr(p.llm_steps, "review_story_source", lambda **k: {"faithful": True})
-    monkeypatch.setattr(p.llm_steps, "structurize_story", mapping)
-    monkeypatch.setattr(p.repo_gold_story, "find_near_duplicate", dedupe)
-    cache = {}
-    clip = {"transcript_path": str(path), "source_clip": {"start_sec": 0, "end_sec": 30}}
-    def run():
-        return p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
-            existing_row={"id": 1, "payload": {}}, clip_transcript=clip, verified_stage_cache=cache)
-    initial = run()
-    assert initial["action"] == "error"
-    assert initial["transcript_repair_lines"] == [{"speaker":"未知","text":source}]
-    assert initial["transcript_repair_audit"]["event_complete"] is True
-    if change == "source":path.write_text(source + "妈妈答应了。")
-    elif change == "source_id":candidate = replace(candidate, source_id="BV1CACHE0002")
-    elif change == "title":candidate = replace(candidate, title="整理书本")
-    elif change == "description":candidate = replace(candidate, description="新的简介")
-    elif change == "model":cfg.gold_story_transcript_repair_model = "different-model"
-    elif change == "min_chars":cfg.gold_story_audit_min_story_raw_chars += 20
-    elif change == "clip_scope":clip["source_clip"]["start_sec"] = 1
-    elif change == "new_task":cache = {}
-    assert run()["action"] == "error"
-    assert calls["mapping"] == 4 and calls["dedupe"] == 2
-    assert calls["repair"] == (1 if change in {"none", "min_chars"} else 2)
-    assert calls["extract"] == (1 if change == "none" else 2)
 
 
-@pytest.mark.parametrize("failed_stage", ["h0c", "h2"])
-def test_unverified_outputs_are_never_checkpointed(tmp_path, monkeypatch, failed_stage):
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    source = "妈妈请孩子收书，孩子回应知道了。" * 10
-    path = tmp_path / "source.txt";path.write_text(source)
-    cfg = Config();cfg.gold_story_transcript_repair = True;cfg.gold_story_transcript_dir = tmp_path
-    candidate = VideoCandidate(source="bili", source_id="BV1CACHE0001", url="", title="收书", description="", view_count=1, reply_count=1, keyword="")
-    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
-    calls = {"repair": 0, "extract": 0}
-    def repair(**kwargs):
-        calls["repair"] += 1
-        return {"lines": [{"speaker": "未知", "text": source}], "repair_confidence": .9}
-    def repair_audit(**kwargs):
-        if failed_stage == "h0c":raise p.llm_steps.ModelOutputError("audit protocol invalid")
-        return {"faithful": True, "event_complete": True}
-    def extract(**kwargs):
-        calls["extract"] += 1
-        return {"story_raw": source}
-    def source_audit(**kwargs):
-        raise p.llm_steps.ModelOutputError("H2 source_unfaithful: unsupported fact")
-    monkeypatch.setattr(p.llm_steps, "repair_transcript", repair)
-    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", repair_audit)
-    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
-    monkeypatch.setattr(p.llm_steps, "review_story_source", source_audit)
-    cache = {}
-    for _ in range(2):
-        result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
-            existing_row={"id": 1, "payload": {}}, clip_transcript={"transcript_path": str(path), "source_clip": {}}, verified_stage_cache=cache)
-        assert result["action"] == "error"
-    assert failed_stage not in cache
-    assert calls["repair"] == (2 if failed_stage == "h0c" else 1)
-    assert calls["extract"] == (0 if failed_stage == "h0c" else 4)
 
 
 def test_manual_retry_keeps_verified_stage_checkpoint_in_same_task(monkeypatch):
@@ -2469,7 +2037,7 @@ def test_collection_retry_checkpoint_is_per_clip_and_content_rejects_stay_reject
     cfg = Config();cfg.gold_story_media_workspace = tmp_path
     candidate = VideoCandidate(source="bili", source_id="BV1CACHE0001", url="", title="合集", description="", view_count=1, reply_count=1, keyword="", duration_sec=100)
     clips = [{"start_sec": 0, "end_sec": 10}, {"start_sec": 20, "end_sec": 30}]
-    monkeypatch.setattr(tx, "collection_source", lambda *a: {"segments": [], "duration_sec": 100})
+    monkeypatch.setattr(tx, "collection_source", lambda *a: {"segments": [], "duration_sec": 100, "video_path": "/synthetic/original.mp4"})
     monkeypatch.setattr(p.llm_steps, "select_collection_clips", lambda *a, **k: clips)
     monkeypatch.setattr(tx, "transcribe_collection_clip", lambda sid, media, clip, cfg: {"source_clip": clip})
     monkeypatch.setattr(p.time, "sleep", lambda *a: None)
@@ -2493,141 +2061,13 @@ def test_collection_retry_checkpoint_is_per_clip_and_content_rejects_stay_reject
     assert seen[0][0] is not seen[20][0]
 
 
-def test_verified_source_resolution_survives_later_stage_retry(tmp_path, monkeypatch):
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    source = "妈妈问书是否收好，孩子回答收好了。" * 10
-    path = tmp_path/"source.txt";path.write_text(source)
-    cfg = Config();cfg.gold_story_transcript_repair = True;cfg.gold_story_transcript_dir = tmp_path
-    candidate = VideoCandidate(source="bili", source_id="BV1CACHE0001", url="", title="收书", description="", view_count=1, reply_count=1, keyword="")
-    monkeypatch.setattr(p, "automatic_candidate_reject_reason", lambda *a: None)
-    previous = []
-    def reconcile(*args, **kwargs):
-        previous.append(kwargs["previous"])
-        return {"status": "resolved", "text": source, "marker": "verified source evidence"}
-    monkeypatch.setattr(p.llm_steps, "reconcile_transcripts", reconcile)
-    monkeypatch.setattr(p.llm_steps, "repair_transcript", lambda **k: {"lines": [{"speaker": "未知", "text": source}], "repair_confidence": .9})
-    monkeypatch.setattr(p.llm_steps, "review_transcript_repair", lambda **k: {"faithful": True, "event_complete": True})
-    monkeypatch.setattr(p.llm_steps, "extract_story_raw", lambda **k: {"story_raw": source})
-    monkeypatch.setattr(p.llm_steps, "review_story_source", lambda **k: {"faithful": True})
-    monkeypatch.setattr(p.repo_gold_story, "find_near_duplicate", lambda *a, **k: None)
-    def mapping(**kwargs):raise p.llm_steps.ModelOutputError("invalid mapping")
-    monkeypatch.setattr(p.llm_steps, "structurize_story", mapping)
-    clip = {"transcript_path": str(path), "source_clip": {}, "cross_check": {"available": True, "passed": False},
-            "transcript_candidates": [{"source": "ocr", "text": source}, {"source": "asr", "text": source}]}
-    cache = {}
-    for _ in range(2):
-        assert p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
-            existing_row={"id": 1, "payload": {}}, clip_transcript=clip, verified_stage_cache=cache)["action"] == "error"
-    assert previous[0] is None
-    assert previous[1]["marker"] == "verified source evidence"
-
-
-def test_semantic_source_failure_is_local_rejection_without_upstream_retry(tmp_path, monkeypatch):
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    cfg = Config(); cfg.gold_story_transcript_dir = tmp_path; cfg.gold_story_transcript_repair = False
-    sid = "BV1RETRY0001"; (tmp_path / (sid + '.txt')).write_text("妈妈：关灯睡觉\n孩子：知道了")
-    candidate = VideoCandidate(source="bili", source_id=sid, url="", title="姐弟日常", description="", view_count=0, reply_count=0, keyword="")
-    monkeypatch.setattr(p, "_existing_source", lambda *a: False)
-    attempts = []
-    def extract(**kwargs):
-        attempts.append(kwargs)
-        return {"story_raw": "门铃响了，孩子跑出去开门。"}
-    def audit(**kwargs): raise p.llm_steps.StorySourceRejected("H2 source_unfaithful: 门铃响了")
-    monkeypatch.setattr(p.llm_steps, "extract_story_raw", extract)
-    monkeypatch.setattr(p.llm_steps, "review_story_source", audit)
-    monkeypatch.setattr(p.llm_steps, "structurize_story", lambda **k: pytest.fail("unfaithful source reached H3"))
-    result = p.process_candidate(candidate, config=cfg)
-    assert result["action"] == "reject" and "faithful_source_summary_unavailable" in result["reason"]
-    assert not result.get("retryable", False)
-    assert len(attempts) == 2
-    assert not attempts[0]["source_feedback"]
-    assert "门铃响了" in attempts[1]["source_feedback"]
-
-
-@pytest.mark.parametrize("mode", ["recover", "same", "unresolved", "protocol"])
-@pytest.mark.parametrize("lexical_pass", [False, True])
-def test_h0c_reselects_existing_source_once_without_new_ocr(tmp_path, monkeypatch, mode, lexical_pass):
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    from app.services.gold_story.transcript import transcript as tx
-    cfg = Config();cfg.gold_story_transcript_dir=tmp_path;cfg.gold_story_transcript_repair=True
-    cfg.gold_story_transcript_cross_check=True
-    sid="BV1RESELECT1";path=tmp_path/(sid+".txt");path.write_text("含混语音")
-    evidence=[{"source":"asr","text":"含混语音"},{"source":"ocr","text":"完整问答"}]
-    metadata={"cross_check":{"available":True,"passed":lexical_pass},"transcript_candidates":evidence,"transcript_backend":"asr"}
-    monkeypatch.setattr(tx,"read_transcript_metadata",lambda *a:metadata)
-    monkeypatch.setattr(p,"automatic_candidate_reject_reason",lambda *a:None)
-    monkeypatch.setattr(p,"transcribe_bilibili",lambda *a,**k:pytest.fail("不得重跑转写"))
-    calls=[]
-    def reconcile(*a,**k):
-        calls.append(k)
-        if k.get("selection_feedback"):
-            if mode=="protocol":raise p.llm_steps.ModelOutputError("invalid source review")
-            if mode=="unresolved":return {"status":"unresolved"}
-            if mode=="recover":return {"status":"resolved","source":"ocr","text":"完整问答"}
-        if k.get("previous"):return k["previous"]
-        return {"status":"resolved","source":"asr","text":"含混语音"}
-    monkeypatch.setattr(p.llm_steps,"reconcile_transcripts",reconcile)
-    def repair(**k):
-        if k["transcript"]=="含混语音":
-            raise p.llm_steps.SourceRejected("H0c source_unusable: scene contains uncertain lines",recognition_uncertain=True)
-        return {"lines":[{"speaker":"未知","text":"完整问答"}],"repair_confidence":.9}
-    monkeypatch.setattr(p.llm_steps,"repair_transcript",repair)
-    audited=[]
-    monkeypatch.setattr(p.llm_steps,"review_transcript_repair",lambda **k:audited.append(k) or {"faithful":True,"event_complete":True})
-    def extract(**k):
-        assert k["source_grounded"] is True
-        raise p.llm_steps.SourceRejected("H2 unrelated content gate")
-    monkeypatch.setattr(p.llm_steps,"extract_story_raw",extract)
-    candidate=VideoCandidate(source="bili",source_id=sid,url="",title="问答",description="",view_count=1,reply_count=1,keyword="")
-    result=p.process_candidate(candidate,config=cfg,overwrite_existing=True,existing_row={"id":1,"payload":{}})
-    assert sum(bool(x.get("selection_feedback")) for x in calls)==1
-    assert result["action"]==("error" if mode=="protocol" else "reject")
-    assert len(audited)==int(mode=="recover")
-    if mode=="recover":assert result["reason"]=="H2 unrelated content gate"
-    if mode=="unresolved":
-        assert result["stage"]=="H0b" and result["reason"]=="transcript_conflict"
 
 
 
-def test_verified_original_event_is_not_rewritten_by_h2(tmp_path,monkeypatch):
-    from app.config import Config
-    from app.services.gold_story.collect import pipeline as p
-    from app.services.gold_story.collect.search import VideoCandidate
-    from app.services.gold_story.transcript import format_dialogue_transcript
-    cfg=Config();cfg.gold_story_transcript_dir=tmp_path;cfg.gold_story_transcript_repair=True
-    source="谁的照片？\n照片里的人就是妈妈。";path=tmp_path/"source.txt";path.write_text(source)
-    lines=[{"speaker":"未知","text":x,"source_quote":x,"status":"ok"} for x in source.splitlines()]
-    plan={"source_type":"field","confidence":.85,"source_hash":"frozen","version":"literal_source_event_v2"}
-    from app.services.gold_story.collect import source_roles
-    monkeypatch.setattr(source_roles,"build_ledger",lambda *_a:{"version":"test-ledger"})
-    monkeypatch.setattr(p,"automatic_candidate_reject_reason",lambda *a:None)
-    def repair(**kwargs):
-        assert kwargs["source_guarded"] is True
-        return {"lines":lines,"event_plan":plan,"repair_confidence":.85}
-    monkeypatch.setattr(p.llm_steps,"repair_transcript",repair)
-    def review(**kwargs):
-        assert kwargs["event_plan"] is plan
-        return {"faithful":True,"event_complete":True}
-    monkeypatch.setattr(p.llm_steps,"review_transcript_repair",review)
-    monkeypatch.setattr(p.llm_steps,"extract_story_raw",lambda **k:pytest.fail("不应重写已核实原文"))
-    monkeypatch.setattr(p.llm_steps,"review_story_source",lambda **k:pytest.fail("逐字事实稿不应再猜身份"))
-    monkeypatch.setattr(p.repo_gold_story,"find_near_duplicate",lambda *a,**k:None)
-    def structure(**kwargs):
-        assert kwargs["story_raw"]==format_dialogue_transcript(lines)
-        raise p.llm_steps.SourceRejected("H3 classification unavailable",diagnostics={"candidate":{"reason":"无可拍冲突"}})
-    monkeypatch.setattr(p.llm_steps,"structurize_story",structure)
-    candidate=VideoCandidate(source="bili",source_id="BV1LITERAL01",url="",title="照片",description="",view_count=1,reply_count=1,keyword="")
-    result=p.process_candidate(candidate,config=cfg,overwrite_existing=True,existing_row={"id":1,"payload":{}},
-        clip_transcript={"transcript_path":str(path),"source_clip":{}},skip_transcript=True)
-    assert result["action"]=="reject"
-    assert result["diagnostics"]["transcript"]==format_dialogue_transcript(lines)
-    assert result["diagnostics"]["candidate"]["reason"]=="无可拍冲突"
+
+
+
+
 
 
 def test_reimport_rejection_persists_current_transcript_and_candidate_diagnostics(app_ctx):

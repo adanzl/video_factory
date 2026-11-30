@@ -144,6 +144,11 @@ def _validate_ledger(data: dict[str, Any], evidence: dict[int, str], plan: dict[
 
 
 def binding_errors(seed: list[Any], ledger: dict[str, Any], contract: dict[str, Any]) -> list[str]:
+    if ledger.get("source_actor_registry") is True:
+        # Fact IDs are provenance hints, not semantic proof. Requiring a citation for every
+        # paraphrase/action recreates the removed verbatim gate. H4 compares actual meaning
+        # to every required fact and closing; it does not trust reference presence.
+        return []
     turns = {row["id"]: row for row in ledger["turns"]}
     roles = ledger["roles"]
     witness = {name for name in ("昭昭", "灿灿")
@@ -211,10 +216,13 @@ def validate_cast(cast: Any, ledger: dict[str, Any]) -> dict[str, str]:
     required_ids = set(ledger["closing_turn_ids"])
     required_owners = {turn["role"] for turn in ledger["turns"]
                        if turn["role"] in owners and (turn["source_line"] in required_lines or turn["id"] in required_ids)}
+    if ledger.get("source_actor_registry") is True:
+        owners = set(ledger["roles"])
+        required_owners = set(ledger.get("required_source_actor_ids", []))
     if cast is None and not owners:
         cast = {}
     if not isinstance(cast, dict) or not required_owners.issubset(cast) or not set(cast).issubset(owners):
-        raise llm.ModelOutputError("source role cast must cover required source owners, without invented owners: " + str(sorted(required_owners)))
+        raise llm.ModelOutputError("source role cast must cover required source owners, without invented owners: " + str(sorted(required_owners)) + "; received=" + str(cast)[:400])
     if any(not isinstance(actor, str) or actor not in {"昭昭", "灿灿", "妈妈", "爸爸"} for actor in cast.values()):
         raise llm.ModelOutputError("source role cast invalid actor")
     if len(set(cast.values())) != len(cast):

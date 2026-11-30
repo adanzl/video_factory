@@ -1438,7 +1438,7 @@ def test_source_contract_receives_complete_original_context(monkeypatch):
         assert original in user
         assert "强制 remap" not in system
         assert llm_steps.GOLD_H3A_SCENE_SNIPPET not in user
-        assert "讲解者、剪辑字幕与画外评论不是现场角色发言" in system
+        assert "明确剧情说明也不是现场角色原话" in system
         return deepcopy(_grounded_contract())
     monkeypatch.setattr(llm_steps, "_chat_json", chat)
     llm_steps.build_scene_contract(story_raw="妈妈问、孩子答。", h3={"structure_type": "N"},
@@ -1657,7 +1657,7 @@ def test_source_witness_reactions_are_programmatically_marked_as_adaptation(monk
     witness=[r for r in actual if r["speaker"]=="灿灿"]
     assert witness and all(r.get("source_origin")=="synthetic"for r in witness)
     assert [(r["speaker"],r["intent"])for r in actual]==[(r["speaker"],r["intent"])for r in seed]
-    assert "witness_only"in llm_steps._SOURCE_ADAPTATION_RULES and "不能作为来源事实证据"in llm_steps._SOURCE_ADAPTATION_RULES
+    assert "witness_only"in llm_steps._SOURCE_ADAPTATION_RULES and "不提供来源事实证据"in llm_steps._SOURCE_ADAPTATION_RULES
 
 
 @pytest.mark.parametrize("supported", [True, False])

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import hashlib
 import copy
 import json
 import time
@@ -36,15 +35,7 @@ from app.services.gold_story.collect.search import (
 from app.services.gold_story.export_story import export_story_files
 from app.services.gold_story.scene import sanitize_banned_literals
 from app.services.gold_story.structure_resolve import sync_h3_from_scene_contract
-from app.services.gold_story.transcript import (
-    repaired_transcript_path,
-    save_repaired_transcript,
-    format_dialogue_transcript,
-    transcribe_bilibili,
-)
 from app.services.gold_story.transcript.download import VideoTooLongError, normalize_bv
-from app.services.gold_story.transcript.aliyun import NoSpeechError, TEXT_FORMAT_VERSION
-from app.services.gold_story.transcript.merge import ASR_QUALITY_VERSION
 
 logger = logging.getLogger(__name__)
 
@@ -86,10 +77,6 @@ def _stops_collection(outcome: dict[str, Any]) -> bool:
             and outcome.get("failure_kind") != "model_output")
 
 
-def _read_transcript(path: Path) -> str:
-    if not path.is_file():
-        return ""
-    return path.read_text(encoding="utf-8").strip()
 
 
 def _existing_source(source: str, source_id: str) -> bool:
@@ -108,7 +95,7 @@ def _export_collection_result(row: dict[str, Any], config: Config) -> dict[str, 
 
 def _process_collection(candidate: VideoCandidate, *, config: Config,
                         existing_row: dict[str, Any] | None, overwrite_existing: bool) -> dict[str, Any]:
-    from app.services.gold_story.transcript.transcript import collection_source, transcribe_collection_clip, CollectionIndexUnavailable
+    from app.services.gold_story.transcript.transcript import collection_source, CollectionIndexUnavailable
     base = {"source_id": candidate.source_id, "title": candidate.title, "keyword": candidate.keyword}
     limit = config.gold_story_collection_max_duration_sec
     if limit <= 0 or candidate.duration_sec > limit:
@@ -132,7 +119,17 @@ def _process_collection(candidate: VideoCandidate, *, config: Config,
         record()
         for clip in clips:
             active_clip = clip
-            tx = transcribe_collection_clip(candidate.source_id, media, clip, config)
+            # The timed index only selects a window. Prepare that original window once;
+            # source_record reads its real frames/audio, without another ASR/OCR pass.
+            start, end = float(clip["start_sec"]), float(clip["end_sec"])
+            if not 0 <= start < end <= float(media["duration_sec"]) or end - start > 120:
+                raise ValueError("invalid collection clip range")
+            provenance = {"source_id": candidate.source_id, "start_sec": start, "end_sec": end,
+                          "duration_sec": end - start, "time_basis": "original_video_seconds",
+                          "localization": {"use": "boundary_only_not_story_evidence", **clip}}
+            tx = {"transcript_path": str(config.gold_story_transcript_dir / (candidate.source_id + ".txt")),
+                  "source_clip": provenance, "video_path": media["video_path"],
+                  "event_window": {"start_sec": start, "end_sec": end}, "source_time_origin_sec": 0}
             outcome = process_candidate(candidate, config=config, overwrite_existing=overwrite_existing,
                 existing_row=existing_row, clip_transcript=tx, verified_stage_cache={})
             attempts.append({"clip": tx["source_clip"], "attempt": 1, **outcome})
@@ -174,11 +171,6 @@ def _collection_usage(function):
     return wrapped
 
 
-def _verified_stage_key(stage: str, config: Config, *inputs: Any) -> str:
-    models = (config.llm_provider, config.deepseek_model, config.deepseek_pro_model,
-              config.agnes_llm_model, config.gold_story_transcript_repair_model)
-    body = json.dumps(("literal_source_event_v2", stage, models, inputs), ensure_ascii=False, sort_keys=True, default=str)
-    return hashlib.sha256(body.encode()).hexdigest()
 
 
 def _checkpoint_call(records: list[dict[str, Any]], stage: str, function, *args, **kwargs):
@@ -210,53 +202,6 @@ def _checkpoint_call(records: list[dict[str, Any]], stage: str, function, *args,
     raise AssertionError("unreachable stage retry")
 
 
-def _repair_transcript_with_audit(*, title: str, transcript: str, description: str,
-                                  feedback: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    """语义返修仅重做整理，已完成的下载、识别和来源裁决不重复。"""
-    for attempt in range(2):
-        repaired = llm_steps.repair_transcript(
-            title=title, transcript=transcript, description=description,
-            require_complete_scene=True, feedback=feedback, source_guarded=True,
-        )
-        try:
-            audit = llm_steps.review_transcript_repair(
-                transcript=transcript, repaired=format_dialogue_transcript(repaired["lines"]),
-                **({"event_plan": repaired["event_plan"]} if repaired.get("event_plan") else {}),
-            )
-            if repaired.get("event_plan"):
-                discarded = set(audit.get("discardable_source_lines", []))
-                plan = repaired["event_plan"]
-                pairs = list(zip(plan.get("kept_lines", []), repaired["lines"]))
-                removed = [idx for idx, _ in pairs if idx in discarded]
-                if removed:
-                    repaired["lines"] = [row for idx, row in pairs if idx not in discarded]
-                    noise = {row["line"]: row for row in plan.get("noise_lines", [])}
-                    noise.update({idx: {"line": idx, "reason": audit["noise_review_reason"]} for idx in removed})
-                    repaired["event_plan"] = {**plan, "kept_lines": [idx for idx, _ in pairs if idx not in discarded],
-                        "required_lines": [idx for idx in plan.get("required_lines", []) if idx not in discarded],
-                        "noise_lines": list(noise.values())}
-                    repaired["scene_line_indices"] = repaired["event_plan"]["kept_lines"]
-                    repaired["unusable_lines"] = len(noise)
-                    audit["independently_removed_noise_lines"] = removed
-            if repaired.get("event_plan") and type(audit.get("closing_line")) is int:
-                # 最终收束采用独立原文审核的定位，不让定位员较早的终点覆盖已保留的后续回应。
-                repaired["event_plan"] = {**repaired["event_plan"],
-                    "opening_line": audit["opening_line"], "closing_line": audit["closing_line"],
-                    "required_lines": sorted(set(repaired["event_plan"].get("required_lines", []))
-                                             | set(audit.get("required_source_lines", []))
-                                             | {audit["opening_line"], audit["closing_line"]})}
-            return repaired, audit
-        except llm_steps.TranscriptRepairRejected as exc:
-            if attempt:
-                raise llm_steps.SourceRejected(
-                    "H0c repair_unverified: 两次整理未通过独立来源审核：" + str(exc)
-                ) from exc
-            feedback = (
-                "上一版整理未通过独立审核：" + str(exc)
-                + "\n请对照完整原文重新确定所选事件及其边界，保留同一事项的后续回应和结果；"
-                "不同独立事件不必串联，不得为了满足审核补造事实。\n" + feedback
-            )
-    raise RuntimeError("H0c semantic repair budget invalid")
 
 
 @_collection_usage
@@ -276,12 +221,11 @@ def process_candidate(
     clip_transcript: dict[str, Any] | None = None,
     require_subtitles: bool = False,
 ) -> dict[str, Any]:
-    """单条 BV：H0b → H0c → H2 → H3 → H3a → H3b → H4a → H4。
+    """单条 BV：原片事实缓存 → H3 → H3a → H3b → H4a → H4。
 
     overwrite_existing=True 时走已入库回写，不插入新行。
     """
     cfg = config or Config()
-    stage_cache = verified_stage_cache if verified_stage_cache is not None else {}
     base: dict[str, Any] = {
         "source_id": candidate.source_id,
         "title": candidate.title,
@@ -346,334 +290,61 @@ def process_candidate(
             "duration_sec": duration_sec,
         }
 
+    from . import source_record
+    from app.services.gold_story.transcript.transcript import read_transcript_metadata
     transcript_path = cfg.gold_story_transcript_dir / f"{candidate.source_id}.txt"
-    transcript_text = _read_transcript(transcript_path)
-    tx: dict[str, Any] | None = clip_transcript
+    tx = clip_transcript
     if tx is not None:
         transcript_path = Path(str(tx["transcript_path"]))
-        transcript_text = _read_transcript(transcript_path)
-
-    need_transcript = tx is None and (force_transcript or (not transcript_text and not skip_transcript))
-    if tx is None and transcript_text and not skip_transcript and cfg.gold_story_asr_provider == "fun-asr":
-        from app.services.gold_story.transcript.transcript import read_transcript_metadata
-        cached = read_transcript_metadata(cfg, candidate.source_id, transcript_path)
-        if (cached.get("asr_provider") != "fun-asr" or
-                (not cfg.gold_story_transcript_cross_check and
-                  (cached.get("asr_text_format") != TEXT_FORMAT_VERSION
-                   or cached.get("asr_quality_version") != ASR_QUALITY_VERSION))):
-            need_transcript = True
-    if need_transcript:
-        try:
-            tx = transcribe_bilibili(
-                candidate.source_id,
-                config=cfg,
-                skip_existing=not force_transcript,
-                **({"require_subtitles": True} if require_subtitles else {}),
-            )
-            if tx.get("action") in {"ok", "skip"}:
-                transcript_path = Path(str(tx.get("transcript_path") or transcript_path))
-                transcript_text = _read_transcript(transcript_path)
-            else:
-                return {**base, "action": "error", "stage": "H0b", "error": tx, "retryable": False}
-        except VideoTooLongError as exc:
-            if allow_collection:
-                return _process_collection(candidate, config=cfg, existing_row=existing_row,
-                                           overwrite_existing=overwrite_existing)
-            logger.info(
-                "gold_story h0b skip bvid=%s reason=too_long: %s",
-                candidate.source_id,
-                exc,
-            )
-            return {
-                **base,
-                "action": "reject",
-                "stage": "H0b",
-                "reason": "too_long",
-                "error": str(exc),
-            }
-        except NoSpeechError as exc:
-            return {**base, "action": "reject", "stage": "H0b", "reason": "source_unusable:no_speech", "error": str(exc)}
-        except Exception as exc:
-            logger.warning(
-                "gold_story H0b failed bvid=%s: %s",
-                candidate.source_id,
-                exc,
-            )
-            return {**base, **_execution_failure(exc, "H0b")}
-
-    if not transcript_text:
-        return {**base, "action": "reject", "stage": "H0b", "reason": "source_unusable:empty_transcript"}
-
-    transcript_for_h2 = transcript_text
-    # 本轮未修复时不能继承上一轮成功的 confidence/path/notes。
+    metadata = read_transcript_metadata(cfg, candidate.source_id, transcript_path)
+    video_path = (tx or {}).get("video_path") or metadata.get("video_path") or (
+        str(transcript_path.parent / "clip.mp4") if clip_transcript is not None else
+        str(cfg.gold_story_media_workspace / "downloads" / (candidate.source_id + ".mp4")))
+    descriptor = {"source_id": candidate.source_id, "platform": candidate.source,
+                  "video_path": video_path, "source_clip": (tx or {}).get("source_clip"),
+                  "original_title": str((metadata.get("download") or {}).get("title") or candidate.title)}
+    if tx and tx.get("event_window") is not None:
+        descriptor.update(event_window=tx["event_window"], source_time_origin_sec=tx.get("source_time_origin_sec", 0))
     h0c_meta: dict[str, Any] = {
-        "transcript_repaired_path": None,
-        "transcript_repair_confidence": None,
-        "transcript_speakers": [],
-        "transcript_repair_notes": "",
-        "transcript_repair_lines": [],
-        "transcript_repair_audit": None,
-        "transcript_unusable_lines": None,
-        "transcript_scene_line_indices": None,
-        "transcript_scene_evidence": None,
-        "transcript_resolution": None,
-        "transcript_resolution_repair_audit": None,
-        "collection_stage_records": [],
-        "source_clip": (tx or {}).get("source_clip"),
+        "collection_stage_records": [], "source_clip": (tx or {}).get("source_clip"),
+        # Reimport must not leave an old repaired transcript as an apparent new source.
+        "transcript_repaired_path": None, "transcript_repair_confidence": None,
+        "transcript_speakers": [], "transcript_repair_notes": "", "transcript_repair_lines": [],
+        "transcript_repair_audit": None, "transcript_unusable_lines": None,
+        "transcript_scene_line_indices": None, "transcript_scene_evidence": None,
+        "transcript_resolution": None, "transcript_resolution_repair_audit": None,
+        "transcript_event_plan": None, "source_acoustic_hints": None,
+        "original_source_context": {"author_title": descriptor["original_title"]},
+        "source_inputs": ["original_video_audio"], "source_flow_version": source_record.VERSION,
     }
-    cross_check = (tx or {}).get("cross_check")
-    if tx is None:
-        from app.services.gold_story.transcript.transcript import read_transcript_metadata
-
-        metadata = read_transcript_metadata(cfg, candidate.source_id, transcript_path)
-        cross_check = metadata.get("cross_check")
-        if not metadata and existing_row:
-            cross_check = (existing_row.get("payload") or {}).get("transcript_cross_check")
-    transcript_failure = ""
-    transcript_failure_stage = "H0b"
-    resolution: dict[str, Any] | None = None
-    from app.services.gold_story.transcript.transcript import read_transcript_metadata
-    source_candidates = (tx or {}).get("transcript_candidates") or read_transcript_metadata(
-        cfg, candidate.source_id, transcript_path).get("transcript_candidates") or []
-    source_kinds = {row.get("source") for row in source_candidates if isinstance(row, dict) and str(row.get("text") or "").strip()}
-    if ((isinstance(cross_check, dict) and cross_check.get("available") and cross_check.get("passed") is False)
-            or source_kinds == {"ocr", "asr"} or resolution_cache is not None):
-        from app.services.gold_story.transcript.transcript import read_transcript_metadata
-
-        candidates = source_candidates
-        old_payload = (existing_row or {}).get("payload") or {}
-        previous = resolution_cache or stage_cache.get("resolution") or old_payload.get("transcript_resolution") or (old_payload.get("collect_failure") or {}).get("transcript_resolution")
-        try:
-            resolution = llm_steps.reconcile_transcripts(candidates or [], previous=previous)
-        except Exception as exc:
-            return {**base, **_execution_failure(exc, "H0b reconciliation"), "transcript_cross_check": cross_check}
-        h0c_meta["transcript_resolution"] = resolution
-        if resolution.get("status") != "resolved":
-            # 已完成来源审核但证据不足属于素材拒收；网络、模型格式与配置故障仍报 error。
-            return {**base, "action": "reject", "stage": "H0b", "reason": "transcript_conflict",
-                    "error": "来源审核未通过：" + str(resolution.get("reason") or "两路原文无法确认完整事件"),
-                    "retryable": False, "transcript_cross_check": cross_check, "transcript_resolution": resolution}
-        stage_cache["resolution"] = copy.deepcopy(resolution)
-        if not cfg.gold_story_transcript_repair:
-            return {**base, "action": "error", "stage": "H0b", "reason": "transcript_conflict",
-                    "error": "来源已裁决，但未启用完整场景整理，无法继续采集", "retryable": False,
-                    "transcript_cross_check": cross_check, "transcript_resolution": resolution}
-        transcript_text = str(resolution["text"])
-        transcript_for_h2 = transcript_text
-    if transcript_for_h2 and cfg.gold_story_transcript_repair:
-        try:
-            repair_key = _verified_stage_key(
-                "h0c", cfg, candidate.source_id, candidate.title, candidate.description,
-                transcript_text, (clip_transcript or {}).get("source_clip"),
-            )
-            cached_repair = stage_cache.get("h0c")
-            if cached_repair and cached_repair["key"] == repair_key:
-                h0c, repair_audit = copy.deepcopy(cached_repair["value"])
-                logger.info("gold_story reuse verified H0c bvid=%s", candidate.source_id)
-            else:
-                h0c, repair_audit = _repair_transcript_with_audit(
-                    title=candidate.title, transcript=transcript_text,
-                    description=candidate.description, feedback=repair_feedback,
-                )
-                stage_cache["h0c"] = {"key": repair_key, "value": copy.deepcopy((h0c, repair_audit))}
-            h0c_meta["transcript_repair_audit"] = repair_audit
-            h0c_meta["transcript_event_plan"] = h0c.get("event_plan")
-            if resolution is not None:
-                h0c_meta["transcript_resolution_repair_audit"] = repair_audit
-            rep_path = (transcript_path.with_suffix(".repaired.txt") if clip_transcript is not None
-                        else repaired_transcript_path(cfg, candidate.source_id))
-            transcript_for_h2 = save_repaired_transcript(rep_path, h0c["lines"])
-            h0c_meta.update({
-                "transcript_repaired_path": str(rep_path),
-                "transcript_repair_confidence": h0c.get("repair_confidence"),
-                "transcript_speakers": h0c.get("speakers") or [],
-                "transcript_repair_notes": h0c.get("repair_notes") or "",
-                "transcript_unusable_lines": h0c.get("unusable_lines") or 0,
-                "transcript_scene_line_indices": h0c.get("scene_line_indices"),
-                "transcript_scene_evidence": h0c.get("scene_evidence"),
-                "transcript_repair_lines": h0c["lines"],
-            })
-        except Exception as exc:
-            logger.warning(
-                "gold_story H0c failed bvid=%s: %s",
-                candidate.source_id,
-                exc,
-            )
-            if not isinstance(exc, llm_steps.SourceRejected):
-                return {**base, **_execution_failure(exc, "H0c"), "transcript_resolution": resolution,
-                        "transcript_cross_check": cross_check}
-            recognition_uncertain = exc.recognition_uncertain or str(exc).startswith((
-                "H0c low repair_confidence=", "H0c no usable transcript lines",
-                "H0c source_unusable: scene contains uncertain lines",
-                "H0c source_unusable: scene contains unintelligible lines",
-            ))
-            evidence = tx or {}
-            if recognition_uncertain and not evidence:
-                from app.services.gold_story.transcript.transcript import read_transcript_metadata
-                evidence = read_transcript_metadata(cfg, candidate.source_id, transcript_path)
-            # 已有两路原文而选中一路仍语义含混时，重新裁决一次；不重新识别，不拼接证据。
-            if clip_transcript is None:
-                from app.services.gold_story.transcript.transcript import read_transcript_metadata
-                candidates = evidence.get("transcript_candidates") or read_transcript_metadata(
-                    cfg, candidate.source_id, transcript_path).get("transcript_candidates") or []
-                evidence_key = _verified_stage_key("source_reselection", cfg, candidates)
-                available_sources = {row.get("source") for row in candidates if isinstance(row, dict) and str(row.get("text") or "").strip()}
-                if available_sources == {"asr", "ocr"} and stage_cache.get("source_reselection") != evidence_key:
-                    stage_cache["source_reselection"] = evidence_key
-                    try:
-                        reconsidered = llm_steps.reconcile_transcripts(candidates, selection_feedback=(
-                            "上次选中" + str((resolution or {}).get("source") or evidence.get("transcript_backend") or "") + "，整理未通过：" + str(exc)),
-                            _preferred_source="asr" if (resolution or {}).get("source") == "ocr" else "ocr")
-                    except Exception as selection_exc:
-                        return {**base, **_execution_failure(selection_exc, "H0b reconciliation")}
-                    if (reconsidered.get("status") == "resolved"
-                            and reconsidered.get("text") != transcript_text):
-                        return process_candidate(candidate, config=cfg, overwrite_existing=overwrite_existing,
-                            existing_row=existing_row, allow_collection=allow_collection,
-                            verified_stage_cache=stage_cache, resolution_cache=reconsidered)
-                    if reconsidered.get("status") != "resolved":
-                        return {**base, "action": "reject", "stage": "H0b", "reason": "transcript_conflict",
-                                "error": "两路转写未能确认一致的关键问答：" + str(reconsidered.get("reason") or "来源裁决未通过"),
-                                "transcript_cross_check": cross_check, "transcript_resolution": reconsidered}
-                    resolution = reconsidered
-            asr_primary = isinstance(cross_check, dict) and cross_check.get("reason") == "asr_primary_subtitle_check_not_requested"
-            # 双路已完成来源裁决时，OCR 已参与审核；重跑同份证据不能修复语义缺失。
-            unused_ocr = evidence.get("transcript_backend") == "asr" and any(
-                row.get("source") == "ocr" and str(row.get("text") or "").strip()
-                for row in (evidence.get("transcript_candidates") or []) if isinstance(row, dict)
-            )
-            if (recognition_uncertain and not require_subtitles and not skip_transcript and clip_transcript is None
-                    and cfg.gold_story_ocr_enabled and cfg.gold_story_asr_provider == "fun-asr"
-                    and (asr_primary or unused_ocr) and resolution is None):
-                from app.services.gold_story.transcript.ocr import ocr_models_ready
-
-                video = cfg.gold_story_media_workspace / "downloads" / f"{candidate.source_id}.mp4"
-                if video.is_file() and ocr_models_ready(cfg):
-                    # 机读质量高不代表语义完整。只对识别含混的 ASR 补一次真实字幕证据，避免几何漏检；
-                    # 显式恢复标记防止递归补救；双路仅限本任务，不改配置或跳过来源审核。
-                    recovery_cfg = copy.copy(cfg)
-                    recovery_cfg.gold_story_transcript_cross_check = True
-                    logger.info("gold_story semantic ASR rejection retries subtitle evidence bvid=%s", candidate.source_id)
-                    recovered = process_candidate(
-                        candidate, config=recovery_cfg, overwrite_existing=overwrite_existing,
-                        force_transcript=True, existing_row=existing_row, allow_collection=allow_collection,
-                        require_subtitles=True, verified_stage_cache=stage_cache,
-                    )
-                    return {**recovered, "source_recovery": {"method": "subtitle_after_asr_rejection", "asr_rejection": str(exc)}}
-            transcript_failure = str(exc)
-            transcript_failure_stage = "H0c"
-            transcript_for_h2 = ""
-
-    source_inputs = []
-    if transcript_for_h2:
-        source_inputs.append("transcript")
-    if str(candidate.description or "").strip():
-        source_inputs.append("description")
-    if any(str(reply or "").strip() for reply in candidate.top_replies):
-        source_inputs.append("replies")
-    if transcript_failure or not transcript_for_h2.strip():
-        return {**base, "action": "reject", "stage": transcript_failure_stage,
-                "reason": "source_unusable", "error": transcript_failure or "empty repaired transcript",
-                "transcript_cross_check": cross_check, "transcript_resolution": resolution}
-    h0c_meta.update({
-        "transcript_status": "unusable" if transcript_failure else ("usable" if transcript_for_h2 else "missing"),
-        "transcript_failure_reason": transcript_failure or None,
-        "source_inputs": source_inputs,
-    })
-
+    cross_check = None
+    transcript_text = ""
+    transcript_for_h2 = ""
     try:
-        summary_key = _verified_stage_key(
-            "h2", cfg, candidate.source_id, candidate.title, candidate.description,
-            list(candidate.top_replies), transcript_text, transcript_for_h2,
-            (clip_transcript or {}).get("source_clip"), cfg.gold_story_audit_min_story_raw_chars,
-        )
-        cached_summary = stage_cache.get("h2")
-        if cached_summary and cached_summary["key"] == summary_key:
-            h2, source_audit = copy.deepcopy(cached_summary["value"])
-            story_raw_text = str(h2["story_raw"])
-            logger.info("gold_story reuse verified H2 bvid=%s", candidate.source_id)
-        else:
-            source_feedback = ""
-            for source_attempt in range(2):
-                literal_plan = h0c_meta.get("transcript_event_plan")
-                if isinstance(literal_plan, dict) and len(transcript_for_h2) <= 4000:
-                    h2 = {"story_raw": transcript_for_h2, "source_type": literal_plan["source_type"],
-                          "perspective": "direct_dialogue", "extract_confidence": literal_plan["confidence"],
-                          "has_complete_arc": True, "verification_method": "literal_source_event"}
-                    source_audit = {"faithful": True, "speaker_attribution_supported": None,
-                                    "speaker_attribution_status": "checked_in_actual_mapping_H4",
-                                    "verification_method": "literal_identity_and_independent_event_review",
-                                    "source_hash": literal_plan["source_hash"], "event_plan_version": literal_plan["version"],
-                                    "age_requires_mapping_review": True, "age_audit_scope": "actual_mapping_in_H4"}
-                    story_raw_text = transcript_for_h2
-                    break
-                h2 = llm_steps.extract_story_raw(
-                    title=candidate.title, transcript=transcript_for_h2,
-                    description=candidate.description, replies=list(candidate.top_replies),
-                    source_feedback=source_feedback,
-                    min_story_raw_chars=cfg.gold_story_audit_min_story_raw_chars,
-                    source_grounded=True,
-                )
-                story_raw_text = str(h2["story_raw"])
-                try:
-                    source_audit = llm_steps.review_story_source(transcript=transcript_for_h2, story_raw=story_raw_text)
-                    break
-                except llm_steps.SourceRejected:
-                    raise
-                except llm_steps.StorySourceRejected as exc:
-                    if source_attempt:
-                        raise llm_steps.SourceRejected("H2 faithful_source_summary_unavailable: " + str(exc)) from exc
-                    source_feedback = str(exc)
-                except ValueError as exc:
-                    if source_attempt or not str(exc).startswith("H2 source_unfaithful:"):
-                        raise
-                    source_feedback = str(exc)
-            stage_cache["h2"] = {"key": summary_key, "value": copy.deepcopy((h2, source_audit))}
+        record = _checkpoint_call(h0c_meta["collection_stage_records"], "source_facts",
+                                  source_record.get_record, descriptor, force=force_transcript)
+        h0c_meta["source_fact_record"] = record
+        source = source_record.require_usable(record)
+        role_ledger = source_record.compile_ledger(record)
+        # This is a source record, not a newly inferred summary. Each fact keeps its own identity.
+        story_raw_text = source_record.story_text(record)
+        transcript_for_h2 = source_record.format_source(record)
+        h0c_meta.update(source_fact_record=record, transcript_status="source_video_facts",
+                        transcript_failure_reason=None)
+        h2 = {"story_raw": story_raw_text, "source_type": source["source_type"],
+              "perspective": "source_facts", "extract_confidence": source["confidence"]}
+        source_type = source["source_type"]
+        source_audit = {"verification_method": source_record.VERSION,
+                        "source_record_hash": record["record_hash"],
+                        "speaker_attribution_status": "source_record_then_actual_mapping_H4",
+                        "source_evidence": record["evidence"]}
         self_id = int(existing_row["id"]) if existing_row and existing_row.get("id") else None
         near = repo_gold_story.find_near_duplicate(story_raw_text, exclude_id=self_id)
         if near:
-            return {
-                **base,
-                "action": "skip",
-                "reason": "duplicate_similar_story",
-                **({"id": self_id} if self_id is not None else {}),
-                "duplicate_id": near["id"],
-                "similar_source_id": near["source_id"],
-                "similar_ratio": near["ratio"],
-                "similar_lcs": near["lcs"],
-            }
-        source_type = str(h2.get("source_type") or "field").strip().lower()
-        role_ledger = None
-        event_plan = h0c_meta.get("transcript_event_plan")
-        if isinstance(event_plan, dict) and event_plan.get("version") == "literal_source_event_v2":
-            from .source_roles import build_ledger
-            from app.services.gold_story.transcript.aliyun import cached_speaker_evidence
-            metadata = read_transcript_metadata(cfg, candidate.source_id, transcript_path)
-            audio_value = metadata.get("audio_path")
-            source_title = str((metadata.get("download") or {}).get("title") or "").strip()
-            source_context = {"author_title": source_title} if source_title else None
-            if source_context:
-                h0c_meta["original_source_context"] = source_context
-            speaker_evidence = None
-            if audio_value:
-                try:
-                    speaker_evidence = cached_speaker_evidence(Path(audio_value), cfg)
-                except (OSError, ValueError, KeyError, TypeError) as evidence_error:
-                    logger.warning("gold_story acoustic hints unavailable bvid=%s: %s", candidate.source_id, evidence_error)
-            if speaker_evidence:
-                h0c_meta["source_acoustic_hints"] = speaker_evidence
-            role_key = _verified_stage_key("literal_reference_compiler_v1", cfg, event_plan,
-                                           h0c_meta["transcript_repair_lines"], speaker_evidence, source_context)
-            cached_roles = stage_cache.get("source_roles")
-            if cached_roles and cached_roles["key"] == role_key:
-                role_ledger = copy.deepcopy(cached_roles["value"])
-            else:
-                role_ledger = _checkpoint_call(
-                    h0c_meta["collection_stage_records"], "source_roles", build_ledger,
-                    h0c_meta["transcript_repair_lines"], event_plan,
-                    **({"speaker_evidence": speaker_evidence} if speaker_evidence else {}),
-                    **({"source_context": source_context} if source_context else {}))
-                stage_cache["source_roles"] = {"key": role_key, "value": copy.deepcopy(role_ledger)}
+            return {**base, "action": "skip", "reason": "duplicate_similar_story",
+                    **({"id": self_id} if self_id is not None else {}),
+                    "duplicate_id": near["id"], "similar_source_id": near["source_id"],
+                    "similar_ratio": near["ratio"], "similar_lcs": near["lcs"]}
         def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False, roles_replanned: bool = False, previous_structure: dict[str, Any] | None = None, previous_contract: dict[str, Any] | None = None):
             h3 = copy.deepcopy(previous_structure) if previous_structure is not None else _checkpoint_call(
                 h0c_meta["collection_stage_records"], "H3", llm_steps.structurize_story,
@@ -736,13 +407,16 @@ def process_candidate(
                     exc.retryable = False
                     raise
                 feedback = source_feedback + "\n原文角色/引用绑定错误，按同一来源账本局部重建契约与种子：" + str(exc)
-                return build_mapping(feedback, budget_replanned=budget_replanned, roles_replanned=True, previous_structure=h3)
+                reference_only = all("缺少有效source_refs" in error or "缺少原文关键发言引用" in error
+                                     or "最后一条来源台词" in error for error in exc.errors)
+                return build_mapping(feedback, budget_replanned=budget_replanned, roles_replanned=True,
+                                     previous_structure=h3, previous_contract=h3a if reference_only else None)
             return h3, h3a, h3b
 
         h3, h3a, h3b = build_mapping()
     except ValueError as exc:
         if not isinstance(exc, llm_steps.SourceRejected):
-            return {**base, **h0c_meta, **_execution_failure(exc, "LLM")}
+            return {**base, **h0c_meta, **_execution_failure(exc, next((row["stage"] for row in reversed(h0c_meta["collection_stage_records"]) if row.get("state") == "error"), "LLM"))}
         logger.info(
             "gold_story LLM reject bvid=%s reason=%s",
             candidate.source_id,
@@ -752,7 +426,7 @@ def process_candidate(
                 "diagnostics": {"transcript": transcript_for_h2, "source_event_plan": h0c_meta.get("transcript_event_plan"),
                                 **getattr(exc, "diagnostics", {})}}
     except Exception as exc:
-        return {**base, **h0c_meta, **_execution_failure(exc, "LLM")}
+        return {**base, **h0c_meta, **_execution_failure(exc, next((row["stage"] for row in reversed(h0c_meta["collection_stage_records"]) if row.get("state") == "error"), "LLM"))}
 
     try:
         audit = _checkpoint_call(
@@ -781,7 +455,9 @@ def process_candidate(
                 feedback += "\n角色映射失败：" + str(core_review.get("age_reason") or "角色行为不符合年龄身份")
                 feedback += "\n来源证据：" + str(core_review.get("source_age_evidence") or "")
             feedback += "\n" + core_feedback
-            repair_scope = "contract" if core_review.get("mapped_roles_age_compatible") is False else core_review.get("repair_scope")
+            repair_scope = core_review.get("repair_scope")
+            if core_review.get("mapped_roles_age_compatible") is False and repair_scope == "seed":
+                repair_scope = "contract"
             h3, h3a, h3b = build_mapping(
                 feedback, previous_structure=h3 if repair_scope in {"seed", "contract"} else None,
                 previous_contract=h3a if repair_scope == "seed" else None)
@@ -857,7 +533,7 @@ def process_candidate(
         return {**base, "action": "reject", "stage": "H4a", "reason": "audit_failed",
                 "audit_reasons": audit.get("reject_reasons") or [], "source_clip": clip_transcript.get("source_clip")}
 
-    transcript_backend = "faster-whisper"
+    transcript_backend = "qwen-omni-source-facts"
     if tx:
         transcript_backend = str(
             tx.get("transcript_backend") or tx.get("engine") or "faster-whisper"
