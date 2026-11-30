@@ -284,6 +284,8 @@ _H3_SYSTEM = (
     "M7 字面执行：须歪读跑偏且叮嘱方破规+原话回旋镖→D；"
     "**禁止**仅因出现「规矩/谁…谁…」就标 M7。\n"
     "M4 嘴硬心软：立规/互怼后真情或反转示好→对方愣住→暖收→G；"
+    "G按真情转折和嘴硬带软识别，不逐字匹配表情或动作词；原文已有的慌忙安抚、改口、短暂停顿等可承担反应功能。"
+    "G不要求仪式性和好，不能把H的条件施加给G；不能为满足公式补写来源没有的愣住、拥抱或道歉。"
     "立规后孩子争着帮忙/抢活、家长愣住暖心→M4+G（不是 M7+D）。\n"
     "M2 双规则/自私包装公平：须双方各执公平判据且同场回旋镖引原话→C；"
     "若收束为拒领点破表演公平→L；若收束为灵魂拷问问倒→M11+I。\n"
@@ -647,7 +649,7 @@ def _mechanism_table() -> str:
 
 def _type_catalog() -> str:
     lines = [
-        f"- {row['code']} {row['name']}：{row['formula']}"
+        f"- {row['code']} {row['name']}：{row['formula']}；收束边界：{row['closing']}"
         for row in GOLD_STORY_TYPE_CATALOG
     ]
     return "\n".join(lines)
