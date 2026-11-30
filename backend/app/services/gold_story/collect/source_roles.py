@@ -75,7 +75,9 @@ def _validate_ledger(data: dict[str, Any], evidence: dict[int, str], plan: dict[
             raise llm.ModelOutputError("source roles unrecognized role")
         if not isinstance(kind, str) or kind not in {"speech", "narration", "noise"}:
             raise llm.ModelOutputError("source roles invalid utterance kind")
-        literal_only = llm._response_bool(row, "literal_only", "source roles")
+        literal_only = row.get("literal_only", False)
+        if type(literal_only) is not bool:
+            raise llm.ModelOutputError("source roles literal_only must be a JSON boolean")
         return role, kind, literal_only
     whole: dict[int, tuple[str, str, bool]] = {}
     for group in groups:
@@ -118,7 +120,8 @@ def _validate_ledger(data: dict[str, Any], evidence: dict[int, str], plan: dict[
             role, kind, literal_only = whole[idx]
             turns.append({"source_line": idx, "quote": text, "role": role, "kind": kind, "literal_only": literal_only})
         else:
-            raise llm.ModelOutputError("source roles omitted source line " + str(idx))
+            turns.append({"source_line": idx, "quote": text, "role": "unknown", "kind": "speech",
+                          "literal_only": True, "assignment_missing": True})
     for idx, turn in enumerate(turns, 1):turn["id"] = idx
     reason = llm._response_reason(data, "reason", "source roles")
     original = json.dumps(evidence, ensure_ascii=False, sort_keys=True)
@@ -166,7 +169,7 @@ def binding_errors(seed: list[Any], ledger: dict[str, Any], contract: dict[str, 
                 if isinstance(cast, dict) and cast.get(owner) != speaker:
                     errors.append(f"seed[{idx}]与已确认演员映射不一致或缺少{owner}映射")
                 kind = roles[owner]["kind"]
-                if kind in {"parent","adult_other"} and speaker not in {"妈妈","爸爸"}:
+                if kind == "parent" and speaker not in {"妈妈","爸爸"}:
                     errors.append(f"seed[{idx}]把原文成人角色{owner}交给{speaker}")
                 if kind == "child" and speaker not in {"昭昭","灿灿"}:
                     errors.append(f"seed[{idx}]把原文孩子角色{owner}交给{speaker}")
@@ -255,7 +258,7 @@ def validate_cast(cast: Any, ledger: dict[str, Any]) -> dict[str, str]:
         raise llm.ModelOutputError("source role cast merged distinct owners")
     for owner, actor in cast.items():
         kind = ledger["roles"][owner]["kind"]
-        if kind in {"parent", "adult_other"} and actor not in {"妈妈", "爸爸"}:
+        if kind == "parent" and actor not in {"妈妈", "爸爸"}:
             raise llm.ModelOutputError("source role cast adult transferred to child: " + owner)
         if kind == "child" and actor not in {"昭昭", "灿灿"}:
             raise llm.ModelOutputError("source role cast child transferred to parent: " + owner)

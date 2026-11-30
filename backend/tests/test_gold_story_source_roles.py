@@ -201,3 +201,25 @@ def test_unused_nonessential_source_speaker_does_not_require_extra_cast():
     source=ledger();source["roles"]["S3"]={"kind":"adult_other","description":"非关键旁支发言"}
     source["turns"].append({"id":7,"source_line":7,"quote":"路过问好","role":"S3","kind":"speech","literal_only":False})
     assert roles.validate_cast({"S1":"昭昭","S2":"灿灿"},source)
+
+
+def test_non_guardian_supporting_role_can_migrate_without_changing_ownership():
+    source=ledger();source["roles"]["S1"]["kind"]="adult_other"
+    assert roles.validate_cast({"S1":"昭昭","S2":"灿灿"},source)
+    assert not roles.binding_errors(seed(),source,{})
+
+
+def test_missing_annotation_does_not_delete_or_rewrite_any_source_words():
+    source={1:"原文问题",2:"原文最后否认"}
+    result=roles._validate_ledger({"roles":[],"line_groups":[],"quote_turns":[],"reason":"未能确认归属"},
+                                 source,{"source_hash":"source","required_lines":[1,2],"closing_line":2})
+    assert [row["quote"] for row in result["turns"]]==list(source.values())
+    assert all(row["role"]=="unknown" and row["literal_only"] for row in result["turns"])
+    assert result["closing_turn_ids"]==[2]
+
+
+def test_omitted_optional_literal_flag_is_not_a_source_content_failure():
+    data={"roles":[{"id":"S1","kind":"child","description":"儿童原声"}],
+          "line_groups":[{"role":"S1","kind":"speech","lines":[1]}],"quote_turns":[],"reason":"原声可确认"}
+    result=roles._validate_ledger(data,{1:"不是我"},{"source_hash":"source","closing_line":1})
+    assert result["turns"][0]["quote"]=="不是我" and result["turns"][0]["literal_only"] is False
