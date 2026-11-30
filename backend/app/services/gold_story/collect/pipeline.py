@@ -100,7 +100,7 @@ def _export_collection_result(row: dict[str, Any], config: Config) -> dict[str, 
 
 def _process_collection(candidate: VideoCandidate, *, config: Config,
                         existing_row: dict[str, Any] | None, overwrite_existing: bool) -> dict[str, Any]:
-    from app.services.gold_story.transcript.transcript import collection_source, transcribe_collection_clip
+    from app.services.gold_story.transcript.transcript import collection_source, transcribe_collection_clip, CollectionIndexUnavailable
     base = {"source_id": candidate.source_id, "title": candidate.title, "keyword": candidate.keyword}
     limit = config.gold_story_collection_max_duration_sec
     if limit <= 0 or candidate.duration_sec > limit:
@@ -152,6 +152,9 @@ def _process_collection(candidate: VideoCandidate, *, config: Config,
         return finish({**base, "action": "error" if unresolved_error else "reject", "stage": "collection", "reason": "collection_no_verified_clip",
                 "error": "本轮未选出审核合格的完整片段，请查看候选记录；不代表素材没有笑点", "retryable": False,
                 "clip_attempts": attempts})
+    except CollectionIndexUnavailable as exc:
+        return finish({**base, "action": "error", "stage": "collection", "reason": "collection_index_unavailable",
+                       "error": str(exc), "retryable": False})
     except VideoTooLongError as exc:
         return {**base, "action": "error", "stage": "collection", "reason": "collection_resource_limit",
                 "error": str(exc), "retryable": False, "clip_attempts": attempts}
@@ -180,7 +183,7 @@ def _collection_usage(function):
 def _verified_stage_key(stage: str, config: Config, *inputs: Any) -> str:
     models = (config.llm_provider, config.deepseek_model, config.deepseek_pro_model,
               config.agnes_llm_model, config.gold_story_transcript_repair_model)
-    body = json.dumps((stage, models, inputs), ensure_ascii=False, sort_keys=True, default=str)
+    body = json.dumps(("literal_source_event_v1", stage, models, inputs), ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(body.encode()).hexdigest()
 
 
@@ -190,11 +193,12 @@ def _repair_transcript_with_audit(*, title: str, transcript: str, description: s
     for attempt in range(2):
         repaired = llm_steps.repair_transcript(
             title=title, transcript=transcript, description=description,
-            require_complete_scene=True, feedback=feedback,
+            require_complete_scene=True, feedback=feedback, source_guarded=True,
         )
         try:
             audit = llm_steps.review_transcript_repair(
                 transcript=transcript, repaired=format_dialogue_transcript(repaired["lines"]),
+                **({"event_plan": repaired["event_plan"]} if repaired.get("event_plan") else {}),
             )
             return repaired, audit
         except llm_steps.TranscriptRepairRejected as exc:
@@ -382,13 +386,15 @@ def process_candidate(
     transcript_failure = ""
     transcript_failure_stage = "H0b"
     resolution: dict[str, Any] | None = None
+    from app.services.gold_story.transcript.transcript import read_transcript_metadata
+    source_candidates = (tx or {}).get("transcript_candidates") or read_transcript_metadata(
+        cfg, candidate.source_id, transcript_path).get("transcript_candidates") or []
+    source_kinds = {row.get("source") for row in source_candidates if isinstance(row, dict) and str(row.get("text") or "").strip()}
     if ((isinstance(cross_check, dict) and cross_check.get("available") and cross_check.get("passed") is False)
-            or resolution_cache is not None):
+            or source_kinds == {"ocr", "asr"} or resolution_cache is not None):
         from app.services.gold_story.transcript.transcript import read_transcript_metadata
 
-        candidates = (tx or {}).get("transcript_candidates")
-        if not candidates:
-            candidates = read_transcript_metadata(cfg, candidate.source_id, transcript_path).get("transcript_candidates")
+        candidates = source_candidates
         old_payload = (existing_row or {}).get("payload") or {}
         previous = resolution_cache or stage_cache.get("resolution") or old_payload.get("transcript_resolution") or (old_payload.get("collect_failure") or {}).get("transcript_resolution")
         try:
@@ -425,6 +431,7 @@ def process_candidate(
                 )
                 stage_cache["h0c"] = {"key": repair_key, "value": copy.deepcopy((h0c, repair_audit))}
             h0c_meta["transcript_repair_audit"] = repair_audit
+            h0c_meta["transcript_event_plan"] = h0c.get("event_plan")
             if resolution is not None:
                 h0c_meta["transcript_resolution_repair_audit"] = repair_audit
             rep_path = (transcript_path.with_suffix(".repaired.txt") if clip_transcript is not None
@@ -469,7 +476,8 @@ def process_candidate(
                     stage_cache["source_reselection"] = evidence_key
                     try:
                         reconsidered = llm_steps.reconcile_transcripts(candidates, selection_feedback=(
-                            "上次选中" + str((resolution or {}).get("source") or evidence.get("transcript_backend") or "") + "，整理未通过：" + str(exc)))
+                            "上次选中" + str((resolution or {}).get("source") or evidence.get("transcript_backend") or "") + "，整理未通过：" + str(exc)),
+                            _preferred_source="asr" if (resolution or {}).get("source") == "ocr" else "ocr")
                     except Exception as selection_exc:
                         return {**base, **_execution_failure(selection_exc, "H0b reconciliation")}
                     if (reconsidered.get("status") == "resolved"
@@ -541,6 +549,17 @@ def process_candidate(
         else:
             source_feedback = ""
             for source_attempt in range(2):
+                literal_plan = h0c_meta.get("transcript_event_plan")
+                if isinstance(literal_plan, dict) and len(transcript_for_h2) <= 4000:
+                    h2 = {"story_raw": transcript_for_h2, "source_type": literal_plan["source_type"],
+                          "perspective": "direct_dialogue", "extract_confidence": literal_plan["confidence"],
+                          "has_complete_arc": True, "verification_method": "literal_source_event"}
+                    source_audit = {"faithful": True, "speaker_attribution_supported": True,
+                                    "verification_method": "literal_identity_and_independent_event_review",
+                                    "source_hash": literal_plan["source_hash"], "event_plan_version": literal_plan["version"],
+                                    "age_requires_mapping_review": True, "age_audit_scope": "actual_mapping_in_H4"}
+                    story_raw_text = transcript_for_h2
+                    break
                 h2 = llm_steps.extract_story_raw(
                     title=candidate.title, transcript=transcript_for_h2,
                     description=candidate.description, replies=list(candidate.top_replies),
@@ -637,7 +656,9 @@ def process_candidate(
             candidate.source_id,
             exc,
         )
-        return {**base, "action": "reject", "reason": str(exc), "stage": "LLM"}
+        return {**base, **h0c_meta, "action": "reject", "reason": str(exc), "stage": "LLM",
+                "diagnostics": {"transcript": transcript_for_h2, "source_event_plan": h0c_meta.get("transcript_event_plan"),
+                                **getattr(exc, "diagnostics", {})}}
     except Exception as exc:
         return {**base, **_execution_failure(exc, "LLM")}
 

@@ -2079,7 +2079,7 @@ def test_semantic_asr_rejection_checks_subtitle_once_without_bypassing_audits(tm
     result = p.process_candidate(candidate, config=cfg, existing_row={"id": 1, "payload": {}}, overwrite_existing=True, skip_transcript=mode == "skip_transcript")
     recovery = mode in {"recovered", "still_uncertain", "uncertain_scene", "cached_ocr"}
     assert len(transcribed) == int(recovery and mode != "cached_ocr")
-    assert len(repaired) == (2 if recovery else 1)
+    assert len(repaired) == (2 if recovery and mode != "cached_ocr" else 1)
     assert cfg.gold_story_transcript_cross_check == (mode == "dual_already")
     assert result["action"] == ("error" if mode == "protocol_error" else "reject")
     if mode in {"recovered", "uncertain_scene", "cached_ocr"}:
@@ -2585,3 +2585,49 @@ def test_h0c_reselects_existing_source_once_without_new_ocr(tmp_path, monkeypatc
     if mode=="recover":assert result["reason"]=="H2 unrelated content gate"
     if mode=="unresolved":
         assert result["stage"]=="H0b" and result["reason"]=="transcript_conflict"
+
+
+
+def test_verified_original_event_is_not_rewritten_by_h2(tmp_path,monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    from app.services.gold_story.transcript import format_dialogue_transcript
+    cfg=Config();cfg.gold_story_transcript_dir=tmp_path;cfg.gold_story_transcript_repair=True
+    source="谁的照片？\n照片里的人就是妈妈。";path=tmp_path/"source.txt";path.write_text(source)
+    lines=[{"speaker":"未知","text":x,"source_quote":x,"status":"ok"} for x in source.splitlines()]
+    plan={"source_type":"field","confidence":.85,"source_hash":"frozen","version":"literal_source_event_v1"}
+    monkeypatch.setattr(p,"automatic_candidate_reject_reason",lambda *a:None)
+    def repair(**kwargs):
+        assert kwargs["source_guarded"] is True
+        return {"lines":lines,"event_plan":plan,"repair_confidence":.85}
+    monkeypatch.setattr(p.llm_steps,"repair_transcript",repair)
+    def review(**kwargs):
+        assert kwargs["event_plan"] is plan
+        return {"faithful":True,"event_complete":True}
+    monkeypatch.setattr(p.llm_steps,"review_transcript_repair",review)
+    monkeypatch.setattr(p.llm_steps,"extract_story_raw",lambda **k:pytest.fail("不应重写已核实原文"))
+    monkeypatch.setattr(p.llm_steps,"review_story_source",lambda **k:pytest.fail("逐字事实稿不应再猜身份"))
+    monkeypatch.setattr(p.repo_gold_story,"find_near_duplicate",lambda *a,**k:None)
+    def structure(**kwargs):
+        assert kwargs["story_raw"]==format_dialogue_transcript(lines)
+        raise p.llm_steps.SourceRejected("H3 classification unavailable",diagnostics={"candidate":{"reason":"无可拍冲突"}})
+    monkeypatch.setattr(p.llm_steps,"structurize_story",structure)
+    candidate=VideoCandidate(source="bili",source_id="BV1LITERAL01",url="",title="照片",description="",view_count=1,reply_count=1,keyword="")
+    result=p.process_candidate(candidate,config=cfg,overwrite_existing=True,existing_row={"id":1,"payload":{}},
+        clip_transcript={"transcript_path":str(path),"source_clip":{}},skip_transcript=True)
+    assert result["action"]=="reject"
+    assert result["diagnostics"]["transcript"]==format_dialogue_transcript(lines)
+    assert result["diagnostics"]["candidate"]["reason"]=="无可拍冲突"
+
+
+def test_reimport_rejection_persists_current_transcript_and_candidate_diagnostics(app_ctx):
+    from app.repositories import repo_gold_story as repo
+    gid=_pending_source("BV1DIAG00001")
+    row=repo.get_story(gid,include_payload_snapshot=True)
+    diagnostics={"transcript":"未知：原始问题\n未知：原始揭晓", "candidate":{"structure_confidence":.4,"structure_mapping_note":"只有分类不足"}}
+    outcome={"action":"reject","stage":"LLM","reason":"H3 classification unavailable","diagnostics":diagnostics}
+    assert repo.apply_reimport_gate(gid,outcome,expected_row=row)
+    current=repo.get_story(gid)
+    assert current["status"]=="rejected"
+    assert current["payload"]["audit"]["diagnostics"]==diagnostics

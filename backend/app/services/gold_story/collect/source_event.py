@@ -1,0 +1,200 @@
+"""按原始行选择完整事件，正文由代码拷贝，禁止整理时改写或截掉揭晓。"""
+from __future__ import annotations
+
+import hashlib
+import json
+from typing import Any
+
+from . import llm
+
+VERSION = "literal_source_event_v1"
+
+
+def _index(value: Any, size: int, label: str) -> int:
+    if type(value) is not int or not 1 <= value <= size:
+        raise llm.ModelOutputError("source event invalid " + label)
+    return value
+
+
+def select_event(*, transcript: str, feedback: str = "") -> dict[str, Any]:
+    source = transcript.strip()
+    if not source or len(source) > 12000:
+        raise llm.ModelOutputError("source event evidence budget invalid")
+    lines = source.splitlines()
+    indexed = [{"line": i + 1, "text": text} for i, text in enumerate(lines)]
+    data = llm._h0c_chat_json(
+        "你是原始转写事件定位员。只返回原文行号，不改写正文，不分配未知说话人。"
+        "先区分完整事件，再选择含有明确问题或起因、关键回应及实际收束的一件事。"
+        "同一对象或同一争议的追问、揭穿、改口、身份揭晓和最终回应属于同一事件，必须包含。"
+        "不能在找到物品、拿出照片、念出分数、表达想哭等中间状态截断，若后面有同事件解释或揭晓必须保留。"
+        "短问答已有具体回答即可收束，不要求新增升级、动作或他人再回应。"
+        "补回前因不等于把片尾包装也当结局；未被人物实际讨论的祝福、歌词、水印和引流不得冒充角色发言或收束。"
+        "选段开头须覆盖触发这次回应的问题；开场预告与后文重复时按实际事件顺序选择。"
+        "优先选择已有完整冲突与反转的事件，不因事件后半段更短或更易理解就丢掉关键前因。"
+        "只可把确无事件含义的水印、广告、孤立乱码列入noise_lines；真实人物、否定、数量、问答和结果不可删除。"
+        "other_events仅列与所选事件无因果或指代依赖的其它完整事件范围，并引用原文说明独立性。"
+        "未被标明为噪声或其它完整事件的范围外原文仍会保留，不得默默截去前因或揭晓。"
+        "不清楚的关键事实不能靠猜；无法确认完整事件时has_complete_event=false，recognition_uncertain说明是否因识别含混。"
+        "opening_line是实际起因/问题，closing_line是最后实际回应/揭晓；required_lines包含所有不同关键事实的行号。"
+        "start_line到end_line须连续包含这些行，不得跨场景拼接。confidence为识别与事件定位可信度，不是幽默评分。"
+        '只输出JSON：{"has_complete_event":true或false,"recognition_uncertain":true或false,'
+        '"start_line":1,"end_line":5,"opening_line":1,"closing_line":5,"required_lines":[1,3,5],'
+        '"noise_lines":[{"line":2,"reason":"原文依据"}],"other_events":[{"start_line":6,"end_line":9,"reason":"另一个完整事件的依据"}],"confidence":0.9,"source_type":"field|tutorial|mixed","reason":"原文依据"}。',
+        json.dumps(indexed, ensure_ascii=False) + ("\n上轮校验反馈，不是来源事实：" + feedback[:2500] if feedback else ""),
+    )
+    complete = llm._response_bool(data, "has_complete_event", "source event")
+    uncertain = llm._response_bool(data, "recognition_uncertain", "source event")
+    reason = llm._response_reason(data, "reason", "source event")
+    confidence = llm._response_score(data, "confidence", "source event")
+    if not complete:
+        raise llm.SourceRejected("H0c source_unusable: no complete source event: " + reason,
+                                 recognition_uncertain=uncertain)
+    if confidence < 0.35:
+        raise llm.SourceRejected(f"H0c low repair_confidence={confidence:.2f}", recognition_uncertain=True)
+    if uncertain:
+        raise llm.SourceRejected("H0c source_unusable: critical source facts uncertain: " + reason,
+                                 recognition_uncertain=True)
+    first = _index(data.get("start_line"), len(lines), "start_line")
+    last = _index(data.get("end_line"), len(lines), "end_line")
+    opening = _index(data.get("opening_line"), len(lines), "opening_line")
+    closing = _index(data.get("closing_line"), len(lines), "closing_line")
+    if not first <= opening <= closing <= last:
+        raise llm.ModelOutputError("source event anchors outside range")
+    required = data.get("required_lines")
+    if (not isinstance(required, list) or not required
+            or any(type(i) is not int or not first <= i <= last for i in required)
+            ):
+        raise llm.ModelOutputError("source event invalid required lines")
+    required = sorted(set(required) | {opening, closing})
+    noise_rows = data.get("noise_lines")
+    if not isinstance(noise_rows, list):
+        raise llm.ModelOutputError("source event invalid noise lines")
+    noise: set[int] = set()
+    for row in noise_rows:
+        if not isinstance(row, dict):
+            raise llm.ModelOutputError("source event invalid noise item")
+        idx = _index(row.get("line"), len(lines), "noise index")
+        llm._response_reason(row, "reason", "source event noise")
+        if idx in required:
+            raise llm.ModelOutputError("source event noise removes required evidence: " + str(idx))
+        noise.add(idx)
+    other_rows = data.get("other_events", [])
+    if not isinstance(other_rows, list):
+        raise llm.ModelOutputError("source event invalid other events")
+    other_lines: set[int] = set()
+    excluded_events = []
+    ignored_exclusions = []
+    for event in other_rows:
+        if not isinstance(event, dict):
+            raise llm.ModelOutputError("source event invalid other event")
+        begin = _index(event.get("start_line"), len(lines), "other event start")
+        end = _index(event.get("end_line"), len(lines), "other event end")
+        llm._response_reason(event, "reason", "source event other event")
+        if begin > end:
+            raise llm.ModelOutputError("source event invalid other event range")
+        if not (end < first or begin > last):
+            # 与所选原文重叠的“其它事件”不能用于删除正文；保留事实并记录冲突标注。
+            ignored_exclusions.append(event)
+            continue
+        excluded_events.append(event)
+        other_lines.update(range(begin, end + 1))
+    proposed_range = [first, last]
+    unexplained = [i for i, text in enumerate(lines, 1)
+                   if text.strip() and i not in noise and i not in other_lines]
+    if unexplained:
+        first, last = min(first, min(unexplained)), max(last, max(unexplained))
+    if any(first <= i <= last for i in other_lines):
+        raise llm.ModelOutputError("source event unexplained context crosses declared other event")
+    source_type = data.get("source_type")
+    if source_type not in {"field", "tutorial", "mixed"}:
+        raise llm.ModelOutputError("source event invalid source type")
+    kept = [i for i in range(first, last + 1) if i not in noise and lines[i - 1].strip()]
+    if not kept or any(i not in kept for i in required):
+        raise llm.ModelOutputError("source event required line missing")
+    plan = {"version": VERSION, "source_hash": hashlib.sha256(source.encode()).hexdigest(),
+            "start_line": first, "end_line": last, "proposed_range": proposed_range, "other_events": excluded_events,
+            "ignored_overlapping_exclusions": ignored_exclusions,
+            "opening_line": opening, "closing_line": closing,
+            "required_lines": sorted(set(required)), "kept_lines": kept, "noise_lines": noise_rows,
+            "source_type": source_type, "confidence": confidence, "reason": reason}
+    return {"lines": [{"speaker": "未知", "text": lines[i - 1].strip(), "source_quote": lines[i - 1],
+                       "status": "ok"} for i in kept],
+            "speakers": ["未知"], "repair_confidence": confidence,
+            "repair_notes": "原文行号选段；正文逐字保留，不生成或修写对白。", "unusable_lines": len(noise),
+            "scene_line_indices": kept, "scene_evidence": reason, "event_plan": plan}
+
+
+def review_event(*, transcript: str, repaired: str, plan: dict[str, Any]) -> dict[str, Any]:
+    source = transcript.strip()
+    if plan.get("version") != VERSION or plan.get("source_hash") != hashlib.sha256(source.encode()).hexdigest():
+        raise llm.ModelOutputError("source event plan evidence mismatch")
+    lines = source.splitlines()
+    kept = plan.get("kept_lines")
+    if not isinstance(kept, list) or not kept:
+        raise llm.ModelOutputError("source event plan missing kept lines")
+    # 字面正文由代码生成；即使上游缓存被改写也不能继续生成故事。
+    expected = "\n".join("未知：" + lines[_index(i, len(lines), "kept line") - 1].strip() for i in kept)
+    if repaired.strip() != expected:
+        raise llm.ModelOutputError("source event transcript was rewritten")
+    review = llm._chat_json(
+        "你是独立的原事件覆盖审核员。原文是唯一事实依据，候选只须保留其中一个完整事件。"
+        "先从原文辨认候选所属事件，再独立定位该事件起因、关键回应、身份/原因揭晓和最后实际回应的原文行号。"
+        "同一对象、争议或目的的后续揭穿和解释不可当成另一场景；不因候选通顺就认可其边界。"
+        "候选若只保留找到、看到、哭、要饮料等中间状态，而漏掉原文已有的解释或揭晓，必须event_complete=false。"
+        "opening_line和closing_line按完整原文独立判断，不能照抄候选边界；required_lines列出所有不可遗漏的关键发言。"
+        "同一物品争执引发情绪回应、让步、安抚或继续协商仍可能是同一因果链；不能因话题转到情绪又回到物品就当两件事。"
+        "单独审核outside_events中每个被排除的范围：它与候选是否确无因果和指代依赖，独立性不成立时independent=false。"
+        "other_event_checks须逐个返回原范围及独立性理由，不能照抄定位员的排除结论。"
+        "逐项核查excluded_noise；可理解的请求、回应、同意、数量、具体物品和交易过程即使不直接构成笑点，也不是噪声。"
+        "把被错误当噪声删除的有意义原话行号列入invalid_noise_lines；无义字串、明确非事件水印及独立片尾包装才可剔除。"
+        "不能把同事件的协商、付款或情绪反应称作噪声；确为另一完整事件也只能走独立事件排除，不能混入噪声。"
+        "faithful判断候选是否引入或改写事实；event_complete判断同一事件前因后果是否覆盖。"
+        "不同完整事件、明确引流和无义杂质可以省略；不得因少了别的事件或少了来源本来没有的动作而拒绝。"
+        '只输出JSON：{"faithful":true或false,"event_complete":true或false,"opening_line":1,'
+        '"closing_line":5,"required_lines":[1,3,5],"invalid_noise_lines":[],"other_event_checks":[{"start_line":6,"end_line":9,"independent":true或false,"reason":"因果与指代依据"}],"reason":"逐项引用原文说明覆盖或缺失"}。',
+        json.dumps({"source_lines": [{"line": i + 1, "text": text} for i, text in enumerate(lines)],
+                    "candidate": repaired, "excluded_noise": plan.get("noise_lines", []), "outside_events": [{"start_line": row["start_line"], "end_line": row["end_line"]}
+                                                                for row in plan.get("other_events", [])]}, ensure_ascii=False),
+    )
+    faithful = llm._response_bool(review, "faithful", "source event review")
+    complete = llm._response_bool(review, "event_complete", "source event review")
+    reason = llm._response_reason(review, "reason", "source event review")
+    opening = _index(review.get("opening_line"), len(lines), "review opening")
+    closing = _index(review.get("closing_line"), len(lines), "review closing")
+    required = review.get("required_lines")
+    if (not isinstance(required, list) or not required or opening > closing
+            ):
+        raise llm.ModelOutputError("source event review invalid anchors")
+    for idx in required:
+        _index(idx, len(lines), "review required line")
+    needed = set(required) | {opening, closing}
+    invalid_noise = review.get("invalid_noise_lines")
+    excluded_noise = {row["line"] for row in plan.get("noise_lines", [])}
+    if (not isinstance(invalid_noise, list) or any(type(i) is not int or i not in excluded_noise for i in invalid_noise)):
+        raise llm.ModelOutputError("source event review invalid noise coverage")
+    needed.update(invalid_noise)
+    outside = {(row["start_line"], row["end_line"]) for row in plan.get("other_events", [])}
+    if outside:
+        checks = review.get("other_event_checks")
+        if not isinstance(checks, list) or len(checks) != len(outside):
+            raise llm.ModelOutputError("source event review missing outside event checks")
+        seen = set()
+        for check in checks:
+            if not isinstance(check, dict):
+                raise llm.ModelOutputError("source event review invalid outside event check")
+            span = (_index(check.get("start_line"), len(lines), "outside start"),
+                    _index(check.get("end_line"), len(lines), "outside end"))
+            if span not in outside or span in seen:
+                raise llm.ModelOutputError("source event review invalid outside event range")
+            seen.add(span)
+            independent = llm._response_bool(check, "independent", "source event boundary")
+            why = llm._response_reason(check, "reason", "source event boundary")
+            if not independent:
+                needed.update(span)
+                reason += "；被排除片段与当前事件相连：" + why
+    missing = sorted(needed - set(kept))
+    if missing or not faithful or not complete:
+        details = "\n".join(str(i) + ":" + lines[i - 1] for i in missing)
+        raise llm.TranscriptRepairRejected("transcript repair unfaithful: incomplete source event: " + reason
+                                          + ("\n必须保留的原文：" + details if details else ""))
+    return {**review, "event_plan_version": VERSION, "omitted_event_evidence": [], "required_source_lines": required}

@@ -333,6 +333,27 @@ def read_transcript_metadata(config: Config, source_id: str, path: Path) -> dict
     return {}
 
 
+class CollectionIndexUnavailable(RuntimeError):
+    """没有可定位的粗索引，不等于原素材没有完整事件。"""
+
+
+def _timed_index_segments(rows: Any, duration: float) -> list[dict[str, Any]]:
+    if not isinstance(rows, list):
+        return []
+    valid = []
+    for row in rows:
+        if not isinstance(row, dict) or not str(row.get("text") or "").strip():
+            continue
+        start = row.get("start", row.get("timestamp_sec"))
+        end = row.get("end", row.get("end_sec", start))
+        if (type(start) not in {int, float} or type(end) not in {int, float}
+                or not math.isfinite(start) or not math.isfinite(end)
+                or not 0 <= start <= end <= duration):
+            continue
+        valid.append(row)
+    return valid
+
+
 def collection_source(source: str, config: Config) -> dict[str, Any]:
     """手动长视频的粗索引：缓存只作定位，不作最终台词证据。"""
     ref = parse_media_ref(source)
@@ -353,18 +374,36 @@ def collection_source(source: str, config: Config) -> dict[str, Any]:
     if not math.isfinite(duration) or not 0 < duration <= cfg.gold_story_max_duration_sec:
         raise VideoTooLongError("collection resource limit or missing duration")
     candidates = metadata.get("transcript_candidates") or []
-    # 带时间戳的旧转写仅定位。最终必须重新识别实际片段。
-    for candidate in candidates:
-        if candidate.get("segments") and float(candidate.get("quality_score") or 0) >= 0.5:
+    # 粗索引只定位，不以正文质量评分否定可用的时间轴；实际短窗仍重新识别和审核。
+    for candidate in sorted(candidates, key=lambda row: row.get("source") != "asr"):
+        segments = _timed_index_segments(candidate.get("segments"), duration)
+        if len(segments) >= 2:
             return {"video_path": str(downloaded.video_path), "duration_sec": duration,
-                    "segments": candidate["segments"], "index_source": candidate.get("source"),
-                    "metadata": downloaded.metadata}
-    index = gs_subtitle_ocr.transcribe_video_ocr_subprocess(
-        downloaded.video_path, config=cfg, workspace=cfg.gold_story_media_workspace / "collection_index",
-        source_id=ref.source_id, title="", duration_sec=duration,
-    )
+                    "segments": segments, "index_source": candidate.get("source"),
+                    "index_only": True, "metadata": downloaded.metadata}
+    audio = extract_audio_wav(downloaded.video_path,
+        audio_dir=cfg.gold_story_media_workspace / "collection_index" / "audio", stem=ref.source_id)
+    try:
+        if cfg.gold_story_asr_provider == "fun-asr":
+            index = gs_aliyun.transcribe_audio(audio, cfg)
+        elif cfg.gold_story_asr_provider == "whisper":
+            index = gs_whisper.transcribe_audio(audio, cfg, prompt=None)
+        else:
+            raise ValueError("unknown collection ASR provider")
+        index_source = "asr"
+    except gs_aliyun.NoSpeechError:
+        # 无语音时只做有上限的稀疏字幕索引；不能为了找窗口先 OCR 整部长视频。
+        budget = max(2, int(cfg.gold_story_ocr_max_frames))
+        cfg.gold_story_ocr_fps = min(float(cfg.gold_story_ocr_fps), (budget - 1) / duration)
+        index = gs_subtitle_ocr.transcribe_video_ocr_subprocess(
+            downloaded.video_path, config=cfg, workspace=cfg.gold_story_media_workspace / "collection_index",
+            source_id=ref.source_id, title="", duration_sec=duration)
+        index_source = "sparse_ocr"
+    segments = _timed_index_segments(index.get("segments"), duration)
+    if len(segments) < 2:
+        raise CollectionIndexUnavailable("未取得可定位的时序粗索引；不能据此断言原素材没有完整事件")
     return {"video_path": str(downloaded.video_path), "duration_sec": duration,
-            "segments": index.get("segments") or [], "index_source": "ocr",
+            "segments": segments, "index_source": index_source, "index_only": True,
             "metadata": downloaded.metadata}
 
 

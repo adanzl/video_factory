@@ -1207,6 +1207,7 @@ def collection_rejection_audit(outcome: dict[str, Any]) -> dict[str, Any]:
         "pass": False, "stage": outcome.get("stage") or "pipeline",
         "reason_code": outcome.get("reason"), "reject_reasons": [detail],
         **({"duplicate_id": outcome["duplicate_id"]} if outcome.get("duplicate_id") else {}),
+        **({"diagnostics": outcome["diagnostics"]} if outcome.get("diagnostics") else {}),
     }
 
 

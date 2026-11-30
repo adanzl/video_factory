@@ -1124,7 +1124,7 @@ def test_complete_scene_cannot_admit_vague_without_marker(monkeypatch, text):
     assert text in str(exc.value)
 
 
-@pytest.mark.parametrize("old_version", ["whole_source_v1", "whole_source_v2", "whole_source_v3", "whole_source_v4", "whole_source_v5"])
+@pytest.mark.parametrize("old_version", ["whole_source_v1", "whole_source_v2", "whole_source_v3", "whole_source_v4", "whole_source_v5", "whole_source_v6"])
 def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch, old_version):
     import hashlib
     import json
@@ -1140,7 +1140,7 @@ def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch, old_version):
     monkeypatch.setattr(llm_steps, '_chat_json', chat)
     result = llm_steps.reconcile_transcripts(evidence, previous=old)
     assert len(calls) == 2 and result['status'] == 'resolved'
-    assert result['version'] == 'whole_source_v6' and result['text'] == evidence[0]['text']
+    assert result['version'] == 'whole_source_v7' and result['text'] == evidence[0]['text']
 
 
 @pytest.mark.parametrize('end,next_start,duration,expected', [(20,20.4,800,20.4),(20,25,800,21),(20,19,800,20),(120,125,800,120),(20,None,20.2,20.2)])
@@ -2041,3 +2041,34 @@ def test_source_selection_uses_transcript_model_but_independent_review_does_not(
     monkeypatch.setattr(llm_steps,"_client",lambda:SimpleNamespace(_chat_json=chat))
     assert llm_steps.reconcile_transcripts(_transcript_evidence())["source"]=="ocr"
     assert [x.get("model") for x in calls]==[model,None]
+
+
+def test_repeated_frame_evidence_prioritizes_ocr_but_still_requires_independent_review(monkeypatch):
+    evidence=_transcript_evidence()
+    evidence[0]["segments"]=[{"text":"妈妈问今晚谁洗碗","observations":[
+        {"text":"妈妈问今晚谁洗碗","image_path":"frame1.jpg"},
+        {"text":"妈妈问今晚谁洗碗","image_path":"frame2.jpg"}]}]
+    calls=[]
+    def chat(system,user):
+        calls.append(system)
+        assert "独立转写来源审核员" in system
+        return _transcript_review()
+    monkeypatch.setattr(llm_steps,"_chat_json",chat)
+    result=llm_steps.reconcile_transcripts(evidence)
+    assert result["source"]=="ocr" and result["text"]==evidence[0]["text"]
+    assert len(calls)==1
+    assert not llm_steps._repeated_ocr_evidence({"segments":[{"text":"问","observations":[
+        {"text":"问","image_path":"same.jpg"},{"text":"问","image_path":"same.jpg"}]}]})
+
+
+def test_frame_priority_does_not_bypass_negative_evidence_review(monkeypatch):
+    evidence=_transcript_evidence()
+    evidence[0]["segments"]=[{"text":"妈妈问今晚谁洗碗","observations":[
+        {"text":"妈妈问今晚谁洗碗","image_path":"a.jpg"},{"text":"妈妈问今晚谁洗碗","image_path":"b.jpg"}]}]
+    issue={"kind":"missing_fact","source":"asr","quote_index":1,"fact":"OCR缺少关键回答","impact":"不能确认结果"}
+    answers=iter([_transcript_review(content_complete=False,material_issues=[issue]),
+                  _supported_transcript_issues([issue]),_transcript_review()])
+    monkeypatch.setattr(llm_steps,"_chat_json",lambda *_a:next(answers))
+    result=llm_steps.reconcile_transcripts(evidence)
+    assert result["source"]=="asr" and result["text"]==evidence[1]["text"]
+    assert len(result["source_attempts"])==2
