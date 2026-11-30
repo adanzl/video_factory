@@ -167,6 +167,30 @@ def chat_json(system: str, user: str, *, descriptor: dict[str, Any], operation: 
             key_label="dashscope" if cfg.dashscope_api_key else "tts", resource=str(descriptor["source_id"]),
             headers={"Authorization": "Bearer " + key}, json=payload, timeout=(10, 60))
         receipt["http_status"] = response.status_code
+        if response.status_code >= 400:
+            import requests
+            from .llm import SourceRejected
+            try:
+                error_body = response.json()
+            except (TypeError, ValueError):
+                error_body = {}
+            if not isinstance(error_body, dict):
+                error_body = {}
+            error = error_body.get("error")
+            if not isinstance(error, dict):
+                error = {}
+            details = {"http_status": response.status_code,
+                       "code": str(error.get("code") or error.get("type") or "http_error")[:120],
+                       "message": str(error.get("message") or response.reason)[:1000],
+                       "request_id": str(error_body.get("request_id") or error_body.get("id") or "")[:120]}
+            receipt["provider_error"] = details
+            if response.status_code == 400 and details["code"] == "data_inspection_failed":
+                raise SourceRejected(
+                    "source_video_provider_blocked: 阿里云内容检测拦截原片，未作剧情评判；" + details["message"],
+                    diagnostics={"source_video_provider_error": details, "receipt_path": str(receipt_path)})
+            raise requests.HTTPError(
+                f"source video HTTP {response.status_code}: {details['code']}: {details['message']}",
+                response=response)
         response.raise_for_status()
         body = response.json()
         usage = body.get("usage") or {}

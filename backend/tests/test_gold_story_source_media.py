@@ -108,3 +108,27 @@ def test_core_reason_and_diff_are_semantic_aliases_not_execution_failures(monkey
         beat=[],scene_contract={"source_grounded":True})
     assert result["core_event_supported"] is False and result["pass"] is False
     assert "缺少原片的关键回答" in result["core_event_reason"]
+
+
+@pytest.mark.parametrize("code,kind", [("data_inspection_failed", "rejected"), ("invalid_parameter", "error")])
+def test_provider_refusal_is_not_a_batch_failure_but_other_http_errors_remain_errors(transport, monkeypatch, code, kind):
+    import requests
+    from app.services.gold_story.collect.llm import SourceRejected
+    calls = []
+    def post(*a, **kw):
+        calls.append(1)
+        return SimpleNamespace(status_code=400, reason="Bad Request", json=lambda: {
+            "error": {"code": code, "message": "provider specific reason"}, "request_id": "request-123"})
+    monkeypatch.setattr(media, "llm_http_post", post)
+    expected = SourceRejected if kind == "rejected" else requests.HTTPError
+    with pytest.raises(expected, match="provider specific reason") as captured:
+        media.chat_json("rules", "actual source", descriptor=transport, operation="source")
+    assert len(calls) == 1
+    receipts = list(Path(transport["video_path"]).parent.glob("source-*.json"))
+    assert len(receipts) == 1
+    receipt = json.loads(receipts[0].read_text())
+    assert receipt["provider_error"] == {"http_status": 400, "code": code,
+        "message": "provider specific reason", "request_id": "request-123"}
+    assert "test-key" not in json.dumps(receipt)
+    if kind == "rejected":
+        assert captured.value.diagnostics["source_video_provider_error"] == receipt["provider_error"]
