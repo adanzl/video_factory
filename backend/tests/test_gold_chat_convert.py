@@ -6906,3 +6906,48 @@ def test_source_skeleton_spreads_reactions_without_moving_source_units():
     assert len({x["beat"]for x in reactions})==len(reactions)
     assert all(a["speaker"]!=b["speaker"]for a,b in zip(plan,plan[1:]))
     assert plan[-1]["role"]=="content" and plan[-1]["source_seed_ids"]==[8]
+
+
+def _verified_source_ledger_row():
+    row=_sample_row();row["id"]=0
+    row["payload"]["story_raw"]="姐姐问弟弟彩笔应该怎么分，弟弟说一人六支，姐姐拿走六支彩色的，弟弟提出一起画，两人决定合用。"*2
+    rows=[{"speaker":speaker,"intent":text,"source_refs":[i]} for i,(speaker,text) in enumerate([
+        ("灿灿","你说彩笔怎么分"),("昭昭","一人六支"),("昭昭","不如一起画"),("灿灿","好，一起画")],1)]
+    ledger={"roles":{"S1":{"kind":"child"},"S2":{"kind":"child"}},
+            "turns":[{"id":i,"source_line":i,"quote":row["intent"],"role":"S1" if row["speaker"]=="灿灿" else "S2","kind":"speech","literal_only":False} for i,row in enumerate(rows,1)],
+            "closing_turn_ids":[4],"required_source_lines":[1,2,3,4]}
+    row["payload"]["scene_contract"]={"story_type":"N","source_grounded":True,"characters":["昭昭","灿灿"],
+        "mom_lines_max":0,"location":"客厅","object":"彩笔","conflict":"如何分彩笔","closing_intent":"一起画",
+        "beat_chain":[{**item,"min_turns":3} for item in rows],"source_role_ledger":ledger,"source_role_cast":{"S1":"灿灿","S2":"昭昭"}}
+    row["payload"]["dialogue_seed"]=rows
+    return row
+
+
+@pytest.mark.parametrize("corrupt",[False,True])
+def test_verified_source_ledger_survives_reuse_and_blocks_corrupted_speaker(corrupt):
+    from app.services.gold_story.collect.source_roles import RoleBindingError
+    row=_verified_source_ledger_row()
+    if corrupt:
+        row["payload"]["dialogue_seed"][1]["speaker"]="灿灿"
+        with pytest.raises(RoleBindingError):gc._rebuild_h3a_h3b_on_convert(row)
+    else:
+        out=gc._rebuild_h3a_h3b_on_convert(row)
+        assert out["payload"]["dialogue_seed"][-1]["source_refs"]==[4]
+        assert out["payload"]["scene_contract"]["source_role_cast"]=={"S1":"灿灿","S2":"昭昭"}
+
+
+def test_verified_source_ledger_is_forwarded_and_forbids_beat_only_fallback(monkeypatch):
+    from copy import deepcopy
+    from app.services.gold_story.collect import llm
+    row=_verified_source_ledger_row();rebuilt=deepcopy(row["payload"]["scene_contract"])
+    row["payload"]["scene_contract"]["beat_chain"]=[]
+    called=[]
+    def contract(**kwargs):
+        called.append(kwargs)
+        assert kwargs["source_role_ledger"]==rebuilt["source_role_ledger"]
+        return rebuilt
+    def fail_seed(**kwargs):raise llm.ModelOutputError("source binding unavailable")
+    monkeypatch.setattr(llm,"build_scene_contract",contract);monkeypatch.setattr(llm,"build_dialogue_seed",fail_seed)
+    with pytest.raises(llm.ModelOutputError,match="source binding unavailable"):
+        gc._rebuild_h3a_h3b_on_convert(row)
+    assert len(called)==1

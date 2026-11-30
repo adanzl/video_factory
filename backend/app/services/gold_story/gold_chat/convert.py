@@ -1799,11 +1799,21 @@ def _failed_contract_source_conflicts(row: dict[str, Any], source: str) -> list[
     return reasons
 
 
+def _validate_source_seed_binding(contract: Any, seed: Any) -> None:
+    ledger = contract.get("source_role_ledger") if isinstance(contract, dict) else None
+    if isinstance(ledger, dict):
+        from app.services.gold_story.collect.source_roles import RoleBindingError, binding_errors
+        rows = seed if isinstance(seed, list) else []
+        errors = binding_errors(rows, ledger, contract)
+        if errors:
+            raise RoleBindingError(errors, rows)
+
+
 def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
     """重转入口：用库内 story_raw + H3 字段重跑 H3a/H3b，刷新契约后再扩写。
 
     这是「重转对话稿」的切入点——不必从 BV 重新导入。
-    H3a/H3b 失败则保留旧契约，避免整条重转中断。
+    带来源角色账本的稿件保留约束，重建失败不能退回无引用种子。
     """
     from app.services.gold_story.collect.llm import (
         build_dialogue_seed,
@@ -1985,6 +1995,7 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
                     row.get("id"),
                     "；".join(premise_notes[:3]),
                 )
+            _validate_source_seed_binding(existing_contract, existing_seed)
             if existing_seed:
                 payload["dialogue_seed"] = existing_seed
             out = dict(row)
@@ -2022,9 +2033,10 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
             source_type=source_type,
             video_title=source_title,
             source_grounded=isinstance(existing_contract, dict) and existing_contract.get("source_grounded") is True,
+            source_role_ledger=existing_contract.get("source_role_ledger") if isinstance(existing_contract, dict) else None,
         )
     except Exception as exc:
-        if row.get("_gold_chat_rebuild_contract") or role_errors:
+        if row.get("_gold_chat_rebuild_contract") or role_errors or (isinstance(existing_contract, dict) and existing_contract.get("source_role_ledger")):
             raise
         logger.warning(
             "[GOLD_CHAT] H3a rebuild failed id=%s: %s; keep old contract",
@@ -2053,7 +2065,7 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
         )
     except Exception as exc:
         # H3a 已含迁龄/家长预算；H3b 失败时用 beat_chain 兜底 seed，勿整段回退
-        if row.get("_gold_chat_rebuild_contract") or role_errors:
+        if row.get("_gold_chat_rebuild_contract") or role_errors or h3a.get("source_role_ledger"):
             # 来源已否定旧素材时，不能再把抽象拍意图伪装成忠实素材继续导出。
             raise
         from app.services.gold_story.scene import seed_from_beat_chain
@@ -2082,6 +2094,7 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
         seed_list if isinstance(seed_list, list) else [],
         story_raw=story_raw_for_seed,
     )
+    _validate_source_seed_binding(h3a, seed_list)
     if premise_notes:
         logger.info(
             "[GOLD_CHAT] request premise complete id=%s: %s",
