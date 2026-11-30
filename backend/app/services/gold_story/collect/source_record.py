@@ -168,7 +168,7 @@ def compile_ledger(record: dict[str, Any]) -> dict[str, Any]:
     return {"version":VERSION,"source_hash":record["record_hash"],"evidence_hash":record["input_video_sha256"],
         "roles":roles,"turns":turns,"required_source_lines":required,"closing_turn_ids":data["closing_fact_indices"],
         "source_actor_registry":True,"required_source_actor_ids":required_actors,
-        "source_story":story_text(record),"source_video_evidence":record["evidence"],
+        "source_story":story_text(record),
         "reason":data["reason"]}
 
 

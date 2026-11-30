@@ -272,3 +272,11 @@ def test_collection_coarse_text_uses_the_same_configured_qwen_route(monkeypatch)
     monkeypatch.setattr(llm,"_chat_json",chat)
     clips=llm.select_collection_clips([{"start":0,"end":1,"text":"问话"},{"start":1,"end":2,"text":"回应"}],duration_sec=3)
     assert calls==[{"model":"qwen-test"}] and clips[0]["start_sec"]==0
+
+
+def test_adjacent_index_context_never_becomes_generation_source():
+    data=record();data["evidence"]["source_clip"]={"localization":{"index_context":[{"text":"邻接另一个独立故事"}]}}
+    ledger=source.compile_ledger(data)
+    assert "邻接另一个独立故事" not in json.dumps(ledger,ensure_ascii=False)
+    assert "邻接另一个独立故事" not in source.format_source(data)
+    assert data["evidence"]["source_clip"]["localization"]["index_context"]
