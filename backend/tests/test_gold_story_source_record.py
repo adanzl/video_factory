@@ -262,3 +262,13 @@ def test_additional_witness_has_explicit_adaptation_identity_without_source_evid
     assert result["adaptation_actors"][0]["source_origin"]=="synthetic"
     assert set(result["source_actors"])=={"S1","S2"}
     assert all("W1" not in row["actor_ids"] for row in result["source_facts"])
+
+
+def test_collection_coarse_text_uses_the_same_configured_qwen_route(monkeypatch):
+    from app.services.gold_story.collect import llm
+    monkeypatch.setattr(llm,"_fact_text_model",lambda:"qwen-test")
+    calls=[]
+    def chat(*a,**kw):calls.append(kw);return {"clips":[{"start_index":1,"end_index":2,"reason":"完整事件"}]}
+    monkeypatch.setattr(llm,"_chat_json",chat)
+    clips=llm.select_collection_clips([{"start":0,"end":1,"text":"问话"},{"start":1,"end":2,"text":"回应"}],duration_sec=3)
+    assert calls==[{"model":"qwen-test"}] and clips[0]["start_sec"]==0

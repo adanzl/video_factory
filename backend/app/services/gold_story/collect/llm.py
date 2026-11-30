@@ -803,7 +803,7 @@ def select_collection_clips(segments: list[dict[str, Any]], *, duration_sec: flo
         "不能把不同人物或不同场景的类似梗拼接，不能把听不清当作可补写。"
         "按优先级最多给6个不重叠候选，每段不超过120秒；start_index/end_index为原文1-based索引，"
         "包含两端及中间全部行，不得跳行。reason说明该段的具体反差，不确定就空数组。"
-        '输出JSON：{"clips":[{"start_index":1,"end_index":4,"reason":"原文依据"}]}。', raw,
+        '输出JSON：{"clips":[{"start_index":1,"end_index":4,"reason":"原文依据"}]}。', raw, model=_fact_text_model(),
     )
     proposals = data.get("clips")
     if not isinstance(proposals, list) or len(proposals) > 6:

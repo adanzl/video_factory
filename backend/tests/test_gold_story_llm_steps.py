@@ -995,7 +995,8 @@ def test_oversize_age_audit_fails_before_model_call(monkeypatch):
     {'start_index': 1, 'end_index': 2, 'reason': ''},
 ])
 def test_collection_rejects_fabricated_indices(monkeypatch, proposal):
-    monkeypatch.setattr(llm_steps, '_chat_json', lambda *a: {'clips': [proposal]})
+    monkeypatch.setattr(llm_steps,"_fact_text_model",lambda:"qwen-test")
+    monkeypatch.setattr(llm_steps, '_chat_json', lambda *a, **_route_options: {'clips': [proposal]})
     with pytest.raises(ValueError, match='collection invalid'):
         llm_steps.select_collection_clips([
             {'start': 10, 'end': 12, 'text': '起因'}, {'start': 13, 'end': 15, 'text': '结果'},
@@ -1003,8 +1004,9 @@ def test_collection_rejects_fabricated_indices(monkeypatch, proposal):
 
 
 def test_collection_index_proposes_all_bounded_candidates_without_content_veto(monkeypatch):
+    monkeypatch.setattr(llm_steps,"_fact_text_model",lambda:"qwen-test")
     calls = []
-    def chat(system, user):
+    def chat(system, user, **_route_options):
         calls.append(user)
         return {'clips': [{'start_index': i, 'end_index': i, 'reason': '候选事件'} for i in range(1, 7)]}
     monkeypatch.setattr(llm_steps, '_chat_json', chat)
@@ -1023,8 +1025,8 @@ def test_collection_index_proposes_all_bounded_candidates_without_content_veto(m
      [{'start_index': 1, 'end_index': 2, 'reason': 'a'}, {'start_index': 2, 'end_index': 2, 'reason': 'b'}]),
 ])
 def test_collection_rejects_oversized_or_overlapping_clips(monkeypatch, segments, clips):
-    monkeypatch.setattr(llm_steps, '_chat_json', lambda *a: {
-        'clips': clips, 'single_complete_event': True, 'reason': '完整'})
+    monkeypatch.setattr(llm_steps,"_fact_text_model",lambda:"qwen-test")
+    monkeypatch.setattr(llm_steps, '_chat_json', lambda *a, **_route_options: {'clips': clips, 'single_complete_event': True, 'reason': '完整'})
     with pytest.raises(ValueError, match='overlapping or oversized'):
         llm_steps.select_collection_clips(segments, duration_sec=800)
 
@@ -1049,10 +1051,8 @@ def test_source_age_evidence_index_preserves_exact_original(monkeypatch):
 
 
 def test_collection_sample_padding_stops_at_next_segment(monkeypatch):
-    monkeypatch.setattr(llm_steps, '_chat_json', lambda *a: {
-        'clips': [{'start_index': 1, 'end_index': 2, 'reason': '完成'}],
-        'single_complete_event': True, 'reason': '同一个事件',
-    })
+    monkeypatch.setattr(llm_steps,"_fact_text_model",lambda:"qwen-test")
+    monkeypatch.setattr(llm_steps, '_chat_json', lambda *a, **_route_options: {'clips': [{'start_index': 1, 'end_index': 2, 'reason': '完成'}], 'single_complete_event': True, 'reason': '同一个事件'})
     result = llm_steps.select_collection_clips([
         {'timestamp_sec': 10, 'end_sec': 10, 'text': '起因'},
         {'timestamp_sec': 12, 'end_sec': 12, 'text': '结果'},
@@ -1143,7 +1143,8 @@ def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch, old_version):
 
 @pytest.mark.parametrize('end,next_start,duration,expected', [(20,20.4,800,20.4),(20,25,800,21),(20,19,800,20),(120,125,800,120),(20,None,20.2,20.2)])
 def test_collection_tail_margin_is_bounded_by_gap_duration_and_budget(monkeypatch, end, next_start, duration, expected):
-    monkeypatch.setattr(llm_steps, '_chat_json', lambda *a: {'clips':[{'start_index':1,'end_index':2 if next_start is None else 1,'reason':'完整事件'}]})
+    monkeypatch.setattr(llm_steps,"_fact_text_model",lambda:"qwen-test")
+    monkeypatch.setattr(llm_steps, '_chat_json', lambda *a, **_route_options: {'clips': [{'start_index': 1, 'end_index': 2 if next_start is None else 1, 'reason': '完整事件'}]})
     segments=[{'start':0,'end':end,'text':'事件'}]
     if next_start is not None:segments.append({'start':next_start,'end':next_start+1,'text':'下一段'})
     else:segments=[{'start':0,'end':1,'text':'开头'},{'start':2,'end':end,'text':'结尾'}]
