@@ -47,13 +47,14 @@ def _request(method: str, url: str, **kwargs: Any) -> requests.Response:
     return response
 
 
-def cache_path(audio_path: Path, config: Config) -> Path:
+def cache_path(audio_path: Path, config: Config, *, speaker_diarization: bool = False) -> Path:
     digest = hashlib.sha256()
     with audio_path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(block)
     key = config.dashscope_api_key or config.tts_api_key or ""
-    identity = [_MODEL, _PARAMETERS, digest.hexdigest(), hashlib.sha256(key.encode()).hexdigest()]
+    parameters = {**_PARAMETERS, **({"diarization_enabled": True} if speaker_diarization else {})}
+    identity = [_MODEL, parameters, digest.hexdigest(), hashlib.sha256(key.encode()).hexdigest()]
     signature = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     return config.gold_story_media_workspace / "metadata" / "fun-asr" / (signature + ".json")
 
@@ -66,7 +67,8 @@ def _save(path: Path, state: dict[str, Any]) -> None:
 
 def _result(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
     segments = [
-        {"start": row["begin_time"] / 1000, "end": row["end_time"] / 1000, "text": row["text"]}
+        {"start": row["begin_time"] / 1000, "end": row["end_time"] / 1000, "text": row["text"],
+         **({"speaker_id": row["speaker_id"]} if type(row.get("speaker_id")) is int and row["speaker_id"] >= 0 else {})}
         for track in payload.get("transcripts", []) for row in track.get("sentences", [])
     ]
     text = "\n".join(str(track.get("text") or "").strip() for track in payload.get("transcripts", [])).strip()
@@ -75,17 +77,20 @@ def _result(payload: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
         raise NoSpeechError("Fun-ASR 未识别到可用语音")
     return {"text": text, "segments": segments, "engine": "aliyun-fun-asr", "model": _MODEL,
             "diagnostics": {"task_id": state.get("task_id"), "usage": state.get("usage"),
-                            "properties": payload.get("properties"), "provider": "fun-asr", "text_format": TEXT_FORMAT_VERSION}}
+                            "properties": payload.get("properties"), "provider": "fun-asr", "text_format": TEXT_FORMAT_VERSION,
+                            "speaker_diarization_requested": state.get("speaker_diarization", False),
+                            "speaker_ids_available": any("speaker_id" in row for row in segments)}}
 
 
-def transcribe_audio(audio_path: Path, config: Config) -> dict[str, Any]:
+def transcribe_audio(audio_path: Path, config: Config, *, speaker_diarization: bool = False) -> dict[str, Any]:
     """只使用阿里云北京地域，不自动回退Whisper；锁在进程退出时自动释放。"""
     import fcntl
 
     key = config.dashscope_api_key or config.tts_api_key
     if not key:
         raise RuntimeError("Fun-ASR 需要 DASHSCOPE_API_KEY 或 TTS_API_KEY")
-    path = cache_path(audio_path, config)
+    parameters = {**_PARAMETERS, **({"diarization_enabled": True} if speaker_diarization else {})}
+    path = cache_path(audio_path, config, speaker_diarization=speaker_diarization)
     path.parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + config.gold_story_asr_timeout_sec
     with path.with_suffix(".lock").open("a") as lock:
@@ -98,6 +103,7 @@ def transcribe_audio(audio_path: Path, config: Config) -> dict[str, Any]:
                     raise TimeoutError("Fun-ASR 相同音轨正在处理")
                 time.sleep(.2)
         state = json.loads(path.read_text()) if path.exists() else {}
+        state["speaker_diarization"] = speaker_diarization
         if state.get("result") is not None:
             return _result(state["result"], state)
         if state.get("status") in {"FAILED", "CANCELED"}:
@@ -121,12 +127,13 @@ def transcribe_audio(audio_path: Path, config: Config) -> dict[str, Any]:
             with audio_path.open("rb") as handle:
                 _request("POST", policy["upload_host"], data=fields,
                          files={"file": (audio_path.name, handle, "audio/wav")})
-            state = {"model": _MODEL, "status": "SUBMITTING", "submitted_at": time.time()}
+            state = {"model": _MODEL, "status": "SUBMITTING", "submitted_at": time.time(),
+                     "speaker_diarization": speaker_diarization}
             _save(path, state)
             try:
                 response = _request("POST", _BASE + "/services/audio/asr/transcription",
                     headers={**headers, "X-DashScope-Async": "enable", "X-DashScope-OssResourceResolve": "enable"},
-                    json={"model": _MODEL, "input": {"file_urls": ["oss://" + object_key]}, "parameters": _PARAMETERS})
+                    json={"model": _MODEL, "input": {"file_urls": ["oss://" + object_key]}, "parameters": parameters})
             except requests.HTTPError as exc:
                 status = exc.response.status_code if exc.response is not None else 0
                 if 400 <= status < 500 and status != 408:
@@ -158,3 +165,24 @@ def transcribe_audio(audio_path: Path, config: Config) -> dict[str, Any]:
                 raise RuntimeError("Fun-ASR 识别失败：" + str(state.get("code") or state["status"]))
             time.sleep(2)
         raise TimeoutError("Fun-ASR 等待超时，已保存任务ID，下次继续查询")
+
+
+def cached_speaker_evidence(audio_path: Path, config: Config) -> dict[str, Any] | None:
+    """仅读取同一音轨已完成的缓存；不上传、不提交，也不把声线簇当角色真值。"""
+    if not audio_path.is_file():
+        return None
+    for requested in (True, False):
+        path = cache_path(audio_path, config, speaker_diarization=requested)
+        if not path.is_file():
+            continue
+        state = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(state.get("result"), dict):
+            continue
+        result = _result(state["result"], {**state, "speaker_diarization": requested})
+        if not result["diagnostics"]["speaker_ids_available"]:
+            continue
+        return {"version": "fun_asr_speaker_hints_v1", "use": "auxiliary_only_not_verified_role_identity",
+                "audio_sha256": hashlib.sha256(audio_path.read_bytes()).hexdigest(),
+                "task_id": state.get("task_id"), "diarization_requested": requested,
+                "segments": result["segments"]}
+    return None

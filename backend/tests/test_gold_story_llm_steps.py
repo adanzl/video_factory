@@ -2144,3 +2144,28 @@ def test_h3_other_failures_do_not_switch_models(monkeypatch,configured):
     monkeypatch.setattr(llm_steps,"_chat_json",chat)
     with pytest.raises(llm_steps.ModelOutputError):llm_steps.structurize_story(title="借书",story_raw="弟弟借书，姐姐答应。")
     assert len(calls)==1
+
+
+@pytest.mark.parametrize("outcome", ["valid", "low", "truncated", "protocol_error"])
+def test_grounded_h3_uses_existing_source_route_once_without_long_reasoning(monkeypatch, outcome):
+    from types import SimpleNamespace
+    monkeypatch.setattr(llm_steps, "get_settings", lambda: SimpleNamespace(gold_story_transcript_repair_model="configured-qwen"))
+    calls = []
+    def chat(system, user, **kwargs):
+        calls.append((system, user, kwargs))
+        if outcome == "truncated": raise llm_steps.ModelOutputTruncated("truncated")
+        if outcome == "protocol_error": raise llm_steps.ModelOutputError("bad JSON")
+        return {"title": "借书", "mechanism": "M4", "structure_type": "G",
+                "beat": ["借课本", "追问旧书", "回应追问", "答应找书"],
+                "structure_confidence": .3 if outcome == "low" else .9}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    def run():
+        return llm_steps.structurize_story(title="借书", story_raw="弟弟问姐姐借书，姐姐问旧书还没还，后来答应找一本。",
+                                           source_transcript="原始来源全文", source_feedback="事实反馈照旧")
+    if outcome == "valid": assert run()["structure_confidence"] == .9
+    else:
+        error = llm_steps.SourceRejected if outcome == "low" else llm_steps.ModelOutputError
+        with pytest.raises(error): run()
+    assert len(calls) == 1
+    assert calls[0][2] == {"thinking_enabled": False, "model": "configured-qwen"}
+    assert "原始来源全文" in calls[0][1] and "事实反馈照旧" in calls[0][1]

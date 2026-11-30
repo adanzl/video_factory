@@ -306,3 +306,42 @@ def test_truncated_role_output_does_not_repeat_same_budget(monkeypatch):
     with pytest.raises(llm.ModelOutputTruncated) as error:
         roles.build_ledger([{"text":"照片在哪里"}],{"kept_lines":[1]})
     assert error.value.retryable is False and len(calls)==1
+
+
+def test_raw_acoustic_hints_reach_both_role_steps_without_becoming_identity(monkeypatch):
+    import json
+    from app.services.gold_story.collect import source_roles as sr
+    hints = {"version": "fun_asr_speaker_hints_v1", "use": "auxiliary_only_not_verified_role_identity",
+             "audio_sha256": "a" * 64, "segments": [
+                 {"start": 0, "end": 1, "text": "我需要你。", "speaker_id": 0},
+                 {"start": 1, "end": 2, "text": "需要我干啥？", "speaker_id": 0}]}
+    roles = [{"id": "S1", "kind": "parent", "description": "前文明确母亲"},
+             {"id": "S2", "kind": "child", "description": "向母亲发问的孩子"}]
+    from types import SimpleNamespace
+    monkeypatch.setattr(sr.llm, "get_settings", lambda: SimpleNamespace(gold_story_transcript_repair_model="configured-source-qwen"))
+    inputs = []
+    def primary(system, user):
+        value = json.loads(user); inputs.append(value)
+        return {"roles": roles, "line_groups": [
+            {"role": "S1", "kind": "speech", "lines": [4]},
+            {"role": "S2", "kind": "speech", "lines": [5]}], "quote_turns": [], "reason": "真实问答关系"}
+    def independent(system, user, **kwargs):
+        assert kwargs == {"thinking_enabled": True, "model": "configured-source-qwen"}
+        value = json.loads(user); inputs.append(value)
+        assert "roles" not in value
+        return {"roles": roles, "line_groups": [
+            {"role": "S1", "kind": "speech", "lines": [1]},
+            {"role": "S2", "kind": "speech", "lines": [2]}], "quote_turns": [], "reason": "独立确认问答"}
+    monkeypatch.setattr(sr.llm, "_h0c_chat_json", primary)
+    monkeypatch.setattr(sr.llm, "_chat_json", independent)
+    ledger = sr.build_ledger([{"text": "我需要你。"}, {"text": "需要我干啥？"}],
+                             {"kept_lines": [4, 5], "required_lines": [4, 5], "closing_line": 5,
+                              "source_hash": "b" * 64}, speaker_evidence=hints,
+                             source_context={"author_title": "妈妈与孩子的睡前问答"})
+    assert len(inputs) == 2
+    assert all(value["independent_acoustic_hints"] == hints for value in inputs)
+    assert all(value["original_source_context"] == {"author_title": "妈妈与孩子的睡前问答"} for value in inputs)
+    assert [row["role"] for row in ledger["turns"]] == ["S1", "S2"]
+    assert "segments" not in ledger["acoustic_hints"]
+    assert ledger["acoustic_hints"]["audio_sha256"] == hints["audio_sha256"]
+    assert len(ledger["acoustic_hints"]["evidence_hash"]) == 64

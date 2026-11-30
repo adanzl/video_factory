@@ -642,14 +642,32 @@ def process_candidate(
         event_plan = h0c_meta.get("transcript_event_plan")
         if isinstance(event_plan, dict) and event_plan.get("version") == "literal_source_event_v2":
             from .source_roles import build_ledger
-            role_key = _verified_stage_key("source_roles_v2", cfg, event_plan, h0c_meta["transcript_repair_lines"])
+            from app.services.gold_story.transcript.aliyun import cached_speaker_evidence
+            metadata = read_transcript_metadata(cfg, candidate.source_id, transcript_path)
+            audio_value = metadata.get("audio_path")
+            source_title = str((metadata.get("download") or {}).get("title") or "").strip()
+            source_context = {"author_title": source_title} if source_title else None
+            if source_context:
+                h0c_meta["original_source_context"] = source_context
+            speaker_evidence = None
+            if audio_value:
+                try:
+                    speaker_evidence = cached_speaker_evidence(Path(audio_value), cfg)
+                except (OSError, ValueError, KeyError, TypeError) as evidence_error:
+                    logger.warning("gold_story acoustic hints unavailable bvid=%s: %s", candidate.source_id, evidence_error)
+            if speaker_evidence:
+                h0c_meta["source_acoustic_hints"] = speaker_evidence
+            role_key = _verified_stage_key("source_roles_v2", cfg, event_plan,
+                                           h0c_meta["transcript_repair_lines"], speaker_evidence, source_context)
             cached_roles = stage_cache.get("source_roles")
             if cached_roles and cached_roles["key"] == role_key:
                 role_ledger = copy.deepcopy(cached_roles["value"])
             else:
                 role_ledger = _checkpoint_call(
                     h0c_meta["collection_stage_records"], "source_roles", build_ledger,
-                    h0c_meta["transcript_repair_lines"], event_plan)
+                    h0c_meta["transcript_repair_lines"], event_plan,
+                    **({"speaker_evidence": speaker_evidence} if speaker_evidence else {}),
+                    **({"source_context": source_context} if source_context else {}))
                 stage_cache["source_roles"] = {"key": role_key, "value": copy.deepcopy(role_ledger)}
         def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False, roles_replanned: bool = False, previous_structure: dict[str, Any] | None = None):
             h3 = copy.deepcopy(previous_structure) if previous_structure is not None else _checkpoint_call(

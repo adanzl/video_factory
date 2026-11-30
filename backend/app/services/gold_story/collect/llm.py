@@ -1610,14 +1610,19 @@ def structurize_story(
     if source_role_ledger:
         user += "\n【已独立复核的来源发言归属，未知身份不可猜】\n" + json.dumps(source_role_ledger, ensure_ascii=False)
         user += "\n原文为保真保留未知标签；已确认的功能关系见账本，不因标签未知而否定已确认的问答关系。结构是否适配仍按实际事件判断，不预设通过。"
-    try:
-        data = _chat_json(_H3_SYSTEM, user, thinking_enabled=True)
-    except ModelOutputTruncated:
-        fallback = get_settings().gold_story_transcript_repair_model
-        if not fallback:
-            raise
-        logger.warning("gold H3 reasoning truncated; one visible-JSON attempt using configured source model=%s", fallback)
-        data = _chat_json(_H3_SYSTEM, user, thinking_enabled=False, model=fallback)
+    source_model = get_settings().gold_story_transcript_repair_model if source_transcript else None
+    if source_model:
+        # 来源已独立复核，分类草案不再先消耗一次长思考；后续事实和年龄审核照常。
+        data = _chat_json(_H3_SYSTEM, user, thinking_enabled=False, model=source_model)
+    else:
+        try:
+            data = _chat_json(_H3_SYSTEM, user, thinking_enabled=True)
+        except ModelOutputTruncated:
+            fallback = get_settings().gold_story_transcript_repair_model
+            if not fallback:
+                raise
+            logger.warning("gold H3 reasoning truncated; one visible-JSON attempt using configured source model=%s", fallback)
+            data = _chat_json(_H3_SYSTEM, user, thinking_enabled=False, model=fallback)
     mechanism = str(data.get("mechanism") or "").strip().upper()
     if mechanism not in GOLD_STORY_MECHANISM_CODES:
         raise ModelOutputError(f"H3 invalid mechanism: {mechanism!r}")

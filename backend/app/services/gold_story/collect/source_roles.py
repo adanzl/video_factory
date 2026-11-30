@@ -18,12 +18,17 @@ class RoleBindingError(llm.ModelOutputError):
         self.seed = seed
 
 
-def build_ledger(lines: list[dict[str, Any]], plan: dict[str, Any]) -> dict[str, Any]:
+def build_ledger(lines: list[dict[str, Any]], plan: dict[str, Any], *,
+                 speaker_evidence: dict[str, Any] | None = None,
+                 source_context: dict[str, Any] | None = None) -> dict[str, Any]:
     indices = plan.get("kept_lines")
     if not isinstance(indices, list) or len(indices) != len(lines):
         raise llm.ModelOutputError("source roles evidence indices missing")
     evidence = {idx: str(row.get("text") or "").strip() for idx, row in zip(indices, lines)}
-    payload = [{"line": idx, "text": text} for idx, text in evidence.items()]
+    payload: Any = [{"line": idx, "text": text} for idx, text in evidence.items()]
+    if speaker_evidence or source_context:
+        payload = {"source_lines": payload, "independent_acoustic_hints": speaker_evidence,
+                   "original_source_context": source_context}
     feedback = ""
     for attempt in range(2):
         data = llm._h0c_chat_json(
@@ -32,6 +37,9 @@ def build_ledger(lines: list[dict[str, Any]], plan: dict[str, Any]) -> dict[str,
             "同一人的连续或隔行发言必须归同一编号；我/你、需要谁、借给谁、谁问谁答不能互换。"
             "追问须回到提出疑问者，解释须归先前被追问者；不能仅为增加角色而拆开同一人的承接发言。"
             "这只是关系逻辑规则，不能据此补原文缺失的发言。明确的父母/监护角色标parent，孩子标child，其他明确成人标adult_other，其余unknown。"
+            "original_source_context来自同一素材原始元数据，只作已有对话中的关系线索，不是新对白。仅当原题所述人物关系与原话问答唯一吻合时辅助识别；夸张标题、指控和猜测不当作已证实事件，不往正文添加标题独有动作或结局。"
+            "如果提供independent_acoustic_hints，其speaker_id仅是有噪声的声线簇，不是S角色编号：同人因情绪可被拆簇、多人也可误合为一簇，不能照搬为身份。"
+            "结合其中原话与真实时间辅助确认连续发言，仍以明确人物关系核实；反问、转述他人话和实际事实所有者须分开，不把句中我/你自动当成新角色。"
             "孤立无语义字符或包装文本标noise，不能把它解释成完整回应；语义不能确定但确是原话时literal_only=true，禁止扩写其意思。"
             "line_groups按整行归属分组，覆盖全部输入行；一行含多人发言时用quote_turns逐段引用原文连续片段，不能改字。"
             "多人共用一行时，不能给同一整行重复贴不同角色；必须用quote_turns完整拆出各人片段，包含原有语气词与否定，不能按行号轮换。"
@@ -44,6 +52,16 @@ def build_ledger(lines: list[dict[str, Any]], plan: dict[str, Any]) -> dict[str,
         )
         try:
             ledger = _validate_ledger(data, evidence, plan)
+            if speaker_evidence or source_context:
+                if speaker_evidence:
+                    ledger["acoustic_hints"] = {
+                        **{key: value for key, value in speaker_evidence.items() if key != "segments"},
+                        "evidence_hash": hashlib.sha256(json.dumps(speaker_evidence, ensure_ascii=False,
+                                                                   sort_keys=True).encode()).hexdigest(),
+                    }
+                if source_context:
+                    ledger["original_source_context"] = source_context
+                return review_ledger(ledger, speaker_evidence=speaker_evidence, source_context=source_context)
             return review_ledger(ledger)
         except llm.ModelOutputError as exc:
             if attempt or not exc.retryable:
@@ -198,11 +216,22 @@ def binding_errors(seed: list[Any], ledger: dict[str, Any], contract: dict[str, 
     return errors
 
 
-def review_ledger(ledger: dict[str, Any]) -> dict[str, Any]:
+def review_ledger(ledger: dict[str, Any], *, speaker_evidence: dict[str, Any] | None = None,
+                  source_context: dict[str, Any] | None = None) -> dict[str, Any]:
     """只向独立重建者提供原话，避免前一模型的解释成为答案暗示。"""
     evidence = {turn["id"]: turn["quote"] for turn in ledger["turns"]}
+    payload: Any = [{"line": idx, "text": text} for idx, text in evidence.items()]
+    if speaker_evidence or source_context:
+        payload = {"source_lines": payload, "independent_acoustic_hints": speaker_evidence,
+                   "original_source_context": source_context}
+    review_model = llm.get_settings().gold_story_transcript_repair_model
+    review_options: dict[str, Any] = {"thinking_enabled": True}
+    if review_model:
+        review_options["model"] = review_model
     data = llm._chat_json(
-        "你是原话发言功能角色的独立重建者。输入只有原话，不含前一模型的身份推断。"
+        "你是原话发言功能角色的独立重建者。输入原话及可选的独立声线观测，不含前一模型的身份推断。"
+        "声线观测只作辅助：speaker_id不是S角色编号，情绪变化会拆簇，多人可能误合，不可把簇号直接当人物或监护身份。"
+        "original_source_context仅是同素材原始关系线索，只在与原话唯一吻合时使用；不把原题指控当已证实事实，不新增标题独有动作或结局。"
         "先逐句确定我/你指向及问答关系，再把同一功能角色编号S1/S2；绝不能按相邻句轮换人物。"
         "直接回答问题的是被问者，追问者不能忽然变成被追问者；承接说明应与先前表达同一诉求者一致。"
         "反问、引用他人原话与叙述事实要明确区分，不能凭影视记忆、台词像家长或提及某人猜身份。"
@@ -213,8 +242,8 @@ def review_ledger(ledger: dict[str, Any]) -> dict[str, Any]:
         '"line_groups":[{"role":"S1","kind":"speech|narration|noise","literal_only":false,"lines":[1,3]}],'
         '"quote_turns":[],"reason":"逐步说明问答指向"}。整行分组须覆盖全部原话索引；'
         "一行多角色时quote_turns逐字拆分连续原话，不能改字。",
-        json.dumps([{"line": idx, "text": text} for idx, text in evidence.items()], ensure_ascii=False),
-        thinking_enabled=True,
+        json.dumps(payload, ensure_ascii=False),
+        **review_options,
     )
     independent = _validate_ledger(data, evidence, {"source_hash": ledger["source_hash"],
                                                   "closing_line": ledger["closing_turn_ids"][-1]})
@@ -244,7 +273,7 @@ def review_ledger(ledger: dict[str, Any]) -> dict[str, Any]:
         kinds = {match["kind"] for match in matches}
         if kinds != {ledger["roles"][role]["kind"]}:
             ledger["roles"][role]["kind"] = "unknown"
-    ledger["ownership_review"] = {"version": "blind_source_roles_v1",
+    ledger["ownership_review"] = {"version": "blind_source_roles_v1", "model": review_model,
                                   "groups": [{"role": role, "turn_ids": [idx for idx, owners in independent_owners.items() if owners == {role}],
                                               "kind": info["kind"]} for role, info in independent["roles"].items()],
                                   "conflicting_turn_ids": [], "reason": independent["reason"]}
