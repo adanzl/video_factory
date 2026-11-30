@@ -67,6 +67,8 @@ def _execution_failure(exc: Exception, stage: str) -> dict[str, Any]:
         retryable |= isinstance(cause, (TimeoutError, ConnectionError, requests.Timeout, requests.ConnectionError))
         retryable |= isinstance(code, int) and (code == 429 or 500 <= code < 600)
         cause = cause.__cause__
+    if isinstance(exc, llm_steps.ModelOutputError) and not exc.retryable:
+        retryable = False
     return {"action": "error", "stage": stage, "error": str(exc), "retryable": retryable,
             "failure_kind": "model_output" if isinstance(exc, llm_steps.ModelOutputError) and not service_failure else "execution"}
 

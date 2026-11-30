@@ -216,6 +216,17 @@ def binding_errors(seed: list[Any], ledger: dict[str, Any], contract: dict[str, 
     return errors
 
 
+def _independent_role_chat(system: str, user: str, **options: Any) -> dict[str, Any]:
+    import requests
+
+    try:
+        return llm._chat_json(system, user, **options)
+    except (requests.Timeout, TimeoutError) as exc:
+        error = llm.ModelOutputError("source role review timed out; whole-source automatic replay disabled")
+        error.retryable = False
+        raise error from exc
+
+
 def review_ledger(ledger: dict[str, Any], *, speaker_evidence: dict[str, Any] | None = None,
                   source_context: dict[str, Any] | None = None) -> dict[str, Any]:
     """只向独立重建者提供原话，避免前一模型的解释成为答案暗示。"""
@@ -228,7 +239,7 @@ def review_ledger(ledger: dict[str, Any], *, speaker_evidence: dict[str, Any] | 
     review_options: dict[str, Any] = {"thinking_enabled": True}
     if review_model:
         review_options["model"] = review_model
-    data = llm._chat_json(
+    data = _independent_role_chat(
         "你是原话发言功能角色的独立重建者。输入原话及可选的独立声线观测，不含前一模型的身份推断。"
         "声线观测只作辅助：speaker_id不是S角色编号，情绪变化会拆簇，多人可能误合，不可把簇号直接当人物或监护身份。"
         "original_source_context仅是同素材原始关系线索，只在与原话唯一吻合时使用；不把原题指控当已证实事实，不新增标题独有动作或结局。"

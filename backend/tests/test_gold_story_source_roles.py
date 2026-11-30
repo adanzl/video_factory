@@ -345,3 +345,24 @@ def test_raw_acoustic_hints_reach_both_role_steps_without_becoming_identity(monk
     assert "segments" not in ledger["acoustic_hints"]
     assert ledger["acoustic_hints"]["audio_sha256"] == hints["audio_sha256"]
     assert len(ledger["acoustic_hints"]["evidence_hash"]) == 64
+
+
+def test_source_review_timeout_is_not_replayed_as_whole_collection(monkeypatch):
+    import requests
+    from app.services.gold_story.collect import source_roles as sr
+    from app.services.gold_story.collect.pipeline import _execution_failure
+    calls = []
+    original = requests.Timeout("actual source model read timeout")
+    def timeout(*args, **kwargs):
+        calls.append(1); raise original
+    monkeypatch.setattr(sr.llm, "_chat_json", timeout)
+    with pytest.raises(sr.llm.ModelOutputError) as caught:
+        sr._independent_role_chat("system", "raw source", thinking_enabled=True)
+    assert len(calls) == 1
+    assert caught.value.__cause__ is original
+    assert caught.value.retryable is False
+    outcome = _execution_failure(caught.value, "LLM")
+    assert outcome["retryable"] is False
+    assert outcome["failure_kind"] == "execution"
+    assert "whole-source automatic replay disabled" in outcome["error"]
+    assert _execution_failure(requests.Timeout("other task"), "LLM")["retryable"] is True

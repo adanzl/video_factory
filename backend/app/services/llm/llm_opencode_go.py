@@ -94,6 +94,36 @@ def _opencode_client_class() -> type:
                 "User-Agent": self._user_agent,
                 "x-opencode-session": _session_id_for_chat(system, user),
             }
+            if (use_model.lower().startswith("qwen") and use_thinking and limit > 1024
+                    and self._base_url.endswith("/openai/v1")):
+                # Go原生Qwen协议可显式限制思考预算，不把全部输出额度用于思考。
+                native_base = self._base_url[:-len("/openai/v1")] + "/anthropic/v1"
+                instruction = system + ("\n只返回单个JSON对象，不要Markdown代码围栏。" if json_mode else "")
+                body: dict[str, Any] = {
+                    "model": use_model, "max_tokens": limit,
+                    "thinking": {"type": "enabled", "budget_tokens": 1024},
+                    "messages": [{"role": "user", "content": user}],
+                }
+                if instruction:
+                    body["system"] = instruction
+                resp = llm_http_post(
+                    native_base + "/messages", provider="opencode_go", operation="text_chat", key_label="go",
+                    post=self._requests.post, headers={**headers, "anthropic-version": "2023-06-01"},
+                    json=body, timeout=llm_request_timeout(),
+                )
+                resp.raise_for_status()
+                native = resp.json()
+                blocks = native.get("content")
+                if not isinstance(blocks, list):
+                    raise ValueError("Qwen native response missing content blocks")
+                content = "".join(block.get("text", "") for block in blocks
+                                  if isinstance(block, dict) and block.get("type") == "text")
+                stop = native.get("stop_reason")
+                if stop == "max_tokens":
+                    return content, "length"
+                if stop not in {"end_turn", "stop_sequence"}:
+                    raise ValueError("Qwen native response has invalid stop reason")
+                return content, "stop"
             resp = llm_http_post(
                 f"{self._base_url}/chat/completions",
                 provider="opencode_go", operation="text_chat", key_label="go", post=self._requests.post,

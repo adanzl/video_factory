@@ -70,9 +70,17 @@ def llm_http_post(
                     go = usage.get("opencode")
                     if isinstance(go, dict) and go.get("billing_source") in {"go", "paygo"}:
                         record["billing_source"] = go["billing_source"]
+                    if isinstance(go, dict) and isinstance(go.get("tokens"), dict):
+                        reasoning = go["tokens"].get("reasoning")
+                        if type(reasoning) in (int, float) and reasoning >= 0:
+                            record["usage"]["reasoning_tokens"] = reasoning
                 choices = body.get("choices")
                 if isinstance(choices, list) and choices and isinstance(choices[0], dict):
                     record["finish_reason"] = choices[0].get("finish_reason")
+                elif isinstance(body.get("stop_reason"), str):
+                    stop = body["stop_reason"]
+                    record["finish_reason"] = ("length" if stop == "max_tokens" else
+                                               "stop" if stop in {"end_turn", "stop_sequence"} else stop)
         except (ValueError, TypeError, AttributeError):
             pass
         return response
