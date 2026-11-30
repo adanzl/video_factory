@@ -15,7 +15,7 @@ def test_engagement_norm():
     assert engagement_norm(0, 0) == 0.0
 
 
-def test_h0c_retry_keeps_resolution_and_returns_validation_feedback(monkeypatch):
+def test_h0c_failure_preserves_resolution_without_whole_source_replay(monkeypatch):
     from app.config import Config
     from app.services.gold_story.collect import pipeline as p
     from app.services.gold_story.collect.search import VideoCandidate
@@ -33,10 +33,9 @@ def test_h0c_retry_keeps_resolution_and_returns_validation_feedback(monkeypatch)
         return {"action": "ok", "status": "active"}
     monkeypatch.setattr(p, "process_candidate", process)
     result, _ = p._run_reimport_attempts(candidate.source_id, config=Config(), force_transcript=True)
-    assert result["attempts"] == 2
-    assert seen[1]["force_transcript"] is False
-    assert seen[1]["resolution_cache"] == resolution
-    assert seen[1]["repair_feedback"] == "scene jumps across dialogue"
+    assert result["attempts"] == 1 and len(seen) == 1
+    assert result["transcript_resolution"] == resolution
+    assert result["action"] == "error" and result["stage"] == "H0c"
 
 
 @pytest.mark.parametrize("failure", ["cross_check", "cross_resolved", "repair", "repair_audit", "clip_audit", "recovered", "cross_missing", "cross_unavailable"])
@@ -508,9 +507,10 @@ def test_collect_h0c_retry_uses_persisted_feedback_without_leaking_to_next_story
         return {"action": "ok", "status": "active"}
     monkeypatch.setattr(p, "process_candidate", process)
     report = p.drain_pending_stories(force_transcript=not recover)
-    assert report["inserted"] == 2 and report["failed"] == 0
+    assert report["inserted"] == (2 if recover else 1)
+    assert report["failed"] == (0 if recover else 1)
     assert seen == ([(first, failure["error"], False), (second, "", False)] if recover else
-                    [(first, "", True), (first, failure["error"], False), (second, "", True)])
+                    [(first, "", True), (second, "", True)])
 
 
 @pytest.mark.parametrize("recover", [False, True])
@@ -1411,13 +1411,13 @@ def test_manual_bv_import_retries_and_persists_failures(app_ctx, monkeypatch, ex
     monkeypatch.setattr(p.time, "sleep", lambda *a: None)
     result = p.import_or_overwrite_source(sid)
     row = repo.get_by_source_id(source_id=sid)
-    assert len(attempts) == (2 if recover else 3)
+    assert len(attempts) == (1 if failure_stage == "model" else (2 if recover else 3))
     assert row is not None and result["id"] == row["id"]
     if gid:
         assert row["id"] == gid
-    assert row["status"] == ("rejected" if recover else "failed")
+    assert row["status"] == ("rejected" if recover and failure_stage == "metadata" else "failed")
     assert row["payload"]["collect_attempts"] == len(attempts)
-    if not recover:
+    if not recover or failure_stage == "model":
         assert row["payload"]["collect_failure"]["error"] in {"metadata timeout", "bad model output"}
     if failure_stage == "model":
         assert refresh_flags == [True] + [False] * (len(attempts) - 1)
@@ -1460,7 +1460,7 @@ def test_manual_retry_stops_after_concurrent_source_change(app_ctx, monkeypatch)
     from unittest.mock import Mock
     gid = _pending_source("BV1CHANGE001")
     monkeypatch.setattr(p, "_build_candidate_from_bvid", lambda *a, **k: object())
-    process = Mock(return_value={"action": "error", "stage": "LLM", "error": "retry", "retryable": True})
+    process = Mock(return_value={"action": "error", "stage": "H0b", "error": "retry", "retryable": True})
     monkeypatch.setattr(p, "process_candidate", process)
     def concurrent_edit(*a):
         sql.execute("UPDATE gold_story SET title=? WHERE id=?", ("新标题", gid))
@@ -1576,7 +1576,7 @@ def test_collection_resource_limit_does_not_claim_content_failure(monkeypatch):
     assert result['action'] == 'error' and result['retryable'] is False
 
 
-def test_collection_model_retry_reuses_clip_and_stops_at_budget(monkeypatch, tmp_path):
+def test_collection_model_failure_does_not_replay_the_clip(monkeypatch, tmp_path):
     from app.config import Config
     from app.services.gold_story.collect import pipeline as p
     from app.services.gold_story.collect.search import VideoCandidate
@@ -1599,8 +1599,8 @@ def test_collection_model_retry_reuses_clip_and_stops_at_budget(monkeypatch, tmp
         return {'action': 'error', 'stage': 'LLM', 'error': 'invalid evidence', 'retryable': True}
     monkeypatch.setattr(p, 'process_candidate', process)
     result = p._process_collection(candidate, config=cfg, existing_row=None, overwrite_existing=False)
-    assert len(calls) == 3 and len(transcribed) == 1
-    assert result['action'] == 'error' and result['retryable'] is False
+    assert len(calls) == 1 and len(transcribed) == 1
+    assert result['action'] == 'error' and result['stage'] == 'LLM'
 
 
 @pytest.mark.parametrize('stage,kind,continue_next', [
@@ -1636,14 +1636,15 @@ def test_collection_exhausted_retry_distinguishes_content_from_execution(monkeyp
     monkeypatch.setattr(p, 'process_candidate', process)
     monkeypatch.setattr(p.time, 'sleep', lambda *a: None)
     result = p._process_collection(candidate, config=cfg, existing_row=None, overwrite_existing=False)
-    assert attempted == ([10, 10, 10, 50] if continue_next else [10, 10, 10])
+    assert attempted == ([10, 50] if continue_next else [10])
     assert transcribed == ([10, 50] if continue_next else [10])
     assert result['action'] == ('ok' if continue_next else 'error')
 
 
+@pytest.mark.parametrize('repair_scope', ['structure', 'contract', 'seed'])
 @pytest.mark.parametrize('recover,age_ok', [(True, True), (False, True), (True, False)])
 @pytest.mark.parametrize('core_ok,mapped_ok', [(False, True), (True, False), (False, False)])
-def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_path, monkeypatch, recover, age_ok, core_ok, mapped_ok):
+def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_path, monkeypatch, recover, age_ok, core_ok, mapped_ok, repair_scope):
     from app.config import Config
     from app.services.gold_story.collect import pipeline as p
     from app.services.gold_story.collect.search import VideoCandidate
@@ -1681,7 +1682,7 @@ def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_pa
         audits.append(kwargs)
         passed = len(audits) == 2 and recover
         return {'pass': passed, 'llm': {'core_event_supported': passed or core_ok,
-            'core_event_reason': '把承诺收书写成已经收完' + '长事实说明' * 600, 'source_age_compatible': age_ok,
+            'repair_scope': repair_scope, 'core_event_reason': '把承诺收书写成已经收完' + '长事实说明' * 600, 'source_age_compatible': age_ok,
             'mapped_roles_age_compatible': passed or mapped_ok,
             'age_reason': '父母训导不应转给孩子', 'source_age_evidence': '爸爸：先写完题',
             'mapped_age_evidence': '灿灿：先写完题'}}
@@ -1697,13 +1698,15 @@ def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_pa
     result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
         existing_row={'id': 123, 'payload': {}}, clip_transcript={'transcript_path': str(path), 'source_clip': {}})
     assert len(audits) == (2 if age_ok else 1)
-    assert len(feedback) == (2 if age_ok else 1)
+    effective_scope = 'contract' if not mapped_ok else repair_scope
+    assert len(feedback) == (2 if age_ok and effective_scope == 'structure' else 1)
     assert feedback[0] == ''
+    assert len(contract_feedback) == (2 if age_ok and effective_scope != 'seed' else 1)
+    assert len(seed_feedback) == (2 if age_ok else 1)
     if age_ok:
-        assert '把承诺收书写成已经收完' in feedback[1]
+        assert '把承诺收书写成已经收完' in seed_feedback[1]
         if not mapped_ok:
-            assert '爸爸：先写完题' in feedback[1][:2000] and '灿灿：先写完题' in feedback[1][:2000]
-    assert contract_feedback == seed_feedback == feedback
+            assert '爸爸：先写完题' in seed_feedback[1][:2000] and '灿灿：先写完题' in seed_feedback[1][:2000]
     assert result['action'] == ('ok' if recover and age_ok else 'reject')
     assert len(saved) == int(recover and age_ok)
 
@@ -1744,7 +1747,7 @@ def test_collect_refills_rejected_material_until_target_with_real_queue(app_ctx,
     assert searched == [1, 1]
     assert repo.get_story(old_id)['status'] == 'pending'
     assert set(processed) == {'BV1REFILL001', 'BV1REFILL002'}
-    assert processed.count('BV1REFILL001') == (3 if first_failure.get('retryable') else 1)
+    assert processed.count('BV1REFILL001') == 1
     assert cfg.gold_story_candidates_file.read_text().splitlines()[1:] == ['BV1REFILL001', 'BV1REFILL002']
     assert [u['processed'] for u in updates] == sorted(u['processed'] for u in updates)
     assert [u['inserted'] for u in updates] == sorted(u['inserted'] for u in updates)
@@ -1781,7 +1784,7 @@ def test_collect_refill_limits_and_stops_are_not_reported_as_success(app_ctx, tm
     assert (result['stop_reason'], len(searches)) == expected[mode]
     assert result['candidates'] <= 6
     assert not cfg.gold_story_candidates_file.exists()
-    if mode == 'execution': assert len(processed) == 3
+    if mode == 'execution': assert len(processed) == 1
 
 
 def test_collect_scoped_claim_empty_never_claims_unrelated_queue(app_ctx):
@@ -2107,7 +2110,7 @@ def test_mapping_rebuild_preserves_source_rejection_vs_execution_errors(tmp_path
     contracts = []
     def contract(**kwargs):
         contracts.append(kwargs)
-        if len(contracts) == 2:
+        if len(contracts) >= 2:
             if failure == 'source':
                 raise p.llm_steps.SourceRejected('H3a source_mapping_unavailable: 无忠实双孩结构')
             if failure == 'protocol':
@@ -2121,7 +2124,7 @@ def test_mapping_rebuild_preserves_source_rejection_vs_execution_errors(tmp_path
         'source_age_compatible': True, 'core_event_supported': False, 'core_event_reason': '错误改变了行为结果'}})
     result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
         existing_row={'id': 123, 'payload': {}}, clip_transcript={'transcript_path': str(path), 'source_clip': {}})
-    assert len(contracts) == 2
+    assert len(contracts) == (3 if failure == "protocol" else 2)
     assert result['action'] == ('reject' if failure == 'source' else 'error')
     assert result['stage'] == 'H4a'
     if failure == 'source':
@@ -2179,7 +2182,7 @@ def test_parent_budget_replans_locally_once_without_reextracting(tmp_path, monke
         existing_row={"id": 123, "payload": {}}, clip_transcript={"transcript_path": str(path), "source_clip": {}})
     assert len(extracted) == 1
     assert len(plans) == 1
-    assert len(seeds) == (2 if failure in {"recovered", "budget"} else 1)
+    assert len(seeds) == (2 if failure in {"recovered", "budget", "protocol"} else 1)
     assert len(audits) == int(failure == "recovered")
     assert result["action"] == ("reject" if failure in {"recovered", "budget"} else "error")
     if failure in {"recovered", "budget"}:
@@ -2365,7 +2368,7 @@ def test_verified_upstream_stages_reuse_only_identical_task_inputs(tmp_path, mon
     elif change == "clip_scope":clip["source_clip"]["start_sec"] = 1
     elif change == "new_task":cache = {}
     assert run()["action"] == "error"
-    assert calls["mapping"] == calls["dedupe"] == 2
+    assert calls["mapping"] == 4 and calls["dedupe"] == 2
     assert calls["repair"] == (1 if change in {"none", "min_chars"} else 2)
     assert calls["extract"] == (1 if change == "none" else 2)
 
@@ -2419,7 +2422,7 @@ def test_manual_retry_keeps_verified_stage_checkpoint_in_same_task(monkeypatch):
         seen.append(cache)
         if len(seen) == 1:
             cache["verified"] = "same task"
-            return {"action": "error", "stage": "LLM", "retryable": True}
+            return {"action": "error", "stage": "H0b", "retryable": True}
         assert cache["verified"] == "same task"
         return {"action": "reject", "reason": "unsuitable"}
     monkeypatch.setattr(p, "process_candidate", process)
@@ -2452,8 +2455,8 @@ def test_automatic_queue_checkpoints_are_scoped_to_one_claim(app_ctx, monkeypatc
         return {"action": "reject", "stage": "LLM", "reason": "unsuitable"}
     monkeypatch.setattr(p, "process_candidate", process)
     result = p.drain_pending_stories(config=Config(), story_ids=ids)
-    assert result["failed"] == 0 and result["processed"] == 2
-    assert all(len(calls) == 2 and calls[0] is calls[1] for calls in seen.values())
+    assert result["failed"] == 2 and result["processed"] == 2
+    assert all(len(calls) == 1 for calls in seen.values())
     assert seen[sids[0]][0] is not seen[sids[1]][0]
 
 
@@ -2480,13 +2483,13 @@ def test_collection_retry_checkpoint_is_per_clip_and_content_rejects_stay_reject
             cache["clip"] = start
         else:assert cache["clip"] == start
         calls.append(cache)
-        if len(calls) == 1 or terminal == "protocol":
+        if terminal == "protocol":
             return {"action": "error", "stage": "LLM", "error": "invalid schema", "failure_kind": "model_output", "retryable": True}
         return {"action": "reject", "reason": "unsuitable"}
     monkeypatch.setattr(p, "process_candidate", process)
     result = p._process_collection(candidate, config=cfg, existing_row=None, overwrite_existing=False)
     assert result["action"] == ("reject" if terminal == "reject" else "error")
-    assert all(len(calls) == (2 if terminal == "reject" else 3) and calls[0] is calls[1] for calls in seen.values())
+    assert all(len(calls) == 1 for calls in seen.values())
     assert seen[0][0] is not seen[20][0]
 
 
@@ -2637,3 +2640,37 @@ def test_reimport_rejection_persists_current_transcript_and_candidate_diagnostic
     current=repo.get_story(gid)
     assert current["status"]=="rejected"
     assert current["payload"]["audit"]["diagnostics"]==diagnostics
+
+
+@pytest.mark.parametrize("stage,allowed", [("H0",True),("H0b",True),("H0c",False),("LLM",False),("H4a",False)])
+def test_material_replay_boundary_is_shared_across_entrypoints(stage, allowed):
+    from app.services.gold_story.collect.pipeline import _allows_material_replay
+    assert _allows_material_replay({"action":"error","retryable":True,"stage":stage}) is allowed
+    assert not _allows_material_replay({"action":"error","retryable":False,"stage":stage})
+    assert not _allows_material_replay({"action":"error","retryable":True,"stage":stage,"persisted":True})
+
+
+def test_generation_protocol_retry_stays_in_stage_and_preserves_both_receipts():
+    from app.services.gold_story.collect.pipeline import _checkpoint_call
+    from app.services.gold_story.collect import llm
+    records=[]; calls=[]
+    def stage(**kw):
+        calls.append(kw)
+        if len(calls)==1: raise llm.ModelOutputError("missing mechanism")
+        assert "missing mechanism" in kw["source_feedback"]
+        return {"mechanism":"M1"}
+    assert _checkpoint_call(records,"H3",stage,story_raw="原文",source_feedback="已有反馈") == {"mechanism":"M1"}
+    assert [r["state"] for r in records]==["error","done"]
+    assert calls[0]["story_raw"]==calls[1]["story_raw"]=="原文"
+
+
+def test_stage_retry_does_not_repeat_network_timeout_or_truncated_output():
+    import requests
+    from app.services.gold_story.collect.pipeline import _checkpoint_call
+    from app.services.gold_story.collect import llm
+    for error in [requests.Timeout("read timeout"),llm.ModelOutputTruncated("length")]:
+        calls=[];records=[]
+        def stage(**kw): calls.append(1);raise error
+        with pytest.raises(type(error)):
+            _checkpoint_call(records,"H3",stage,story_raw="原文")
+        assert len(calls)==len(records)==1

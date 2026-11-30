@@ -848,7 +848,6 @@ def test_source_audit_accepts_faithful_role_mapping(monkeypatch):
 
 
 def _audit_response(response, monkeypatch, *, default_age=True, **overrides):
-    monkeypatch.setattr(llm_steps, "_check_audit_evidence", lambda *_a: "")
     if default_age:
         response = {"source_age_compatible": True, "mapped_roles_age_compatible": True,
                     "missing_source_facts": [], "unsupported_output_facts": [], "core_event_supported": True, "core_event_reason": "核心事件与来源一致",
@@ -965,7 +964,6 @@ def test_source_age_missing_or_invalid_verdict_is_execution_failure(monkeypatch,
 
 
 def test_age_audit_receives_full_seed_contract_and_original_source(monkeypatch):
-    monkeypatch.setattr(llm_steps, "_check_audit_evidence", lambda *_a: "")
     marker = "灿灿：妈，我好像要生了"
     seen = []
     def chat(_system, user):
@@ -1232,7 +1230,6 @@ def test_uncertainty_review_true_with_unknown_fact_cannot_pass(monkeypatch):
 
 
 def test_independent_core_review_overrides_combined_approval(monkeypatch):
-    monkeypatch.setattr(llm_steps, "_check_audit_evidence", lambda *_a: "")
     calls = []
     def chat(system, user, **kwargs):
         calls.append(system)
@@ -1257,59 +1254,14 @@ def _evidence_review_arguments():
             "dialogue_seed": [{"speaker": "灿灿", "intent": "你为什么不回家"}], "beat": []}
 
 
-def _evidence_check(**changes):
-    return {"claim_index": 1, "verdict": "contradicted", "source_index": 1,
-            "source_quote": "姐姐问弟弟为什么不回家", "output_index": 2,
-            "output_speaker": "灿灿", "output_quote": "你为什么不回家",
-            "reason": "审核称昭昭发问，但实际输出是灿灿发问", **changes}
 
 
-@pytest.mark.parametrize("changes", [
-    {"output_speaker": "昭昭"}, {"output_quote": "模型自编一句"},
-    {"source_quote": "爸爸问妈妈"}, {"source_index": 0}, {"output_index": 99},
-    {"claim_index": True}, {"verdict": "unresolved"},
-])
-def test_audit_evidence_cannot_accept_invalid_or_uncertain_citations(monkeypatch, changes):
-    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a: {"checks": [_evidence_check(**changes)]})
-    with pytest.raises(llm_steps.ModelOutputError, match="evidence review"):
-        llm_steps._check_audit_evidence(_evidence_review_arguments(), {"reject_reasons": ["昭昭问了这句话"]})
 
 
-def test_audit_evidence_requires_every_claim_exactly_once(monkeypatch):
-    for checks in ([], [_evidence_check(), _evidence_check()]):
-        monkeypatch.setattr(llm_steps, "_chat_json", lambda *a: {"checks": checks})
-        with pytest.raises(llm_steps.ModelOutputError):
-            llm_steps._check_audit_evidence(_evidence_review_arguments(), {"reject_reasons": ["归属错", "结局错"]})
 
 
-def test_partially_wrong_reason_keeps_verified_veto_and_corrects_feedback(monkeypatch):
-    import copy
-    arguments = _evidence_review_arguments()
-    original = copy.deepcopy(arguments)
-    audit = {'pass': False, 'missing_source_facts': [], 'unsupported_output_facts': [], 'core_event_supported': False,
-             'reject_reasons': ['core_event_unfaithful: 指错字段但确有新增事件']}
-    monkeypatch.setattr(llm_steps, '_chat_json', lambda *a: {'checks': [
-        _evidence_check(verdict='partially_supported', reason='实际错误在契约，不在标题；保留该事实否决')
-    ]})
-    assert llm_steps._check_audit_evidence(arguments, audit) == ''
-    assert arguments == original
-    assert audit['pass'] is False and audit['core_event_supported'] is False
-    assert '实际错误在契约' in audit['core_event_reason']
-    assert '指错字段' not in audit['reject_reasons'][0]
 
 
-def test_evidence_review_format_retry_preserves_input_and_caps_attempts(monkeypatch):
-    calls = []
-    audit = {'pass': False, 'missing_source_facts': [], 'unsupported_output_facts': [], 'core_event_supported': False, 'reject_reasons': ['原否决']}
-    def review(system, user):
-        calls.append(user)
-        if len(calls) == 1:
-            return {'checks': [_evidence_check(), _evidence_check()]}
-        assert 'missing claims' in user
-        return {'checks': [_evidence_check(verdict='supported')]}
-    monkeypatch.setattr(llm_steps, '_chat_json', review)
-    assert llm_steps._check_audit_evidence(_evidence_review_arguments(), audit) == ''
-    assert len(calls) == 2 and not audit['pass'] and not audit['core_event_supported']
 
 
 def test_core_review_receives_original_identity_evidence_and_correction(monkeypatch):
@@ -1355,28 +1307,6 @@ def test_collection_feedback_enables_existing_rebuild_constraints_without_genera
                  source_feedback='把问答双方合进一个拍')
 
 
-@pytest.mark.parametrize("repeat_error", [False, True])
-def test_contradictory_audit_is_fully_repeated_not_directly_approved(monkeypatch, repeat_error):
-    rounds = []
-    def audit(**kwargs):
-        rounds.append(kwargs)
-        if len(rounds) == 2 and not repeat_error:
-            return {"pass": False, "reject_reasons": ["另一个真实错误"]}
-        return {"pass": False, "reject_reasons": ["昭昭问了这句话"]}
-    monkeypatch.setattr(llm_steps, "_audit_story_fit_once", audit)
-    def review(system, user):
-        payload = json.loads(user)
-        supported = payload['claims'][0]['reason'] == '另一个真实错误'
-        return {"checks": [_evidence_check(verdict='supported' if supported else 'contradicted')]}
-    monkeypatch.setattr(llm_steps, "_chat_json", review)
-    if repeat_error:
-        with pytest.raises(llm_steps.ModelOutputError, match="contradiction after review"):
-            llm_steps.audit_story_fit(**_evidence_review_arguments())
-    else:
-        result = llm_steps.audit_story_fit(**_evidence_review_arguments())
-        assert not result['pass'] and result['evidence_checked'] is True
-    assert len(rounds) == 2
-    assert '灿灿' in rounds[1]['evidence_feedback']
 
 
 @pytest.mark.parametrize('thinking', [False, True])
@@ -2096,18 +2026,6 @@ def test_core_issue_lists_are_required_not_assumed_empty(monkeypatch):
             scene_contract={"source_grounded": True})
 
 
-def test_rejection_evidence_uses_indices_without_model_echo(monkeypatch):
-    monkeypatch.setattr(llm_steps, "_chat_json", lambda *_a, **_kw: {
-        "checks": [{"claim_index": 1, "verdict": "supported", "source_index": 1,
-                    "output_index": 1, "reason": "原话只有承诺，标题却写成已经完成"}]})
-    audit = {"pass": False, "core_event_supported": False,
-             "reject_reasons": ["core_event_unfaithful: 承诺被写成已经完成"]}
-    feedback = llm_steps._check_audit_evidence_once(
-        {"story_raw": "姐姐答应稍后收书。", "title": "姐姐已经收完书"}, audit)
-    assert feedback == "" and audit["evidence_checked"] is True
-    assert audit["pass"] is False
-    assert "姐姐答应稍后收书。" in audit["core_event_reason"]
-    assert "姐姐已经收完书" in audit["core_event_reason"]
 
 
 @pytest.mark.parametrize("outcome", ["valid", "low", "truncated"])
@@ -2169,3 +2087,14 @@ def test_grounded_h3_uses_existing_source_route_once_without_long_reasoning(monk
     assert len(calls) == 1
     assert calls[0][2] == {"thinking_enabled": False, "model": "configured-qwen"}
     assert "原始来源全文" in calls[0][1] and "事实反馈照旧" in calls[0][1]
+
+
+def test_negative_semantic_audit_remains_rejection_without_meta_review(monkeypatch):
+    calls=[]
+    expected={"pass":False,"core_event_supported":False,"reject_reasons":["虚构已付款"],
+              "unsupported_output_facts":["已付款"]}
+    def audit(**kwargs): calls.append(kwargs);return expected
+    monkeypatch.setattr(llm_steps,"_audit_story_fit_once",audit)
+    monkeypatch.setattr(llm_steps,"_chat_json",lambda *a,**k:pytest.fail("no meta-review"))
+    assert llm_steps.audit_story_fit(**_evidence_review_arguments()) == expected
+    assert len(calls)==1

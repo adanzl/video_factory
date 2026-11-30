@@ -107,31 +107,10 @@ def test_reveal_or_key_question_cannot_disappear_while_closing_remains():
     assert any("原文关键发言" in e for e in roles.binding_errors(rows,source,{}))
 
 
-def blind_response(groups):
-    return {"roles":[{"id":"S1","kind":"unknown","description":"原话提问者"},
-                     {"id":"S2","kind":"child","description":"原话回答者"}],
-            "line_groups":[{"role":role,"kind":kind,"literal_only":False,"lines":lines}
-                           for role,kind,lines in groups], "quote_turns":[],"reason":"逐句问答方向依据"}
 
 
-def test_unconfirmed_identity_remains_unknown_instead_of_false_hard_binding(monkeypatch):
-    source=ledger();source["roles"]["S1"]["kind"]="parent"
-    response=blind_response([("unknown","speech",[1]),("S1","speech",[3]),("S2","speech",[2,4,6]),("unknown","noise",[5])])
-    def chat(_system,user,**kwargs):
-        assert "description" not in user and "roles" not in user
-        assert kwargs["thinking_enabled"] is True
-        return response
-    monkeypatch.setattr(llm,"_chat_json",chat)
-    result=roles.review_ledger(source)
-    assert result["roles"]["S1"]["kind"]=="unknown"
-    assert result["turns"][0]["role"]=="unknown"
 
 
-def test_independent_contradiction_cannot_become_hard_role_binding(monkeypatch):
-    response=blind_response([("S1","speech",[1,2,3]),("S2","speech",[4,6]),("unknown","noise",[5])])
-    monkeypatch.setattr(llm,"_chat_json",lambda *_a,**_k:response)
-    with pytest.raises(llm.ModelOutputError,match="conflicting ownership"):
-        roles.review_ledger(ledger())
 
 
 def test_confirmed_cast_repairs_split_speaker_without_rewriting_source_intent():
@@ -298,71 +277,43 @@ def test_conflicting_whole_groups_do_not_allow_incomplete_quote_partition():
         roles._validate_ledger(data,evidence,{"source_hash":"frozen","closing_line":1})
 
 
-def test_truncated_role_output_does_not_repeat_same_budget(monkeypatch):
-    calls=[]
-    def chat(*_a,**_kw):
-        calls.append(1);raise llm.ModelOutputTruncated("LLM JSON response truncated (finish_reason=length)")
-    monkeypatch.setattr(llm,"_h0c_chat_json",chat)
-    with pytest.raises(llm.ModelOutputTruncated) as error:
-        roles.build_ledger([{"text":"照片在哪里"}],{"kept_lines":[1]})
-    assert error.value.retryable is False and len(calls)==1
 
 
-def test_raw_acoustic_hints_reach_both_role_steps_without_becoming_identity(monkeypatch):
-    import json
-    from app.services.gold_story.collect import source_roles as sr
-    hints = {"version": "fun_asr_speaker_hints_v1", "use": "auxiliary_only_not_verified_role_identity",
-             "audio_sha256": "a" * 64, "segments": [
-                 {"start": 0, "end": 1, "text": "我需要你。", "speaker_id": 0},
-                 {"start": 1, "end": 2, "text": "需要我干啥？", "speaker_id": 0}]}
-    roles = [{"id": "S1", "kind": "parent", "description": "前文明确母亲"},
-             {"id": "S2", "kind": "child", "description": "向母亲发问的孩子"}]
-    from types import SimpleNamespace
-    monkeypatch.setattr(sr.llm, "get_settings", lambda: SimpleNamespace(gold_story_transcript_repair_model="configured-source-qwen"))
-    inputs = []
-    def primary(system, user):
-        value = json.loads(user); inputs.append(value)
-        return {"roles": roles, "line_groups": [
-            {"role": "S1", "kind": "speech", "lines": [4]},
-            {"role": "S2", "kind": "speech", "lines": [5]}], "quote_turns": [], "reason": "真实问答关系"}
-    def independent(system, user, **kwargs):
-        assert kwargs == {"thinking_enabled": True, "model": "configured-source-qwen"}
-        value = json.loads(user); inputs.append(value)
-        assert "roles" not in value
-        return {"roles": roles, "line_groups": [
-            {"role": "S1", "kind": "speech", "lines": [1]},
-            {"role": "S2", "kind": "speech", "lines": [2]}], "quote_turns": [], "reason": "独立确认问答"}
-    monkeypatch.setattr(sr.llm, "_h0c_chat_json", primary)
-    monkeypatch.setattr(sr.llm, "_chat_json", independent)
-    ledger = sr.build_ledger([{"text": "我需要你。"}, {"text": "需要我干啥？"}],
-                             {"kept_lines": [4, 5], "required_lines": [4, 5], "closing_line": 5,
-                              "source_hash": "b" * 64}, speaker_evidence=hints,
-                             source_context={"author_title": "妈妈与孩子的睡前问答"})
-    assert len(inputs) == 2
-    assert all(value["independent_acoustic_hints"] == hints for value in inputs)
-    assert all(value["original_source_context"] == {"author_title": "妈妈与孩子的睡前问答"} for value in inputs)
-    assert [row["role"] for row in ledger["turns"]] == ["S1", "S2"]
-    assert "segments" not in ledger["acoustic_hints"]
-    assert ledger["acoustic_hints"]["audio_sha256"] == hints["audio_sha256"]
-    assert len(ledger["acoustic_hints"]["evidence_hash"]) == 64
 
 
-def test_source_review_timeout_is_not_replayed_as_whole_collection(monkeypatch):
-    import requests
-    from app.services.gold_story.collect import source_roles as sr
-    from app.services.gold_story.collect.pipeline import _execution_failure
-    calls = []
-    original = requests.Timeout("actual source model read timeout")
-    def timeout(*args, **kwargs):
-        calls.append(1); raise original
-    monkeypatch.setattr(sr.llm, "_chat_json", timeout)
-    with pytest.raises(sr.llm.ModelOutputError) as caught:
-        sr._independent_role_chat("system", "raw source", thinking_enabled=True)
-    assert len(calls) == 1
-    assert caught.value.__cause__ is original
-    assert caught.value.retryable is False
-    outcome = _execution_failure(caught.value, "LLM")
-    assert outcome["retryable"] is False
-    assert outcome["failure_kind"] == "execution"
-    assert "whole-source automatic replay disabled" in outcome["error"]
-    assert _execution_failure(requests.Timeout("other task"), "LLM")["retryable"] is True
+
+
+
+
+
+
+def test_literal_compiler_never_rewrites_mixed_speakers_or_calls_a_model(monkeypatch):
+    def forbidden(*a, **k): raise AssertionError("literal evidence cannot require model inference")
+    monkeypatch.setattr(llm, "_chat_json", forbidden)
+    monkeypatch.setattr(llm, "_h0c_chat_json", forbidden)
+    lines = [{"text": "十六分。我得十六分。"}, {"text": "不，应该告诉。"}]
+    hints = {"segments": [{"speaker_id": 0, "text": "十六分"}], "audio_sha256": "a"*64}
+    result = roles.build_ledger(lines, {"kept_lines": [13,70], "source_hash": "b"*64,
+        "required_lines": [13,70], "closing_line": 70}, speaker_evidence=hints,
+        source_context={"author_title": "妈妈和孩子"})
+    assert [r["quote"] for r in result["turns"]] == [r["text"] for r in lines]
+    assert [r["source_line"] for r in result["turns"]] == [13,70]
+    assert result["roles"] == {} and all(r["role"] == "unknown" for r in result["turns"])
+    assert result["ownership_review"]["status"] == "not_inferred"
+    assert "segments" not in result["acoustic_hints"]
+    assert roles.validate_cast(None, result) == {}
+    with pytest.raises(llm.ModelOutputError): roles.validate_cast({"S1":"昭昭"}, result)
+    good = [{"speaker":"妈妈", "source_refs":[1]}, {"speaker":"昭昭", "source_refs":[2]}]
+    assert not roles.binding_errors(good, result, {})
+    assert roles.binding_errors(good[:1], result, {})
+    assert roles.binding_errors([{**good[0], "source_refs":[999]}, good[1]], result, {})
+
+
+@pytest.mark.parametrize("plan", [
+    {"kept_lines":[1,1],"required_lines":[1],"closing_line":1},
+    {"kept_lines":[1,2],"required_lines":[3],"closing_line":2},
+    {"kept_lines":[1,2],"required_lines":[1],"closing_line":3},
+])
+def test_literal_compiler_rejects_untraceable_source_plan(plan):
+    with pytest.raises(llm.ModelOutputError):
+        roles.build_ledger([{"text":"问"},{"text":"答"}], {**plan,"source_hash":"a"*64})

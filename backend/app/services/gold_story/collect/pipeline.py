@@ -73,6 +73,12 @@ def _execution_failure(exc: Exception, stage: str) -> dict[str, Any]:
             "failure_kind": "model_output" if isinstance(exc, llm_steps.ModelOutputError) and not service_failure else "execution"}
 
 
+def _allows_material_replay(outcome: dict[str, Any]) -> bool:
+    """只重试素材获取；下游失败不得触发整条素材重放。"""
+    return (outcome.get("action") == "error" and bool(outcome.get("retryable"))
+            and not outcome.get("persisted") and outcome.get("stage") in {"H0", "H0b", "import", "reimport", "drain"})
+
+
 def _stops_collection(outcome: dict[str, Any]) -> bool:
     """内容不可用可以换素材；服务、程序、存储故障不能靠加量掩盖。"""
     return (outcome.get("action") == "error"
@@ -127,24 +133,10 @@ def _process_collection(candidate: VideoCandidate, *, config: Config,
         for clip in clips:
             active_clip = clip
             tx = transcribe_collection_clip(candidate.source_id, media, clip, config)
-            feedback = ""
-            resolution = None
-            verified_stage_cache: dict[str, Any] = {}
-            for retry in range(_COLLECT_MAX_ATTEMPTS):
-                outcome = process_candidate(candidate, config=config, overwrite_existing=overwrite_existing,
-                    existing_row=existing_row, repair_feedback=feedback, resolution_cache=resolution,
-                    clip_transcript=tx, verified_stage_cache=verified_stage_cache)
-                attempts.append({"clip": tx["source_clip"], "attempt": retry + 1, **outcome})
-                record()
-                if (outcome.get("action") != "error" or not outcome.get("retryable")
-                        or outcome.get("stage") not in {"H0c", "LLM", "H4a", "H0b reconciliation"}):
-                    break
-                feedback = str(outcome.get("error") or "") if outcome.get("stage") == "H0c" else ""
-                resolution = outcome.get("transcript_resolution")
-                if retry + 1 == _COLLECT_MAX_ATTEMPTS:
-                    outcome = {**outcome, "retryable": False}
-                else:
-                    time.sleep(min(2 ** retry, 4))
+            outcome = process_candidate(candidate, config=config, overwrite_existing=overwrite_existing,
+                existing_row=existing_row, clip_transcript=tx, verified_stage_cache={})
+            attempts.append({"clip": tx["source_clip"], "attempt": 1, **outcome})
+            record()
             if outcome.get("action") == "ok" or outcome.get("persisted"):
                 return finish({**outcome, "source_clip": tx["source_clip"]})
             unresolved_error = unresolved_error or outcome.get("action") == "error"
@@ -190,22 +182,32 @@ def _verified_stage_key(stage: str, config: Config, *inputs: Any) -> str:
 
 
 def _checkpoint_call(records: list[dict[str, Any]], stage: str, function, *args, **kwargs):
-    """保留已产出的真实阶段结果，后续失败不抹掉审核证据。"""
-    record: dict[str, Any] = {"stage": stage, "state": "running"}
-    records.append(record)
-    started = time.monotonic()
-    try:
-        result = function(*args, **kwargs)
-        record.update(state="done", result=copy.deepcopy(result))
-        return result
-    except Exception as exc:
-        record.update(state="error", error=str(exc), error_type=type(exc).__name__)
-        seed = getattr(exc, "seed", None)
-        if seed is not None:
-            record["rejected_dialogue_seed"] = copy.deepcopy(seed)
-        raise
-    finally:
-        record["elapsed_sec"] = round(time.monotonic() - started, 3)
+    """协议返修仅重跑本阶段，保存每次尝试；语义/预算返修由调用层处理。"""
+    from .source_roles import RoleBindingError
+    options = dict(kwargs)
+    for attempt in range(1, 3):
+        record: dict[str, Any] = {"stage": stage, "attempt": attempt, "state": "running"}
+        records.append(record)
+        started = time.monotonic()
+        try:
+            result = function(*args, **options)
+            record.update(state="done", result=copy.deepcopy(result))
+            return result
+        except Exception as exc:
+            record.update(state="error", error=str(exc), error_type=type(exc).__name__)
+            seed = getattr(exc, "seed", None)
+            if seed is not None:
+                record["rejected_dialogue_seed"] = copy.deepcopy(seed)
+            if (attempt != 1 or stage not in {"H3", "H3a", "H3b"}
+                    or not isinstance(exc, llm_steps.ModelOutputError) or not exc.retryable
+                    or isinstance(exc, (RoleBindingError, llm_steps.ContractBudgetReplanRequired,
+                                        llm_steps.StorySourceRejected))):
+                raise
+            options["source_feedback"] = (str(kwargs.get("source_feedback") or "")
+                                          + "\n本阶段输出协议返修，来源与上游不变：" + str(exc))
+        finally:
+            record["elapsed_sec"] = round(time.monotonic() - started, 3)
+    raise AssertionError("unreachable stage retry")
 
 
 def _repair_transcript_with_audit(*, title: str, transcript: str, description: str,
@@ -598,7 +600,8 @@ def process_candidate(
                     h2 = {"story_raw": transcript_for_h2, "source_type": literal_plan["source_type"],
                           "perspective": "direct_dialogue", "extract_confidence": literal_plan["confidence"],
                           "has_complete_arc": True, "verification_method": "literal_source_event"}
-                    source_audit = {"faithful": True, "speaker_attribution_supported": True,
+                    source_audit = {"faithful": True, "speaker_attribution_supported": None,
+                                    "speaker_attribution_status": "checked_in_actual_mapping_H4",
                                     "verification_method": "literal_identity_and_independent_event_review",
                                     "source_hash": literal_plan["source_hash"], "event_plan_version": literal_plan["version"],
                                     "age_requires_mapping_review": True, "age_audit_scope": "actual_mapping_in_H4"}
@@ -659,7 +662,7 @@ def process_candidate(
                     logger.warning("gold_story acoustic hints unavailable bvid=%s: %s", candidate.source_id, evidence_error)
             if speaker_evidence:
                 h0c_meta["source_acoustic_hints"] = speaker_evidence
-            role_key = _verified_stage_key("source_roles_v2", cfg, event_plan,
+            role_key = _verified_stage_key("literal_reference_compiler_v1", cfg, event_plan,
                                            h0c_meta["transcript_repair_lines"], speaker_evidence, source_context)
             cached_roles = stage_cache.get("source_roles")
             if cached_roles and cached_roles["key"] == role_key:
@@ -671,7 +674,7 @@ def process_candidate(
                     **({"speaker_evidence": speaker_evidence} if speaker_evidence else {}),
                     **({"source_context": source_context} if source_context else {}))
                 stage_cache["source_roles"] = {"key": role_key, "value": copy.deepcopy(role_ledger)}
-        def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False, roles_replanned: bool = False, previous_structure: dict[str, Any] | None = None):
+        def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False, roles_replanned: bool = False, previous_structure: dict[str, Any] | None = None, previous_contract: dict[str, Any] | None = None):
             h3 = copy.deepcopy(previous_structure) if previous_structure is not None else _checkpoint_call(
                 h0c_meta["collection_stage_records"], "H3", llm_steps.structurize_story,
                 title=candidate.title,
@@ -680,7 +683,7 @@ def process_candidate(
                 source_transcript=transcript_for_h2,
                 source_role_ledger=role_ledger,
             )
-            h3a = _checkpoint_call(
+            h3a = copy.deepcopy(previous_contract) if previous_contract is not None else _checkpoint_call(
                 h0c_meta["collection_stage_records"], "H3a", llm_steps.build_scene_contract,
                 story_raw=h2["story_raw"],
                 h3=h3,
@@ -778,7 +781,10 @@ def process_candidate(
                 feedback += "\n角色映射失败：" + str(core_review.get("age_reason") or "角色行为不符合年龄身份")
                 feedback += "\n来源证据：" + str(core_review.get("source_age_evidence") or "")
             feedback += "\n" + core_feedback
-            h3, h3a, h3b = build_mapping(feedback)
+            repair_scope = "contract" if core_review.get("mapped_roles_age_compatible") is False else core_review.get("repair_scope")
+            h3, h3a, h3b = build_mapping(
+                feedback, previous_structure=h3 if repair_scope in {"seed", "contract"} else None,
+                previous_contract=h3a if repair_scope == "seed" else None)
             audit = _checkpoint_call(
                 h0c_meta["collection_stage_records"], "H4a", gs_review.audit_story,
                 title=str(h3.get("title") or candidate.title),
@@ -1013,8 +1019,7 @@ def _run_reimport_attempts(
             sql.rollback()
             outcome = _execution_failure(exc, stage)
         outcome = {**outcome, "attempts": attempt}
-        if (outcome.get("action") != "error" or not outcome.get("retryable")
-                or outcome.get("persisted") or attempt == _COLLECT_MAX_ATTEMPTS):
+        if not _allows_material_replay(outcome) or attempt == _COLLECT_MAX_ATTEMPTS:
             return outcome, candidate
         # 已完成转写后的模型失败复用本轮转写，避免重下原视频。
         if outcome.get("stage") in {"H0b reconciliation", "H0c", "LLM", "H4a"}:
@@ -1469,7 +1474,7 @@ def drain_pending_stories(
                 failed += 1
                 break
             attempts = int((row.get("payload") or {}).get("collect_attempts") or 0)
-            retry = bool(outcome.get("retryable")) and attempts < _COLLECT_MAX_ATTEMPTS
+            retry = _allows_material_replay(outcome) and attempts < _COLLECT_MAX_ATTEMPTS
             if not repo_gold_story.record_collect_failure(gid, outcome, retry=retry, expected_row=row):
                 outcome = _source_changed(gid, source_id, claim_id)
                 break
