@@ -8,6 +8,8 @@ import logging
 import math
 import re
 import unicodedata
+
+import requests
 from typing import Any
 from app.config import get_settings
 from app.services.daily_story.speaker import (
@@ -700,7 +702,20 @@ def _h0c_chat_json(system: str, user: str) -> dict[str, Any]:
     """可单独选择整理/选段模型，不影响提炼、映射及独立审核。"""
     model = get_settings().gold_story_transcript_repair_model
     if model:
-        return _chat_json(system, user, model=model)
+        try:
+            return _chat_json(system, user, model=model)
+        except requests.HTTPError as exc:
+            response = exc.response
+            if response is None or response.status_code != 429:
+                raise
+            try:
+                error = response.json().get("error", {})
+            except (ValueError, AttributeError):
+                raise exc
+            if not isinstance(error, dict) or error.get("type") != "server_error" or "overload" not in str(error.get("message") or "").casefold():
+                raise
+            logger.warning("gold source model overloaded model=%s; one attempt on configured primary", model)
+            return _chat_json(system, user)
     return _chat_json(system, user)
 
 
@@ -1568,6 +1583,7 @@ def structurize_story(
     story_raw: str,
     source_feedback: str = "",
     source_transcript: str = "",
+    source_role_ledger: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """H3：story_raw → mechanism + beat。"""
     user = _H3_USER.format(
@@ -1579,6 +1595,9 @@ def structurize_story(
         user += "\n【上轮来源事实审核失败，须回到正文重建，不沿用错误情节】\n" + source_feedback[:2000]
     if source_transcript:
         user += _source_transcript_context(source_transcript)
+    if source_role_ledger:
+        user += "\n【已独立复核的来源发言归属，未知身份不可猜】\n" + json.dumps(source_role_ledger, ensure_ascii=False)
+        user += "\n原文为保真保留未知标签；已确认的功能关系见账本，不因标签未知而否定已确认的问答关系。结构是否适配仍按实际事件判断，不预设通过。"
     data = _chat_json(_H3_SYSTEM, user, thinking_enabled=True)
     mechanism = str(data.get("mechanism") or "").strip().upper()
     if mechanism not in GOLD_STORY_MECHANISM_CODES:
@@ -1652,6 +1671,7 @@ def build_scene_contract(
     if source_role_ledger:
         base_user += "\n【先于改编固定的原文角色账本】\n" + json.dumps(source_role_ledger, ensure_ascii=False)
         base_user += "\n同一来源role的发言不可拆给不同演员，不同来源role不可合并；成人/孩子身份及最后closing_turn_ids必须保留。noise不可扩写为回应。"
+        base_user += '\nJSON必须额外返回source_role_cast对象，key为账本中实际出现的已确认S编号，value为唯一拍摄角色名。所有已确认来源角色须各自一一对应，beat_chain按这个映射写。'
     constraints = h3.get("generation_constraints")
     if source_feedback or isinstance(constraints, dict):
         base_user += (
@@ -1700,6 +1720,15 @@ def build_scene_contract(
         if attempt and title_conflicts:
             user += title_retry_hint
         data = _chat_json(system, user)
+        if source_role_ledger:
+            from .source_roles import validate_cast
+            try:
+                data["source_role_cast"] = validate_cast(data.get("source_role_cast"), source_role_ledger)
+            except ModelOutputError as exc:
+                if attempt:
+                    raise
+                planning_feedback = str(exc)
+                continue
         # 以库内 structure_type 为准，勿被 LLM 默认 C 带偏
         target_st = str(h3.get("structure_type") or "").strip().upper()
         if target_st:
@@ -1907,6 +1936,10 @@ def build_dialogue_seed(
                  "最后一条真实来源台词必须落实closing_turn_ids中的原文收束，不能只在closing_intent或beat_chain里写。"
                  "只有契约明确全组witness_only的旁观孩子可作无新事实短反应并不引用原文，其余台词不可虚贴synthetic绕过。")
     data = _chat_json(_H3B_SYSTEM, user)
+    if role_ledger and contract.get("source_role_cast"):
+        from .source_roles import align_seed_cast
+        data["dialogue_seed"], changes = align_seed_cast(_seed_rows(data), role_ledger, contract["source_role_cast"])
+        data["source_role_alignment"] = changes
     address_errors = collect_character_address_errors(_seed_rows(data))
     if address_errors:
         data = _chat_json(
@@ -2036,7 +2069,10 @@ def build_dialogue_seed(
     if address_errors:
         raise ModelOutputError("H3b角色关系不合格：" + "；".join(address_errors))
     if role_ledger:
-        from .source_roles import RoleBindingError, binding_errors
+        from .source_roles import RoleBindingError, binding_errors, align_seed_cast
+        if contract.get("source_role_cast"):
+            seed, changes = align_seed_cast(seed, role_ledger, contract["source_role_cast"])
+            data.setdefault("source_role_alignment", []).extend(changes)
         errors = binding_errors(seed, role_ledger, contract)
         if errors:
             raise RoleBindingError(errors, seed)

@@ -119,3 +119,60 @@ def test_independent_contradiction_cannot_become_hard_role_binding(monkeypatch):
     monkeypatch.setattr(llm,"_chat_json",lambda *_a,**_k:{"conflicting_turn_ids":[2],"uncertain_turn_ids":[],"uncertain_role_kinds":[],"reason":"明确颠倒问答方"})
     with pytest.raises(llm.ModelOutputError,match="conflicting ownership"):
         roles.review_ledger(ledger())
+
+
+def test_confirmed_cast_repairs_split_speaker_without_rewriting_source_intent():
+    rows=seed();rows[1]["speaker"]="昭昭";rows[1]["addressee"]="灿灿"
+    fixed,changes=roles.align_seed_cast(rows,ledger(),{"S1":"昭昭","S2":"灿灿"})
+    assert fixed[1]["speaker"]=="灿灿" and fixed[1]["intent"]=="我拿了。"
+    assert "addressee" not in fixed[1] and changes
+    assert not roles.binding_errors(fixed,ledger(),{})
+
+
+@pytest.mark.parametrize("cast", [{"S1":"昭昭","S2":"昭昭"},{"S1":"昭昭"},{"S1":"昭昭","S2":"路人"}])
+def test_cast_must_be_complete_and_one_to_one(cast):
+    with pytest.raises(llm.ModelOutputError):roles.validate_cast(cast,ledger())
+
+
+def test_cast_cannot_transfer_explicit_adult_to_child():
+    source=ledger();source["roles"]["S1"]["kind"]="parent"
+    with pytest.raises(llm.ModelOutputError,match="adult transferred"):
+        roles.validate_cast({"S1":"昭昭","S2":"灿灿"},source)
+
+
+def test_overload_fallback_is_bounded_and_uses_existing_primary(monkeypatch):
+    from types import SimpleNamespace
+    import requests
+    calls=[]
+    def chat(_system,_user,**kwargs):
+        calls.append(kwargs)
+        if len(calls)==1:
+            response=requests.Response();response.status_code=429
+            response._content=b'{"error":{"type":"server_error","message":"The inference service is overloaded"}}'
+            raise requests.HTTPError(response=response)
+        return {"ok":True}
+    monkeypatch.setattr(llm,"get_settings",lambda:SimpleNamespace(gold_story_transcript_repair_model="existing-qwen"))
+    monkeypatch.setattr(llm,"_chat_json",chat)
+    assert llm._h0c_chat_json("schema","input")=={"ok":True}
+    assert calls==[{"model":"existing-qwen"},{}]
+
+
+def test_quota_or_auth_errors_do_not_trigger_model_switch(monkeypatch):
+    from types import SimpleNamespace
+    import requests
+    calls=[]
+    def chat(*_a,**_k):
+        calls.append(1);response=requests.Response();response.status_code=429
+        response._content=b'{"error":{"type":"quota_exceeded","message":"quota exhausted"}}'
+        raise requests.HTTPError(response=response)
+    monkeypatch.setattr(llm,"get_settings",lambda:SimpleNamespace(gold_story_transcript_repair_model="existing-qwen"))
+    monkeypatch.setattr(llm,"_chat_json",chat)
+    with pytest.raises(requests.HTTPError):llm._h0c_chat_json("schema","input")
+    assert len(calls)==1
+
+
+def test_narration_is_fact_evidence_not_an_extra_dialogue_actor():
+    source=ledger();source["turns"][0]["kind"]="narration";source["turns"][0]["role"]="S3"
+    source["roles"]["S3"]={"id":"S3","kind":"unknown","description":"旁白叙述"}
+    assert roles.validate_cast({"S1":"昭昭","S2":"灿灿"},source)
+    assert not roles.binding_errors(seed(),source,{})

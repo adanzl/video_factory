@@ -614,12 +614,13 @@ def process_candidate(
             else:
                 role_ledger = build_ledger(h0c_meta["transcript_repair_lines"], event_plan)
                 stage_cache["source_roles"] = {"key": role_key, "value": copy.deepcopy(role_ledger)}
-        def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False, roles_replanned: bool = False):
-            h3 = llm_steps.structurize_story(
+        def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False, roles_replanned: bool = False, previous_structure: dict[str, Any] | None = None):
+            h3 = copy.deepcopy(previous_structure) if previous_structure is not None else llm_steps.structurize_story(
                 title=candidate.title,
                 story_raw=h2["story_raw"],
                 source_feedback=source_feedback,
                 source_transcript=transcript_for_h2,
+                source_role_ledger=role_ledger,
             )
             h3a = llm_steps.build_scene_contract(
                 story_raw=h2["story_raw"],
@@ -663,7 +664,7 @@ def process_candidate(
                     "必须保留独立问答、事实和收束，不能仅抬高额度来接纳旧种子。"
                     "保持行为所有者，不得把家长权威移给孩子，也不得把旁白或评论改成家长现场台词。"
                 )
-                return build_mapping(feedback, budget_replanned=True, roles_replanned=roles_replanned)
+                return build_mapping(feedback, budget_replanned=True, roles_replanned=roles_replanned, previous_structure=h3)
             except llm_steps.ModelOutputError as exc:
                 from .source_roles import RoleBindingError
                 if not isinstance(exc, RoleBindingError):
@@ -672,7 +673,7 @@ def process_candidate(
                     exc.retryable = False
                     raise
                 feedback = source_feedback + "\n原文角色/引用绑定错误，按同一来源账本局部重建契约与种子：" + str(exc)
-                return build_mapping(feedback, budget_replanned=budget_replanned, roles_replanned=True)
+                return build_mapping(feedback, budget_replanned=budget_replanned, roles_replanned=True, previous_structure=h3)
             return h3, h3a, h3b
 
         h3, h3a, h3b = build_mapping()

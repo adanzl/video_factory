@@ -2178,11 +2178,12 @@ def test_parent_budget_replans_locally_once_without_reextracting(tmp_path, monke
     result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
         existing_row={"id": 123, "payload": {}}, clip_transcript={"transcript_path": str(path), "source_clip": {}})
     assert len(extracted) == 1
-    assert len(seeds) == len(plans) == (2 if failure in {"recovered", "budget"} else 1)
+    assert len(plans) == 1
+    assert len(seeds) == (2 if failure in {"recovered", "budget"} else 1)
     assert len(audits) == int(failure == "recovered")
     assert result["action"] == ("reject" if failure in {"recovered", "budget"} else "error")
     if failure in {"recovered", "budget"}:
-        assert "家长额度返修失败" in plans[1]["source_feedback"]
+        assert "家长额度返修失败" in seeds[1]["source_feedback"]
         assert seeds[1]["source_transcript"] == seeds[0]["source_transcript"]
     if failure == "budget":
         assert "source_budget_unavailable" in result["reason"]

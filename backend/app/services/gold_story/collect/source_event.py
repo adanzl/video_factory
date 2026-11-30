@@ -194,6 +194,8 @@ def _review_event_once(*, transcript: str, repaired: str, plan: dict[str, Any], 
             or set(discardable) & set(meaningful)
             or set(discardable) | set(meaningful) != excluded_noise):
         raise llm.ModelOutputError("source event review invalid noise partition")
+    if needed & set(discardable):
+        raise llm.ModelOutputError("source event review contradictory required vs discardable source lines: " + str(sorted(needed & set(discardable))))
     needed.update(meaningful)
     outside = {(row["start_line"], row["end_line"]) for row in plan.get("other_events", [])}
     if outside:

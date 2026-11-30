@@ -134,3 +134,13 @@ def test_review_protocol_repair_does_not_regenerate_or_change_candidate(monkeypa
     assert source_event.review_event(transcript=SOURCE,repaired=format_dialogue_transcript(result["lines"]),plan=result["event_plan"])["event_complete"]
     assert len(calls)==2 and "审核协议反馈" in calls[1]
     assert "照片里的人就是妈妈" in calls[0] and "照片里的人就是妈妈" in calls[1]
+
+
+def test_contradictory_discardable_and_required_fields_are_repaired_locally(monkeypatch):
+    result=make_plan(monkeypatch);calls=[]
+    def review(_system,user):
+        calls.append(user)
+        return review_response(required_lines=[1,2,3,4,5,6]) if len(calls)==1 else review_response()
+    monkeypatch.setattr(llm,"_chat_json",review)
+    assert source_event.review_event(transcript=SOURCE,repaired=format_dialogue_transcript(result["lines"]),plan=result["event_plan"])["event_complete"]
+    assert len(calls)==2 and "contradictory required vs discardable" in calls[1]

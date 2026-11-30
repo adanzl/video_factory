@@ -162,7 +162,7 @@ def binding_errors(seed: list[Any], ledger: dict[str, Any], contract: dict[str, 
             if turn["literal_only"] and llm._normalized_evidence(str(row.get("intent") or "")) != llm._normalized_evidence(turn["quote"]):
                 errors.append(f"seed[{idx}]扩写了含义未确认的原话{ref}:{turn['quote']}")
             owner = turn["role"]
-            if owner != "unknown" and turn["kind"] != "noise":
+            if owner != "unknown" and turn["kind"] == "speech":
                 owners.add(owner);actors.setdefault(owner,set()).add(str(speaker))
                 kind = roles[owner]["kind"]
                 if kind in {"parent","adult_other"} and speaker not in {"妈妈","爸爸"}:
@@ -220,3 +220,42 @@ def review_ledger(ledger: dict[str, Any]) -> dict[str, Any]:
         ledger["roles"][role]["kind"] = "unknown"
     ledger["ownership_review"] = data
     return ledger
+
+
+def validate_cast(cast: Any, ledger: dict[str, Any]) -> dict[str, str]:
+    owners = {turn["role"] for turn in ledger["turns"] if turn["role"] != "unknown" and turn["kind"] == "speech"}
+    if not isinstance(cast, dict) or set(cast) != owners:
+        raise llm.ModelOutputError("source role cast must assign exactly all confirmed owners: " + str(sorted(owners)))
+    if any(not isinstance(actor, str) or actor not in {"昭昭", "灿灿", "妈妈", "爸爸"} for actor in cast.values()):
+        raise llm.ModelOutputError("source role cast invalid actor")
+    if len(set(cast.values())) != len(cast):
+        raise llm.ModelOutputError("source role cast merged distinct owners")
+    for owner, actor in cast.items():
+        kind = ledger["roles"][owner]["kind"]
+        if kind in {"parent", "adult_other"} and actor not in {"妈妈", "爸爸"}:
+            raise llm.ModelOutputError("source role cast adult transferred to child: " + owner)
+        if kind == "child" and actor not in {"昭昭", "灿灿"}:
+            raise llm.ModelOutputError("source role cast child transferred to parent: " + owner)
+    return cast
+
+
+def align_seed_cast(seed: list[Any], ledger: dict[str, Any], cast: dict[str, str]) -> tuple[list[Any], list[dict[str, Any]]]:
+    """只落实已确认的角色改名；不改正文，不从台词反推来源身份。"""
+    turns = {row["id"]: row for row in ledger["turns"]}
+    result, changes = [], []
+    for index, row in enumerate(seed, 1):
+        if not isinstance(row, dict):
+            result.append(row);continue
+        refs = row.get("source_refs")
+        valid = isinstance(refs, list) and refs and all(type(ref) is int and ref in turns for ref in refs)
+        owners = {turns[ref]["role"] for ref in refs if turns[ref]["kind"] == "speech" and turns[ref]["role"] != "unknown"} if valid else set()
+        if len(owners) == 1:
+            actor = cast[next(iter(owners))]
+            if row.get("speaker") != actor:
+                changes.append({"row": index, "old": row.get("speaker"), "new": actor})
+                row = {**row, "speaker": actor}
+                # 不保留因错误改名造成的自问自答称谓；正文中的具体称谓仍由既有检查核实。
+                if row.get("addressee") == actor:
+                    row.pop("addressee", None)
+        result.append(row)
+    return result, changes
