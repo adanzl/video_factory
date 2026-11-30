@@ -457,6 +457,24 @@ def process_candidate(
             if recognition_uncertain and not evidence:
                 from app.services.gold_story.transcript.transcript import read_transcript_metadata
                 evidence = read_transcript_metadata(cfg, candidate.source_id, transcript_path)
+            # 已有两路原文而选中一路仍语义含混时，重新裁决一次；不重新识别，不拼接证据。
+            if recognition_uncertain and resolution is not None and clip_transcript is None:
+                from app.services.gold_story.transcript.transcript import read_transcript_metadata
+                candidates = evidence.get("transcript_candidates") or read_transcript_metadata(
+                    cfg, candidate.source_id, transcript_path).get("transcript_candidates") or []
+                evidence_key = _verified_stage_key("source_reselection", cfg, candidates)
+                if stage_cache.get("source_reselection") != evidence_key:
+                    stage_cache["source_reselection"] = evidence_key
+                    try:
+                        reconsidered = llm_steps.reconcile_transcripts(candidates, selection_feedback=(
+                            "上次选中" + str(resolution.get("source") or "") + "，整理未通过：" + str(exc)))
+                    except Exception as selection_exc:
+                        return {**base, **_execution_failure(selection_exc, "H0b reconciliation")}
+                    if (reconsidered.get("status") == "resolved"
+                            and reconsidered.get("source") != resolution.get("source")):
+                        return process_candidate(candidate, config=cfg, overwrite_existing=overwrite_existing,
+                            existing_row=existing_row, allow_collection=allow_collection,
+                            verified_stage_cache=stage_cache, resolution_cache=reconsidered)
             asr_primary = isinstance(cross_check, dict) and cross_check.get("reason") == "asr_primary_subtitle_check_not_requested"
             # 双路已完成来源裁决时，OCR 已参与审核；重跑同份证据不能修复语义缺失。
             unused_ocr = evidence.get("transcript_backend") == "asr" and any(
@@ -521,6 +539,7 @@ def process_candidate(
                     description=candidate.description, replies=list(candidate.top_replies),
                     source_feedback=source_feedback,
                     min_story_raw_chars=cfg.gold_story_audit_min_story_raw_chars,
+                    source_grounded=True,
                 )
                 story_raw_text = str(h2["story_raw"])
                 try:

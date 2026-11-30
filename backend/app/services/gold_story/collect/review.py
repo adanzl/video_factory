@@ -66,7 +66,8 @@ def run_rule_audit(
         if seed_errors:
             reasons.extend(seed_errors[:3])
     raw = str(story_raw or "").strip()
-    if len(raw) < min_story_raw_chars:
+    source_grounded = isinstance(scene_contract, dict) and scene_contract.get("source_grounded") is True
+    if not raw or (not source_grounded and len(raw) < min_story_raw_chars):
         reasons.append(f"story_raw_too_short:{len(raw)}<{min_story_raw_chars}")
 
     seed = dialogue_seed if isinstance(dialogue_seed, list) else []

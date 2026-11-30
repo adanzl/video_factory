@@ -1962,3 +1962,53 @@ def test_source_semantic_rejection_requires_complete_protocol(monkeypatch, malfo
     with pytest.raises(llm_steps.ModelOutputError) as caught:
         llm_steps.review_story_source(transcript="未知：你先说", story_raw="妈妈让孩子先说")
     assert isinstance(caught.value, llm_steps.StorySourceRejected) is (not malformed)
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_grounded_short_summary_uses_event_integrity_not_character_count(monkeypatch, complete):
+    seen = []
+    def chat(system, user):
+        seen.append((system, user))
+        assert "事实不足以达到长度时 has_complete_arc=false" not in user
+        assert "100–400 字第三方叙述" not in system
+        assert "冲突、升级和收束必须原本存在" not in system
+        return {"story_raw": "孩子问谁洗碗，妈妈说轮到你。", "has_complete_arc": complete, "extract_confidence": .9}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    if complete:
+        assert len(llm_steps.extract_story_raw(title="", transcript="原问答", source_grounded=True,
+            min_story_raw_chars=100)["story_raw"]) < 100
+    else:
+        with pytest.raises(llm_steps.SourceRejected, match="arc=False"):
+            llm_steps.extract_story_raw(title="", transcript="只有提问", source_grounded=True)
+    assert len(seen) == 1
+
+
+def test_reselection_feedback_invalidates_old_choice_but_not_independent_review(monkeypatch):
+    evidence = _transcript_evidence()
+    answers = iter([{"source": "asr", "reason": "原选择"}, _transcript_review(),
+                    {"source": "ocr", "reason": "重新比较完整问答"}, _transcript_review()])
+    prompts = []
+    def chat(system, user):
+        prompts.append(user)
+        return next(answers)
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    old = llm_steps.reconcile_transcripts(evidence)
+    new = llm_steps.reconcile_transcripts(evidence, previous=old, selection_feedback="下游仍有歧义")
+    assert old["source"] == "asr" and new["source"] == "ocr"
+    assert new["text"] == evidence[0]["text"]
+    assert "下游仍有歧义" in prompts[2] and "下游仍有歧义" not in prompts[3]
+    assert len(prompts) == 4
+
+
+@pytest.mark.parametrize("grounded", [False, True])
+def test_short_rule_audit_matches_grounded_summary_policy(grounded):
+    from app.services.gold_story.collect.review import run_rule_audit
+    contract = _grounded_contract()
+    contract["source_grounded"] = grounded
+    _, reasons = run_rule_audit(title="昭昭问答", story_raw="妈妈问是否分享，昭昭揭示是鼻屎。", conflict_core="分享反转",
+        transcript="来源", speaker_map_note="", dialogue_seed=[{"speaker": "昭昭", "text": "答"}] * 4,
+        beat=contract["beat_chain"], scene_contract=contract, min_story_raw_chars=100)
+    assert any(x.startswith("story_raw_too_short") for x in reasons) is (not grounded)
+    _, empty_reasons = run_rule_audit(title="昭昭", story_raw="", conflict_core="", transcript="", speaker_map_note="",
+        dialogue_seed=[], beat=[], scene_contract=contract)
+    assert any(x.startswith("story_raw_too_short") for x in empty_reasons)

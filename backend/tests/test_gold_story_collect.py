@@ -2536,3 +2536,46 @@ def test_semantic_source_failure_is_local_rejection_without_upstream_retry(tmp_p
     assert len(attempts) == 2
     assert not attempts[0]["source_feedback"]
     assert "门铃响了" in attempts[1]["source_feedback"]
+
+
+@pytest.mark.parametrize("mode", ["recover", "same", "unresolved", "protocol"])
+def test_h0c_reselects_existing_source_once_without_new_ocr(tmp_path, monkeypatch, mode):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    from app.services.gold_story.transcript import transcript as tx
+    cfg = Config();cfg.gold_story_transcript_dir=tmp_path;cfg.gold_story_transcript_repair=True
+    cfg.gold_story_transcript_cross_check=True
+    sid="BV1RESELECT1";path=tmp_path/(sid+".txt");path.write_text("含混语音")
+    evidence=[{"source":"asr","text":"含混语音"},{"source":"ocr","text":"完整问答"}]
+    metadata={"cross_check":{"available":True,"passed":False},"transcript_candidates":evidence,"transcript_backend":"asr"}
+    monkeypatch.setattr(tx,"read_transcript_metadata",lambda *a:metadata)
+    monkeypatch.setattr(p,"automatic_candidate_reject_reason",lambda *a:None)
+    monkeypatch.setattr(p,"transcribe_bilibili",lambda *a,**k:pytest.fail("不得重跑转写"))
+    calls=[]
+    def reconcile(*a,**k):
+        calls.append(k)
+        if k.get("selection_feedback"):
+            if mode=="protocol":raise p.llm_steps.ModelOutputError("invalid source review")
+            if mode=="unresolved":return {"status":"unresolved"}
+            if mode=="recover":return {"status":"resolved","source":"ocr","text":"完整问答"}
+        if k.get("previous"):return k["previous"]
+        return {"status":"resolved","source":"asr","text":"含混语音"}
+    monkeypatch.setattr(p.llm_steps,"reconcile_transcripts",reconcile)
+    def repair(**k):
+        if k["transcript"]=="含混语音":
+            raise p.llm_steps.SourceRejected("H0c source_unusable: scene contains uncertain lines",recognition_uncertain=True)
+        return {"lines":[{"speaker":"未知","text":"完整问答"}],"repair_confidence":.9}
+    monkeypatch.setattr(p.llm_steps,"repair_transcript",repair)
+    audited=[]
+    monkeypatch.setattr(p.llm_steps,"review_transcript_repair",lambda **k:audited.append(k) or {"faithful":True,"event_complete":True})
+    def extract(**k):
+        assert k["source_grounded"] is True
+        raise p.llm_steps.SourceRejected("H2 unrelated content gate")
+    monkeypatch.setattr(p.llm_steps,"extract_story_raw",extract)
+    candidate=VideoCandidate(source="bili",source_id=sid,url="",title="问答",description="",view_count=1,reply_count=1,keyword="")
+    result=p.process_candidate(candidate,config=cfg,overwrite_existing=True,existing_row={"id":1,"payload":{}})
+    assert sum(bool(x.get("selection_feedback")) for x in calls)==1
+    assert result["action"]==("error" if mode=="protocol" else "reject")
+    assert len(audited)==int(mode=="recover")
+    if mode=="recover":assert result["reason"]=="H2 unrelated content gate"
