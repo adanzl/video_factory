@@ -280,3 +280,22 @@ def test_adjacent_index_context_never_becomes_generation_source():
     assert "邻接另一个独立故事" not in json.dumps(ledger,ensure_ascii=False)
     assert "邻接另一个独立故事" not in source.format_source(data)
     assert data["evidence"]["source_clip"]["localization"]["index_context"]
+
+
+@pytest.mark.parametrize("bad_record", [None, {}, {"source": {"has_complete_event": False, "reason": "无完整事件"}},
+                                      {"source": {**sample(), "confidence": .1}}])
+def test_failed_source_display_and_export_never_fall_back_to_old_asr(tmp_path, bad_record):
+    from app.config import Config
+    from app.services.gold_story.export_story import load_transcript_for_row, export_story_files
+    cfg = Config(); cfg.gold_story_transcript_dir = tmp_path / "transcripts"
+    cfg.gold_story_transcript_dir.mkdir()
+    (cfg.gold_story_transcript_dir / "original.txt").write_text("旧ASR不能成为新事实")
+    (cfg.gold_story_transcript_dir / "original.repaired.txt").write_text("旧错误修复稿")
+    row = {"id": 1, "source_id": "original", "payload": {
+        "source_flow_version": source.VERSION, "source_fact_record": bad_record}}
+    display = load_transcript_for_row(row, config=cfg)
+    assert display["transcript"] == "" and display["transcript_raw"]
+    exported = export_story_files(source_id="original", row=row, config=cfg)
+    data = json.loads(Path(exported["json"]).read_text())
+    assert data["transcript"] == "" and data["transcript_raw"]
+    assert data["source_fact_record"] == bad_record

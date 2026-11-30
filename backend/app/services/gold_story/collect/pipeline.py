@@ -343,6 +343,8 @@ def process_candidate(
         "transcript_event_plan": None, "source_acoustic_hints": None,
         "original_source_context": {"author_title": descriptor["original_title"]},
         "source_inputs": ["original_video_audio"], "source_flow_version": source_record.VERSION,
+        "source_fact_record": None, "transcript_status": "unusable",
+        "transcript_failure_reason": "尚未获得可用的原片事实",
     }
     cross_check = None
     transcript_text = ""
@@ -352,6 +354,7 @@ def process_candidate(
                                   source_record.get_record, descriptor, force=force_transcript)
         h0c_meta["source_fact_record"] = record
         source = source_record.require_usable(record)
+        h0c_meta.update(transcript_status="source_video_facts", transcript_failure_reason=None)
         role_ledger = source_record.compile_ledger(record)
         # This is a source record, not a newly inferred summary. Each fact keeps its own identity.
         story_raw_text = source_record.story_text(record)

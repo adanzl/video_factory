@@ -1226,6 +1226,22 @@ def apply_reimport_gate(
         value = outcome
         status = "failed"
         payload_sql = "json_set(COALESCE(payload_json, '{}'), '$.collect_failure', json(?))"
+    source_args: list[Any] = []
+    if outcome.get("source_flow_version") == "source_facts_v1":
+        # Store the current attempt's source even on early rejection; never present
+        # an old ASR repair or a previous accepted fact record as this attempt.
+        fields = (
+            "source_flow_version", "source_fact_record", "source_clip", "source_inputs",
+            "collection_stage_records", "original_source_context", "transcript_status",
+            "transcript_failure_reason", "transcript_repaired_path", "transcript_repair_confidence",
+            "transcript_speakers", "transcript_repair_notes", "transcript_repair_lines",
+            "transcript_repair_audit", "transcript_unusable_lines", "transcript_scene_line_indices",
+            "transcript_scene_evidence", "transcript_resolution", "transcript_resolution_repair_audit",
+            "transcript_event_plan", "source_acoustic_hints",
+        )
+        source_pairs = ", ".join(f"'$.{field}', json(?)" for field in fields)
+        payload_sql = f"json_set({payload_sql}, {source_pairs})"
+        source_args.extend(json.dumps(outcome.get(field), ensure_ascii=False) for field in fields)
     attempts = int(outcome.get("attempts") or (expected_row.get("payload") or {}).get("collect_attempts") or 0)
     payload_sql = f"json_set({payload_sql}, '$.collect_attempts', ?)"
     result = sql.execute(
@@ -1233,7 +1249,7 @@ def apply_reimport_gate(
             WHERE id=? AND payload_json IS ? AND status IS ?
               AND mechanism IS ? AND structure_type IS ? AND conflict_core IS ?
               AND title IS ? AND gold_chat_daily_story_id IS ?""",
-        (status, json.dumps(value, ensure_ascii=False), attempts, gold_story_id,
+        (status, json.dumps(value, ensure_ascii=False), *source_args, attempts, gold_story_id,
          expected_row["_payload_json_snapshot"], expected_row.get("status"),
          expected_row.get("mechanism"), expected_row.get("structure_type"),
          expected_row.get("conflict_core"), expected_row.get("title"),

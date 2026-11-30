@@ -61,7 +61,22 @@ def _source_record_text(payload: dict[str, Any]) -> str:
     if payload.get("source_flow_version") != "source_facts_v1":
         return ""
     from app.services.gold_story.collect.source_record import format_source
-    return format_source(payload["source_fact_record"])
+    record = payload.get("source_fact_record")
+    if not isinstance(record, dict):
+        return ""
+    try:
+        return format_source(record)
+    except (KeyError, TypeError, ValueError):
+        # Failed extraction is diagnostic data, not a readable current source.
+        return ""
+
+
+def _main_source_text(payload: dict[str, Any], repaired: str, raw: str) -> str:
+    if payload.get("transcript_status") == "unusable":
+        return ""
+    if payload.get("source_flow_version") == "source_facts_v1":
+        return _source_record_text(payload)
+    return repaired or raw
 
 
 def load_transcript_for_row(
@@ -79,7 +94,7 @@ def load_transcript_for_row(
         row=row,
         config=cfg,
     )
-    transcript_main = "" if payload.get("transcript_status") == "unusable" else (_source_record_text(payload) or transcript_repaired or transcript_raw)
+    transcript_main = _main_source_text(payload, transcript_repaired, transcript_raw)
 
     raw_path = str(row.get("transcript_path") or "").strip()
     default_raw = cfg.gold_story_transcript_dir / f"{sid}.txt"
@@ -141,7 +156,7 @@ def export_story_files(
         row=row,
         config=config,
     )
-    transcript_main = "" if payload.get("transcript_status") == "unusable" else (_source_record_text(payload) or transcript_repaired or transcript_raw)
+    transcript_main = _main_source_text(payload, transcript_repaired, transcript_raw)
     transcript_raw_display = format_transcript_display(transcript_raw)
     transcript_main_display = format_transcript_display(transcript_main)
     export = {

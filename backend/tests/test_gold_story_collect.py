@@ -2115,3 +2115,24 @@ def test_stage_retry_does_not_repeat_network_timeout_or_truncated_output():
         with pytest.raises(type(error)):
             _checkpoint_call(records,"H3",stage,story_raw="原文")
         assert len(calls)==len(records)==1
+
+
+@pytest.mark.parametrize("action", ["reject", "error"])
+def test_reimport_early_exit_persists_current_fact_diagnostics_without_stale_source(app_ctx, action):
+    from app.repositories import repo_gold_story as repo
+    from app.repositories import sql_exec as sql
+    gid = _failed_collect_source("BV1SOURCEFAIL")
+    sql.execute("UPDATE gold_story SET payload_json=json_set(payload_json, '$.source_fact_record', json(?), '$.transcript_repaired_path', ?) WHERE id=?",
+                ('{"source":"old"}', '/old/repaired.txt', gid))
+    sql.commit()
+    before = repo.get_story(gid, include_payload_snapshot=True)
+    outcome = {"action": action, "stage": "source_facts", "reason": "no complete event",
+               "source_flow_version": "source_facts_v1", "source_fact_record": None,
+               "transcript_status": "unusable", "transcript_failure_reason": "no complete event",
+               "collection_stage_records": [{"stage": "source_facts", "state": "error"}]}
+    assert repo.apply_reimport_gate(gid, outcome, expected_row=before)
+    after = repo.get_story(gid)
+    assert after["status"] == ("rejected" if action == "reject" else "failed")
+    for field in ("source_flow_version", "source_fact_record", "transcript_status", "transcript_failure_reason", "collection_stage_records"):
+        assert after["payload"][field] == outcome[field]
+    assert after["payload"]["transcript_repaired_path"] is None
