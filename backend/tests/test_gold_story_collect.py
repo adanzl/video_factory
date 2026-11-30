@@ -2583,3 +2583,5 @@ def test_h0c_reselects_existing_source_once_without_new_ocr(tmp_path, monkeypatc
     assert result["action"]==("error" if mode=="protocol" else "reject")
     assert len(audited)==int(mode=="recover")
     if mode=="recover":assert result["reason"]=="H2 unrelated content gate"
+    if mode=="unresolved":
+        assert result["stage"]=="H0b" and result["reason"]=="transcript_conflict"

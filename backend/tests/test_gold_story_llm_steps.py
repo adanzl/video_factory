@@ -1124,7 +1124,7 @@ def test_complete_scene_cannot_admit_vague_without_marker(monkeypatch, text):
     assert text in str(exc.value)
 
 
-@pytest.mark.parametrize("old_version", ["whole_source_v1", "whole_source_v2", "whole_source_v3", "whole_source_v4"])
+@pytest.mark.parametrize("old_version", ["whole_source_v1", "whole_source_v2", "whole_source_v3", "whole_source_v4", "whole_source_v5"])
 def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch, old_version):
     import hashlib
     import json
@@ -1140,7 +1140,7 @@ def test_reconcile_does_not_reuse_old_semantic_policy(monkeypatch, old_version):
     monkeypatch.setattr(llm_steps, '_chat_json', chat)
     result = llm_steps.reconcile_transcripts(evidence, previous=old)
     assert len(calls) == 2 and result['status'] == 'resolved'
-    assert result['version'] == 'whole_source_v5' and result['text'] == evidence[0]['text']
+    assert result['version'] == 'whole_source_v6' and result['text'] == evidence[0]['text']
 
 
 @pytest.mark.parametrize('end,next_start,duration,expected', [(20,20.4,800,20.4),(20,25,800,21),(20,19,800,20),(120,125,800,120),(20,None,20.2,20.2)])
@@ -2012,3 +2012,32 @@ def test_short_rule_audit_matches_grounded_summary_policy(grounded):
     _, empty_reasons = run_rule_audit(title="昭昭", story_raw="", conflict_core="", transcript="", speaker_map_note="",
         dialogue_seed=[], beat=[], scene_contract=contract)
     assert any(x.startswith("story_raw_too_short") for x in empty_reasons)
+
+
+def test_source_reconciliation_is_evidence_coverage_not_dramatic_story_scoring(monkeypatch):
+    calls=[]
+    def chat(system,user):
+        assert "不判断是否有足够戏剧冲突" in system
+        assert "询问需求、质疑真假、追问原因" in system
+        assert "本来没有的起因铺垫或戏剧收束" in system
+        calls.append(user)
+        return {"source":"ocr","reason":"覆盖全部实际问答"} if len(calls)==1 else _transcript_review()
+    monkeypatch.setattr(llm_steps,"_chat_json",chat)
+    evidence=[{"source":"ocr","text":"孩子问是否要等，妈妈回答等我收好书就走。"},
+              {"source":"asr","text":"孩子问等吗妈妈说等收好书"}]
+    result=llm_steps.reconcile_transcripts(evidence)
+    assert result["text"]==evidence[0]["text"] and result["status"]=="resolved"
+    assert len(calls)==2
+
+
+@pytest.mark.parametrize("model", [None, "qwen3.8-max"])
+def test_source_selection_uses_transcript_model_but_independent_review_does_not(monkeypatch, model):
+    from types import SimpleNamespace
+    monkeypatch.setattr(llm_steps,"get_settings",lambda:SimpleNamespace(gold_story_transcript_repair_model=model))
+    calls=[]
+    def chat(system,user,**kwargs):
+        calls.append(kwargs)
+        return ({"source":"ocr","reason":"完整来源"} if len(calls)==1 else _transcript_review()),"stop"
+    monkeypatch.setattr(llm_steps,"_client",lambda:SimpleNamespace(_chat_json=chat))
+    assert llm_steps.reconcile_transcripts(_transcript_evidence())["source"]=="ocr"
+    assert [x.get("model") for x in calls]==[model,None]

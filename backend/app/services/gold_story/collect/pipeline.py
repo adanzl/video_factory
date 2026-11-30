@@ -477,6 +477,10 @@ def process_candidate(
                         return process_candidate(candidate, config=cfg, overwrite_existing=overwrite_existing,
                             existing_row=existing_row, allow_collection=allow_collection,
                             verified_stage_cache=stage_cache, resolution_cache=reconsidered)
+                    if reconsidered.get("status") != "resolved":
+                        return {**base, "action": "reject", "stage": "H0b", "reason": "transcript_conflict",
+                                "error": "两路转写未能确认一致的关键问答：" + str(reconsidered.get("reason") or "来源裁决未通过"),
+                                "transcript_cross_check": cross_check, "transcript_resolution": reconsidered}
                     resolution = reconsidered
             asr_primary = isinstance(cross_check, dict) and cross_check.get("reason") == "asr_primary_subtitle_check_not_requested"
             # 双路已完成来源裁决时，OCR 已参与审核；重跑同份证据不能修复语义缺失。
