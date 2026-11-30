@@ -16,15 +16,17 @@ def _index(value: Any, size: int, label: str) -> int:
     return value
 
 
-def select_event(*, transcript: str, feedback: str = "") -> dict[str, Any]:
+def select_event(*, transcript: str, feedback: str = "", title: str = "") -> dict[str, Any]:
     source = transcript.strip()
     if not source or len(source) > 12000:
         raise llm.ModelOutputError("source event evidence budget invalid")
     lines = source.splitlines()
     indexed = [{"line": i + 1, "text": text} for i, text in enumerate(lines)]
+    payload: Any = {"selection_hint": title.strip()[:300], "source_lines": indexed} if title.strip() else indexed
     data = llm._h0c_chat_json(
         "你是原始转写事件定位员。只返回原文行号，不改写正文，不分配未知说话人。"
         "先区分完整事件，再选择含有明确问题或起因、关键回应及实际收束的一件事。"
+        "若有selection_hint，只用于识别本次选题关注哪件事；事实仍只以source_lines为准，不能补入标题独有的人物、动作或结局。"
         "当前问题尚未解决时，继续追问、揭穿、改口、身份揭晓和最终回应属于同一事件，必须包含。"
         "不能在找到物品、拿出照片、念出分数、表达想哭等中间状态截断，若后面有同事件解释或揭晓必须保留。"
         "短问答已有具体回答即可收束，不要求新增升级、动作或他人再回应。"
@@ -42,7 +44,7 @@ def select_event(*, transcript: str, feedback: str = "") -> dict[str, Any]:
         '只输出JSON：{"has_complete_event":true或false,"recognition_uncertain":true或false,'
         '"start_line":1,"end_line":5,"opening_line":1,"closing_line":5,"required_lines":[1,3,5],'
         '"noise_lines":[{"line":2,"reason":"原文依据"}],"other_events":[{"start_line":6,"end_line":9,"reason":"另一个完整事件的依据"}],"confidence":0.9,"source_type":"field|tutorial|mixed","reason":"原文依据"}。',
-        json.dumps(indexed, ensure_ascii=False) + ("\n上轮校验反馈，不是来源事实：" + feedback[:2500] if feedback else ""),
+        json.dumps(payload, ensure_ascii=False) + ("\n上轮校验反馈，不是来源事实：" + feedback[:2500] if feedback else ""),
     )
     complete = llm._response_bool(data, "has_complete_event", "source event")
     uncertain = llm._response_bool(data, "recognition_uncertain", "source event")

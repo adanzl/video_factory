@@ -169,3 +169,16 @@ def test_missing_outside_classification_feedback_quotes_original_gap(monkeypatch
     assert '"line": 1' in str(error.value)
     assert "孤立字串" in str(error.value)
     assert "classify these original lines explicitly" in str(error.value)
+
+
+def test_original_title_guides_selection_but_source_quotes_remain_authoritative(monkeypatch):
+    import json
+    def select(system,user):
+        request=json.loads(user)
+        assert request["selection_hint"]=="片名声称妈妈已经道歉"
+        assert [row["text"] for row in request["source_lines"]]==SOURCE.splitlines()
+        return plan_response()
+    monkeypatch.setattr(llm,"_h0c_chat_json",select)
+    result=llm.repair_transcript(title="片名声称妈妈已经道歉",transcript=SOURCE,source_guarded=True)
+    assert [row["text"] for row in result["lines"]]==SOURCE.splitlines()[:5]
+    assert all("道歉" not in row["text"] for row in result["lines"])

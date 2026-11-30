@@ -2108,3 +2108,39 @@ def test_rejection_evidence_uses_indices_without_model_echo(monkeypatch):
     assert audit["pass"] is False
     assert "姐姐答应稍后收书。" in audit["core_event_reason"]
     assert "姐姐已经收完书" in audit["core_event_reason"]
+
+
+@pytest.mark.parametrize("outcome", ["valid", "low", "truncated"])
+def test_h3_truncation_has_one_configured_model_fallback_with_same_source(monkeypatch,outcome):
+    from types import SimpleNamespace
+    monkeypatch.setattr(llm_steps,"get_settings",lambda:SimpleNamespace(gold_story_transcript_repair_model="qwen-fallback"))
+    calls=[]
+    def chat(system,user,**kwargs):
+        calls.append((system,user,kwargs))
+        if len(calls)==1 or outcome=="truncated":raise llm_steps.ModelOutputTruncated("truncated")
+        return {"title":"借书","mechanism":"M4","structure_type":"G",
+                "beat":["借课本","追问旧书","回应追问","答应找书"],
+                "structure_confidence":.3 if outcome=="low" else .9}
+    monkeypatch.setattr(llm_steps,"_chat_json",chat)
+    def run():return llm_steps.structurize_story(title="借书",story_raw="弟弟问姐姐借书，姐姐问旧书还没还，后来答应找一本。",source_feedback="仅修原文事实，不预设通过")
+    if outcome=="valid":assert run()["structure_confidence"]==.9
+    else:
+        expected=llm_steps.SourceRejected if outcome=="low" else llm_steps.ModelOutputTruncated
+        with pytest.raises(expected):run()
+    assert len(calls)==2 and calls[0][:2]==calls[1][:2]
+    assert calls[0][2]["thinking_enabled"] is True
+    assert calls[1][2]=={"thinking_enabled":False,"model":"qwen-fallback"}
+
+
+@pytest.mark.parametrize("configured", [None, "qwen-fallback"])
+def test_h3_other_failures_do_not_switch_models(monkeypatch,configured):
+    from types import SimpleNamespace
+    monkeypatch.setattr(llm_steps,"get_settings",lambda:SimpleNamespace(gold_story_transcript_repair_model=configured))
+    calls=[]
+    def chat(*args,**kwargs):
+        calls.append(1)
+        if configured is None:raise llm_steps.ModelOutputTruncated("truncated")
+        raise llm_steps.ModelOutputError("invalid response")
+    monkeypatch.setattr(llm_steps,"_chat_json",chat)
+    with pytest.raises(llm_steps.ModelOutputError):llm_steps.structurize_story(title="借书",story_raw="弟弟借书，姐姐答应。")
+    assert len(calls)==1
