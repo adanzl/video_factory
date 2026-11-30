@@ -1623,6 +1623,7 @@ def build_scene_contract(
     source_feedback: str = "",
     source_grounded: bool = False,
     source_transcript: str = "",
+    source_role_ledger: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """H3a：story_raw → 可拍场景契约。"""
     from app.services.gold_story.scene import remap_story_raw_sibling_roles
@@ -1648,6 +1649,9 @@ def build_scene_contract(
             "同一说话人的相邻重复内容可压缩，不得跨越对方回应合并不同问答。"
             "拍数与min_turns合计必须在本类型允许的正文句数内，不能通过添加反应拍凑长。"
         )
+    if source_role_ledger:
+        base_user += "\n【先于改编固定的原文角色账本】\n" + json.dumps(source_role_ledger, ensure_ascii=False)
+        base_user += "\n同一来源role的发言不可拆给不同演员，不同来源role不可合并；成人/孩子身份及最后closing_turn_ids必须保留。noise不可扩写为回应。"
     constraints = h3.get("generation_constraints")
     if source_feedback or isinstance(constraints, dict):
         base_user += (
@@ -1851,6 +1855,8 @@ def build_scene_contract(
         raise ModelOutputError(f"H3a low contract_confidence={confidence:.2f}")
     if source_grounded:
         data["source_grounded"] = True
+    if source_role_ledger:
+        data["source_role_ledger"] = source_role_ledger
     return data
 
 
@@ -1866,6 +1872,7 @@ def build_dialogue_seed(
     """H3b：scene_contract → dialogue_seed。"""
     contract = scene_contract or {}
     source_grounded = contract.get("source_grounded") is True
+    role_ledger = contract.get("source_role_ledger")
     user = _H3B_USER.format(
         video_title=str(video_title or "").strip() or "（未知）",
         scene_contract_json=json.dumps(contract, ensure_ascii=False, indent=2),
@@ -1893,6 +1900,12 @@ def build_dialogue_seed(
         )
     if source_grounded and source_transcript:
         user += _source_transcript_context(source_transcript)
+    if role_ledger:
+        user += ("\n【来源发言硬绑定】每条真实来源台词增加source_refs整数列表，引用source_role_ledger.turns的id。"
+                 "同一来源role只能映射同一演员，不同来源role不能合并。成人不能转给孩子。noise不得当台词依据，literal_only只能照录。"
+                 "required_source_lines列出的每条原文关键发言必须有素材单元引用并保留其意思；可合并同角色连续话，不能漏掉不同事实。"
+                 "最后一条真实来源台词必须落实closing_turn_ids中的原文收束，不能只在closing_intent或beat_chain里写。"
+                 "只有契约明确全组witness_only的旁观孩子可作无新事实短反应并不引用原文，其余台词不可虚贴synthetic绕过。")
     data = _chat_json(_H3B_SYSTEM, user)
     address_errors = collect_character_address_errors(_seed_rows(data))
     if address_errors:
@@ -1905,7 +1918,7 @@ def build_dialogue_seed(
         if address_errors:
             raise ModelOutputError("H3b角色关系不合格：" + "；".join(address_errors))
     seed = _seed_rows(data)
-    seed, _silent_seed_notes = trim_terminal_no_reply_rows(seed)
+    seed, _silent_seed_notes = (seed, []) if role_ledger else trim_terminal_no_reply_rows(seed)
     seed, unintelligible_notes = drop_unintelligible_seed_rows(seed)
     if unintelligible_notes:
         logger.info(
@@ -2001,7 +2014,7 @@ def build_dialogue_seed(
     seed, _origin_notes = (seed, []) if source_grounded else ensure_origin_ask_answerable(seed, contract=contract)
     if _origin_notes:
         logger.info("H3b N origin answer=%s", _origin_notes[:3])
-    seed, _silent_seed_notes2 = trim_terminal_no_reply_rows(seed)
+    seed, _silent_seed_notes2 = (seed, []) if role_ledger else trim_terminal_no_reply_rows(seed)
     if len(seed) < SEED_MIN:
         seed = seed_from_beat_chain(contract.get("beat_chain") or [])
     from app.services.gold_story.scene import mark_seed_source_origins
@@ -2022,6 +2035,11 @@ def build_dialogue_seed(
     address_errors = collect_character_address_errors(seed)
     if address_errors:
         raise ModelOutputError("H3b角色关系不合格：" + "；".join(address_errors))
+    if role_ledger:
+        from .source_roles import RoleBindingError, binding_errors
+        errors = binding_errors(seed, role_ledger, contract)
+        if errors:
+            raise RoleBindingError(errors, seed)
     data["dialogue_seed"] = seed
     confidence = _response_score(data, "dialogue_confidence", "H3b")
     if confidence < 0.35:
@@ -2402,7 +2420,7 @@ def _audit_story_fit_once(
     """H4a LLM 机审。"""
     contract = scene_contract or {}
     role_actions = []
-    for rows in (dialogue_seed, contract.get("beat_chain") or []):
+    for rows in (dialogue_seed,):
         for row in rows:
             if isinstance(row, dict):
                 speaker = str(row.get("speaker") or "").strip()
@@ -2461,7 +2479,10 @@ def _audit_story_fit_once(
             # 核心事实单独审核，不让年龄适配与四维评分稀释来源要求。
             core_data = _chat_json(
                 "你是独立的改编事实审核员，只检查正文与结构化输出的事件事实及状态，不评分年龄或喜剧效果。"
-                "逐项检查结构化标题、冲突、beat、契约与种子是否新增事件、颠倒行为归属或改变因果与结局。"
+                "先只看dialogue_seed，独立逐条对照原文：检查起因、关键问答、揭晓及最后实际回应是否落实；"
+                "其他输出里的beat、closing_intent和契约只是计划，绝不能作为台词已生成的证据。"
+                "原文的最后否认、回应若只在计划中而不在实际种子中，core_event_supported必须false。"
+                "之后再检查结构化标题、冲突、beat、契约是否新增事件、颠倒行为归属或改变因果与结局。"
                 "特别分开核对言语行为与实际执行：来源只有要求/口头承诺时，输出只能表示提出要求/答应/准备，"
                 "不能直接描述随后做了该动作；承诺不是执行证据，契约摘要也没有豁免。"
                 "未知身份可按正文关系映射儿童，但不能让原借入方变借出方、被问方变提问方。"

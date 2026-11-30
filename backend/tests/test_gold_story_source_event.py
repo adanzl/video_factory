@@ -15,7 +15,7 @@ def plan_response(**changes):
 
 def review_response(**changes):
     return {"faithful": True, "event_complete": True, "opening_line": 1, "closing_line": 5,
-            "required_lines": [1, 2, 3, 4, 5], "invalid_noise_lines": [], "reason": "照片身份揭晓属于同一事件的实际收束", **changes}
+            "required_lines": [1, 2, 3, 4, 5], "discardable_source_lines": [6], "meaningful_source_lines": [], "noise_review_reason": "第6行为引流包装", "reason": "照片身份揭晓属于同一事件的实际收束", **changes}
 
 
 def make_plan(monkeypatch, **changes):
@@ -36,7 +36,7 @@ def test_event_text_is_copied_from_source_including_reveal_without_speaker_guess
 def test_affirmative_reviewer_cannot_approve_missing_original_closing_line(monkeypatch):
     result = make_plan(monkeypatch, end_line=4, closing_line=4, required_lines=[1, 2, 3, 4],
                        noise_lines=[{"line":5,"reason":"错误标记揭晓为噪声"},{"line":6,"reason":"片尾引流"}])
-    monkeypatch.setattr(llm, "_chat_json", lambda *_a: review_response())
+    monkeypatch.setattr(llm, "_chat_json", lambda *_a: review_response(meaningful_source_lines=[5]))
     with pytest.raises(llm.TranscriptRepairRejected, match="照片里的人就是妈妈"):
         source_event.review_event(transcript=SOURCE, repaired=format_dialogue_transcript(result["lines"]), plan=result["event_plan"])
 
@@ -119,6 +119,18 @@ def test_overlapping_other_event_annotation_cannot_remove_selected_evidence(monk
 def test_meaningful_request_or_quantity_cannot_hide_in_noise_annotation(monkeypatch):
     result=make_plan(monkeypatch,required_lines=[1,3,4,5],
         noise_lines=[{"line":2,"reason":"错误地认为交易无关"},{"line":6,"reason":"片尾引流"}])
-    monkeypatch.setattr(llm,"_chat_json",lambda *_a:review_response(required_lines=[1,3,4,5],invalid_noise_lines=[2]))
+    monkeypatch.setattr(llm,"_chat_json",lambda *_a:review_response(required_lines=[1,3,4,5],meaningful_source_lines=[2]))
     with pytest.raises(llm.TranscriptRepairRejected,match="给你看能给我糖吗"):
         source_event.review_event(transcript=SOURCE,repaired=format_dialogue_transcript(result["lines"]),plan=result["event_plan"])
+
+
+def test_review_protocol_repair_does_not_regenerate_or_change_candidate(monkeypatch):
+    result=make_plan(monkeypatch)
+    calls=[]
+    def review(system,user):
+        calls.append(user)
+        return review_response(discardable_source_lines=[]) if len(calls)==1 else review_response()
+    monkeypatch.setattr(llm,"_chat_json",review)
+    assert source_event.review_event(transcript=SOURCE,repaired=format_dialogue_transcript(result["lines"]),plan=result["event_plan"])["event_complete"]
+    assert len(calls)==2 and "审核协议反馈" in calls[1]
+    assert "照片里的人就是妈妈" in calls[0] and "照片里的人就是妈妈" in calls[1]

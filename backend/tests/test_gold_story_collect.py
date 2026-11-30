@@ -2596,7 +2596,9 @@ def test_verified_original_event_is_not_rewritten_by_h2(tmp_path,monkeypatch):
     cfg=Config();cfg.gold_story_transcript_dir=tmp_path;cfg.gold_story_transcript_repair=True
     source="谁的照片？\n照片里的人就是妈妈。";path=tmp_path/"source.txt";path.write_text(source)
     lines=[{"speaker":"未知","text":x,"source_quote":x,"status":"ok"} for x in source.splitlines()]
-    plan={"source_type":"field","confidence":.85,"source_hash":"frozen","version":"literal_source_event_v1"}
+    plan={"source_type":"field","confidence":.85,"source_hash":"frozen","version":"literal_source_event_v2"}
+    from app.services.gold_story.collect import source_roles
+    monkeypatch.setattr(source_roles,"build_ledger",lambda *_a:{"version":"test-ledger"})
     monkeypatch.setattr(p,"automatic_candidate_reject_reason",lambda *a:None)
     def repair(**kwargs):
         assert kwargs["source_guarded"] is True

@@ -7,7 +7,7 @@ from typing import Any
 
 from . import llm
 
-VERSION = "literal_source_event_v1"
+VERSION = "literal_source_event_v2"
 
 
 def _index(value: Any, size: int, label: str) -> int:
@@ -125,6 +125,21 @@ def select_event(*, transcript: str, feedback: str = "") -> dict[str, Any]:
 
 
 def review_event(*, transcript: str, repaired: str, plan: dict[str, Any]) -> dict[str, Any]:
+    feedback = ""
+    for attempt in range(2):
+        try:
+            return _review_event_once(transcript=transcript, repaired=repaired, plan=plan, feedback=feedback)
+        except llm.ModelOutputError as exc:
+            if not str(exc).startswith(("source event review", "source event invalid review", "source event invalid outside", "LLM source event")):
+                raise
+            if attempt:
+                exc.retryable = False
+                raise
+            feedback = "上次审核JSON字段校验失败：" + str(exc) + "。仅纠正审核索引与两组分类的完整性，原文和候选不变；语义未通过仍应明确否定，不得默认放行。"
+    raise AssertionError("unreachable event review retry")
+
+
+def _review_event_once(*, transcript: str, repaired: str, plan: dict[str, Any], feedback: str) -> dict[str, Any]:
     source = transcript.strip()
     if plan.get("version") != VERSION or plan.get("source_hash") != hashlib.sha256(source.encode()).hexdigest():
         raise llm.ModelOutputError("source event plan evidence mismatch")
@@ -146,15 +161,17 @@ def review_event(*, transcript: str, repaired: str, plan: dict[str, Any]) -> dic
         "单独审核outside_events中每个被排除的范围：它与候选是否确无因果和指代依赖，独立性不成立时independent=false。"
         "other_event_checks须逐个返回原范围及独立性理由，不能照抄定位员的排除结论。"
         "逐项核查excluded_noise；可理解的请求、回应、同意、数量、具体物品和交易过程即使不直接构成笑点，也不是噪声。"
-        "把被错误当噪声删除的有意义原话行号列入invalid_noise_lines；无义字串、明确非事件水印及独立片尾包装才可剔除。"
+        "将excluded_noise明确分成两组：discardable_source_lines为确可删除的无义字串、水印、片尾包装；meaningful_source_lines为有意义、必须保留的原话。"
+        "两组须互斥并完整覆盖excluded_noise；noise_review_reason分别解释分类依据，不能把可删除行放入必须保留组。"
         "不能把同事件的协商、付款或情绪反应称作噪声；确为另一完整事件也只能走独立事件排除，不能混入噪声。"
         "faithful判断候选是否引入或改写事实；event_complete判断同一事件前因后果是否覆盖。"
         "不同完整事件、明确引流和无义杂质可以省略；不得因少了别的事件或少了来源本来没有的动作而拒绝。"
         '只输出JSON：{"faithful":true或false,"event_complete":true或false,"opening_line":1,'
-        '"closing_line":5,"required_lines":[1,3,5],"invalid_noise_lines":[],"other_event_checks":[{"start_line":6,"end_line":9,"independent":true或false,"reason":"因果与指代依据"}],"reason":"逐项引用原文说明覆盖或缺失"}。',
+        '"closing_line":5,"required_lines":[1,3,5],"discardable_source_lines":[],"meaningful_source_lines":[],"noise_review_reason":"两类依据","other_event_checks":[{"start_line":6,"end_line":9,"independent":true或false,"reason":"因果与指代依据"}],"reason":"逐项引用原文说明覆盖或缺失"}。',
         json.dumps({"source_lines": [{"line": i + 1, "text": text} for i, text in enumerate(lines)],
                     "candidate": repaired, "excluded_noise": plan.get("noise_lines", []), "outside_events": [{"start_line": row["start_line"], "end_line": row["end_line"]}
-                                                                for row in plan.get("other_events", [])]}, ensure_ascii=False),
+                                                                for row in plan.get("other_events", [])]}, ensure_ascii=False)
+        + ("\n【上轮审核协议反馈，不是来源事实】\n" + feedback[:1500] if feedback else ""),
     )
     faithful = llm._response_bool(review, "faithful", "source event review")
     complete = llm._response_bool(review, "event_complete", "source event review")
@@ -168,11 +185,16 @@ def review_event(*, transcript: str, repaired: str, plan: dict[str, Any]) -> dic
     for idx in required:
         _index(idx, len(lines), "review required line")
     needed = set(required) | {opening, closing}
-    invalid_noise = review.get("invalid_noise_lines")
+    discardable = review.get("discardable_source_lines")
+    meaningful = review.get("meaningful_source_lines")
     excluded_noise = {row["line"] for row in plan.get("noise_lines", [])}
-    if (not isinstance(invalid_noise, list) or any(type(i) is not int or i not in excluded_noise for i in invalid_noise)):
-        raise llm.ModelOutputError("source event review invalid noise coverage")
-    needed.update(invalid_noise)
+    llm._response_reason(review, "noise_review_reason", "source event noise review")
+    if (not isinstance(discardable, list) or not isinstance(meaningful, list)
+            or any(type(i) is not int or i not in excluded_noise for i in discardable + meaningful)
+            or set(discardable) & set(meaningful)
+            or set(discardable) | set(meaningful) != excluded_noise):
+        raise llm.ModelOutputError("source event review invalid noise partition")
+    needed.update(meaningful)
     outside = {(row["start_line"], row["end_line"]) for row in plan.get("other_events", [])}
     if outside:
         checks = review.get("other_event_checks")

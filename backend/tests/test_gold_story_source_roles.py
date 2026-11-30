@@ -1,0 +1,121 @@
+"""原文角色方向、来源杂质和真实收尾的回归。"""
+import pytest
+from app.services.gold_story.collect import llm, source_roles as roles
+
+
+def ledger():
+    evidence={1:"谁拿走了我的书？",2:"我拿了。",3:"你要用它干什么？",4:"我要查资料。",5:"6",6:"不是我弄坏的。"}
+    data={"roles":[{"id":"S1","kind":"child","description":"提问者"},{"id":"S2","kind":"child","description":"借书并解释者"}],
+          "line_groups":[{"role":"S1","kind":"speech","literal_only":False,"lines":[1,3]},
+                         {"role":"S2","kind":"speech","literal_only":False,"lines":[2,4,6]},
+                         {"role":"unknown","kind":"noise","literal_only":True,"lines":[5]}],"quote_turns":[],"reason":"问答方向明确"}
+    return roles._validate_ledger(data,evidence,{"source_hash":"frozen","closing_line":6})
+
+
+def seed():
+    return [{"speaker":speaker,"intent":text,"source_refs":[ref]} for speaker,text,ref in [
+        ("昭昭","谁拿走了我的书？",1),("灿灿","我拿了。",2),("昭昭","你要用它干什么？",3),
+        ("灿灿","我要查资料。",4),("灿灿","不是我弄坏的。",6)]]
+
+
+def test_same_source_role_and_actual_closing_are_preserved():
+    assert not roles.binding_errors(seed(),ledger(),{})
+
+
+def test_split_same_source_person_is_rejected_even_with_green_plan():
+    rows=seed();rows[1]["speaker"]="昭昭"
+    assert any("拆给" in e for e in roles.binding_errors(rows,ledger(),{}))
+
+
+def test_ocr_noise_cannot_be_expanded_into_invented_reply():
+    rows=seed();rows.insert(1,{"speaker":"灿灿","intent":"我一直都需要你呀","source_refs":[5]})
+    assert any("来源杂质" in e for e in roles.binding_errors(rows,ledger(),{}))
+
+
+def test_real_closing_cannot_be_satisfied_by_plan_metadata():
+    contract={"closing_intent":"不是我弄坏的", "beat_chain":[{"speaker":"灿灿","intent":"不是我弄坏的"}]}
+    assert any("实际收束" in e for e in roles.binding_errors(seed()[:-1],ledger(),contract))
+
+
+def test_parent_instruction_cannot_be_assigned_to_child():
+    source=ledger();source["roles"]["S1"]["kind"]="parent"
+    assert any("成人角色" in e for e in roles.binding_errors(seed(),source,{}))
+
+
+def test_core_actor_cannot_bypass_evidence_with_synthetic_label():
+    rows=seed();rows[-1]={"speaker":"灿灿","intent":"我认错了","source_origin":"synthetic"}
+    errors=roles.binding_errors(rows,ledger(),{})
+    assert any("source_refs" in e for e in errors) and any("实际收束" in e for e in errors)
+
+
+def test_verified_witness_can_react_without_taking_source_ownership():
+    rows=seed();rows.insert(0,{"speaker":"妈妈","intent":"嗯？","source_origin":"synthetic"})
+    assert roles.binding_errors(rows,ledger(),{})
+    source=ledger();source["roles"]["S1"]["kind"]="parent"
+    rows=seed()
+    for row in rows:
+        if row["speaker"]=="昭昭":row["speaker"]="妈妈"
+    rows.insert(0,{"speaker":"昭昭","intent":"原来是这样","source_origin":"synthetic"})
+    assert not roles.binding_errors(rows,source,{"beat_chain":[{"speaker":"昭昭","witness_only":True}]})
+
+
+@pytest.mark.parametrize("bad", [[],{},None,42])
+def test_invalid_role_assignment_is_protocol_error(bad):
+    with pytest.raises(llm.ModelOutputError):
+        roles._validate_ledger({"roles":[],"line_groups":[{"role":bad,"kind":"speech","literal_only":False,"lines":[1]}],"quote_turns":[]},{1:"原话"},{})
+
+
+def test_repeated_literal_quotes_use_distinct_occurrences():
+    data={"roles":[{"id":"S1","kind":"unknown","description":"原话所有者"}],"line_groups":[],
+          "quote_turns":[{"line":1,"quote":"好","role":"S1","kind":"speech","literal_only":False}]*2,"reason":"连续重复"}
+    result=roles._validate_ledger(data,{1:"好，好"},{"source_hash":"frozen","closing_line":1})
+    assert len(result["turns"])==2
+
+
+def test_quote_cannot_omit_source_negation():
+    data={"roles":[{"id":"S1","kind":"unknown","description":"原话所有者"}],"line_groups":[],
+          "quote_turns":[{"line":1,"quote":"是我","role":"S1","kind":"speech","literal_only":False}],"reason":"错误删否定"}
+    with pytest.raises(llm.ModelOutputError,match="omit source words"):
+        roles._validate_ledger(data,{1:"不是我"},{"source_hash":"frozen","closing_line":1})
+
+
+def test_build_seed_checks_binding_after_normalization_without_editorial_tail_trim(monkeypatch):
+    rows=seed();source=ledger()
+    contract={"source_grounded":True,"source_role_ledger":source,"mom_lines_max":0,"beat_chain":[]}
+    def chat(_system,user):
+        assert "source_refs" in user
+        return {"dialogue_seed":rows,"dialogue_confidence":.9}
+    monkeypatch.setattr(llm,"_chat_json",chat)
+    monkeypatch.setattr(llm,"trim_terminal_no_reply_rows",lambda *_:pytest.fail("真实来源末句不可编辑裁掉"))
+    result=llm.build_dialogue_seed(story_raw="书的借用与损坏问答",h3={},scene_contract=contract)
+    assert result["dialogue_seed"][-1]["source_refs"]==[6]
+    assert not roles.binding_errors(result["dialogue_seed"],source,contract)
+
+
+def test_build_seed_cannot_accept_plan_only_closing(monkeypatch):
+    rows=seed()[:-1]
+    contract={"source_grounded":True,"source_role_ledger":ledger(),"mom_lines_max":0,
+              "closing_intent":"不是我弄坏的", "beat_chain":[{"speaker":"灿灿","intent":"不是我弄坏的"}]}
+    monkeypatch.setattr(llm,"_chat_json",lambda *_:{"dialogue_seed":rows,"dialogue_confidence":.9})
+    with pytest.raises(roles.RoleBindingError,match="实际收束"):
+        llm.build_dialogue_seed(story_raw="借用与损坏问答",h3={},scene_contract=contract)
+
+
+def test_reveal_or_key_question_cannot_disappear_while_closing_remains():
+    source=ledger();source["required_source_lines"]=[1,2,3,4,6]
+    rows=seed();del rows[2]
+    assert any("原文关键发言" in e for e in roles.binding_errors(rows,source,{}))
+
+
+def test_unconfirmed_identity_remains_unknown_instead_of_false_hard_binding(monkeypatch):
+    source=ledger();source["roles"]["S1"]["kind"]="parent"
+    monkeypatch.setattr(llm,"_chat_json",lambda *_a,**_k:{"conflicting_turn_ids":[],"uncertain_turn_ids":[1],"uncertain_role_kinds":["S1"],"reason":"无年龄依据，首句归属也含混"})
+    result=roles.review_ledger(source)
+    assert result["roles"]["S1"]["kind"]=="unknown"
+    assert result["turns"][0]["role"]=="unknown"
+
+
+def test_independent_contradiction_cannot_become_hard_role_binding(monkeypatch):
+    monkeypatch.setattr(llm,"_chat_json",lambda *_a,**_k:{"conflicting_turn_ids":[2],"uncertain_turn_ids":[],"uncertain_role_kinds":[],"reason":"明确颠倒问答方"})
+    with pytest.raises(llm.ModelOutputError,match="conflicting ownership"):
+        roles.review_ledger(ledger())

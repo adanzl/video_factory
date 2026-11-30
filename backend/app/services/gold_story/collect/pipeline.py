@@ -183,7 +183,7 @@ def _collection_usage(function):
 def _verified_stage_key(stage: str, config: Config, *inputs: Any) -> str:
     models = (config.llm_provider, config.deepseek_model, config.deepseek_pro_model,
               config.agnes_llm_model, config.gold_story_transcript_repair_model)
-    body = json.dumps(("literal_source_event_v1", stage, models, inputs), ensure_ascii=False, sort_keys=True, default=str)
+    body = json.dumps(("literal_source_event_v2", stage, models, inputs), ensure_ascii=False, sort_keys=True, default=str)
     return hashlib.sha256(body.encode()).hexdigest()
 
 
@@ -200,6 +200,13 @@ def _repair_transcript_with_audit(*, title: str, transcript: str, description: s
                 transcript=transcript, repaired=format_dialogue_transcript(repaired["lines"]),
                 **({"event_plan": repaired["event_plan"]} if repaired.get("event_plan") else {}),
             )
+            if repaired.get("event_plan") and type(audit.get("closing_line")) is int:
+                # 最终收束采用独立原文审核的定位，不让定位员较早的终点覆盖已保留的后续回应。
+                repaired["event_plan"] = {**repaired["event_plan"],
+                    "opening_line": audit["opening_line"], "closing_line": audit["closing_line"],
+                    "required_lines": sorted(set(repaired["event_plan"].get("required_lines", []))
+                                             | set(audit.get("required_source_lines", []))
+                                             | {audit["opening_line"], audit["closing_line"]})}
             return repaired, audit
         except llm_steps.TranscriptRepairRejected as exc:
             if attempt:
@@ -596,7 +603,18 @@ def process_candidate(
                 "similar_lcs": near["lcs"],
             }
         source_type = str(h2.get("source_type") or "field").strip().lower()
-        def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False):
+        role_ledger = None
+        event_plan = h0c_meta.get("transcript_event_plan")
+        if isinstance(event_plan, dict) and event_plan.get("version") == "literal_source_event_v2":
+            from .source_roles import build_ledger
+            role_key = _verified_stage_key("source_roles_v1", cfg, event_plan, h0c_meta["transcript_repair_lines"])
+            cached_roles = stage_cache.get("source_roles")
+            if cached_roles and cached_roles["key"] == role_key:
+                role_ledger = copy.deepcopy(cached_roles["value"])
+            else:
+                role_ledger = build_ledger(h0c_meta["transcript_repair_lines"], event_plan)
+                stage_cache["source_roles"] = {"key": role_key, "value": copy.deepcopy(role_ledger)}
+        def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False, roles_replanned: bool = False):
             h3 = llm_steps.structurize_story(
                 title=candidate.title,
                 story_raw=h2["story_raw"],
@@ -611,6 +629,7 @@ def process_candidate(
                 source_feedback=source_feedback,
                 source_transcript=transcript_for_h2,
                 source_grounded=True,
+                source_role_ledger=role_ledger,
             )
             h3, sync_notes = sync_h3_from_scene_contract(
                 h3, h3a, story_raw=str(h2.get("story_raw") or "")
@@ -644,7 +663,16 @@ def process_candidate(
                     "必须保留独立问答、事实和收束，不能仅抬高额度来接纳旧种子。"
                     "保持行为所有者，不得把家长权威移给孩子，也不得把旁白或评论改成家长现场台词。"
                 )
-                return build_mapping(feedback, budget_replanned=True)
+                return build_mapping(feedback, budget_replanned=True, roles_replanned=roles_replanned)
+            except llm_steps.ModelOutputError as exc:
+                from .source_roles import RoleBindingError
+                if not isinstance(exc, RoleBindingError):
+                    raise
+                if roles_replanned:
+                    exc.retryable = False
+                    raise
+                feedback = source_feedback + "\n原文角色/引用绑定错误，按同一来源账本局部重建契约与种子：" + str(exc)
+                return build_mapping(feedback, budget_replanned=budget_replanned, roles_replanned=True)
             return h3, h3a, h3b
 
         h3, h3a, h3b = build_mapping()
