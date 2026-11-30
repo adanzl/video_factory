@@ -505,9 +505,15 @@ def process_candidate(
                 config=cfg,
             )
     except llm_steps.SourceRejected as exc:
-        return {**base, **h0c_meta, "action": "reject", "stage": "H4a", "reason": str(exc)}
+        diagnostics = getattr(exc, "diagnostics", {})
+        failed_stage = diagnostics.get("stage") or next(
+            (row["stage"] for row in reversed(h0c_meta["collection_stage_records"]) if row.get("state") == "error"), "H4a")
+        return {**base, **h0c_meta, "action": "reject", "stage": failed_stage,
+                "reason": str(exc), **({"diagnostics": diagnostics} if diagnostics else {})}
     except Exception as exc:
-        return {**base, **h0c_meta, **_execution_failure(exc, "H4a")}
+        failed_stage = next((row["stage"] for row in reversed(h0c_meta["collection_stage_records"])
+                             if row.get("state") == "error"), "H4a")
+        return {**base, **h0c_meta, **_execution_failure(exc, failed_stage)}
     insert_status = "active" if audit.get("pass") else "rejected"
 
     norm = engagement_norm(candidate.view_count, candidate.reply_count)
@@ -547,6 +553,7 @@ def process_candidate(
         "engagement_norm": norm,
         "audit": audit,
         "source_fidelity_audit": source_audit,
+        "candidate_generation_state": "current_attempt",
         **funny_payload,
         **h0c_meta,
         # 两路转写交叉验证结果（缺失即未做验证，不是失败）。
@@ -765,7 +772,8 @@ def overwrite_existing_story(
         return merged
     if repo_gold_story.apply_reimport_gate(gold_story_id, merged, expected_row=row):
         status = "rejected" if merged.get("action") in {"reject", "skip"} else "failed"
-        return {**merged, "status": status, "persisted": True}
+        fresh = repo_gold_story.get_story(gold_story_id)
+        return {**merged, "status": status, "persisted": True, **_export_collection_result(fresh, cfg)}
     logger.warning(
         "gold_story reimport gate not saved id=%s action=%s",
         gold_story_id,
@@ -814,7 +822,8 @@ def import_or_overwrite_source(
             payload={"source_title": candidate.title if candidate else bvid}, outcome=outcome,
         )
         if stored.get("action") == "insert":
-            outcome = {**outcome, "id": stored["id"], "status": stored["status"], "persisted": True}
+            outcome = {**outcome, "id": stored["id"], "status": stored["status"], "persisted": True,
+                       **_export_collection_result(repo_gold_story.get_story(int(stored["id"])), cfg)}
         else:
             outcome = {**stored, "persisted": False}
     return {**base, **outcome}
@@ -1182,7 +1191,7 @@ def drain_pending_stories(
                 break
             logger.warning("gold_story collect failed id=%s attempt=%s retry=%s: %s", gid, attempts, retry, outcome.get("error"))
             if not retry:
-                outcome = {**outcome, "id": gid, "source_id": source_id, "status": "failed"}
+                outcome = {**outcome, "id": gid, "source_id": source_id, "status": "failed", "persisted": True}
                 failed += 1
                 break
             # 转写后的模型失败复用本轮素材，与手动导入重试一致。
@@ -1195,7 +1204,7 @@ def drain_pending_stories(
         # 早退（OCR/LLM 软拒）未回写 status 时，收口为 rejected
         if action in {"reject", "skip"} and status not in {"active", "rejected"}:
             if repo_gold_story.record_collect_failure(gid, outcome, retry=False, expected_row=row):
-                outcome = {**outcome, "status": "rejected", "id": gid}
+                outcome = {**outcome, "status": "rejected", "id": gid, "persisted": True}
                 gate_rejected += 1
             else:
                 outcome = _source_changed(gid, source_id, claim_id)
@@ -1204,6 +1213,11 @@ def drain_pending_stories(
         elif action == "reject" or status == "rejected":
             inserted_rejected += 1
 
+        if outcome.get("persisted") and not outcome.get("export") and outcome.get("stage") != "export":
+            exported = _export_collection_result(repo_gold_story.get_story(gid), cfg)
+            if exported.get("action") == "error" and outcome.get("action") != "error":
+                failed += 1
+            outcome = {**outcome, **exported}
         results.append(outcome)
         processed += 1
         if on_progress is not None:

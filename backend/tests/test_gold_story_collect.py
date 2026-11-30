@@ -1870,7 +1870,7 @@ def test_mapping_rebuild_preserves_source_rejection_vs_execution_errors(tmp_path
         existing_row={'id': 123, 'payload': {}}, clip_transcript={'transcript_path': str(path), 'source_clip': {}})
     assert len(contracts) == (3 if failure == "protocol" else 2)
     assert result['action'] == ('reject' if failure == 'source' else 'error')
-    assert result['stage'] == 'H4a'
+    assert result['stage'] == 'H3a'
     if failure == 'source':
         assert 'source_mapping_unavailable' in result['reason']
         assert result['source_clip'] == {}
@@ -2136,3 +2136,83 @@ def test_reimport_early_exit_persists_current_fact_diagnostics_without_stale_sou
     for field in ("source_flow_version", "source_fact_record", "transcript_status", "transcript_failure_reason", "collection_stage_records"):
         assert after["payload"][field] == outcome[field]
     assert after["payload"]["transcript_repaired_path"] is None
+
+
+@pytest.mark.parametrize("entry", ["manual", "new", "queued"])
+@pytest.mark.parametrize("action", ["reject", "error"])
+def test_all_early_terminal_paths_publish_current_source_and_explicit_history(app_ctx, tmp_path, monkeypatch, entry, action):
+    import json
+    from pathlib import Path
+    from app.config import Config
+    from app.repositories import repo_gold_story as repo
+    from app.repositories import sql_exec as sql
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    sid = {"manual": "BV1SNAP00001", "new": "BV1SNAP00002", "queued": "BV1SNAP00003"}[entry]
+    gid = None
+    if entry != "new":
+        gid = _failed_collect_source(sid) if entry == "manual" else _pending_source(sid)
+        old = {"story_raw": "旧错误摘要", "source_fidelity_audit": {"pass": True},
+               "audit": {"pass": True}, "scene_contract": {"location": "旧候选场景"}}
+        sql.execute("UPDATE gold_story SET transcript_backend='ocr', payload_json=json_patch(payload_json, ?) WHERE id=?",
+                    (json.dumps(old, ensure_ascii=False), gid)); sql.commit()
+    text = "妈妈答应孩子买书，孩子点头。"
+    record = _set_source(monkeypatch, text)
+    candidate = VideoCandidate(source="bili", source_id=sid, url="", title="当前原片",
+                               description="", view_count=1, reply_count=1, keyword="")
+    monkeypatch.setattr(p, "_build_candidate_from_bvid", lambda *a, **k: candidate)
+    calls = []
+    outcome = {"action": action, "stage": "LLM", "reason": "当前拒收", "error": "当前超时",
+               "retryable": False, "source_flow_version": "source_facts_v1", "source_fact_record": record,
+               "transcript_status": "source_video_facts", "source_inputs": ["original_video_audio"]}
+    def process(*a, **k): calls.append(1); return outcome
+    monkeypatch.setattr(p, "process_candidate", process)
+    cfg = Config(); cfg.gold_story_transcript_dir = tmp_path / "transcripts"
+    cfg.gold_story_transcript_dir.mkdir()
+    if entry == "manual": result = p.overwrite_existing_story(gid, config=cfg)
+    elif entry == "new": result = p.import_or_overwrite_source(sid, config=cfg)
+    else: result = p.drain_pending_stories(config=cfg, limit=1)["results"][0]
+    assert len(calls) == 1
+    fresh = repo.get_by_source_id(source_id=sid); payload = fresh["payload"]
+    assert fresh["status"] == ("failed" if action == "error" else "rejected")
+    assert fresh["transcript_backend"] == "qwen-omni-source-facts"
+    assert payload["story_raw"] == text and payload["source_fidelity_audit"] is None
+    state = "not_generated" if entry == "new" else "previous_attempt"
+    assert payload["candidate_generation_state"] == state
+    if entry != "new": assert payload["scene_contract"]["location"] == "旧候选场景"
+    exported = json.loads(Path(result["export"]["json"]).read_text())
+    markdown = Path(result["export"]["markdown"]).read_text()
+    assert exported["source_fact_record"] == record and exported["story_raw"] == text
+    assert exported["candidate_generation_state"] == state
+    assert "本轮未生成新候选" in markdown
+    if action == "error":
+        assert payload["audit"] is None and exported["collect_failure"]["error"] == "当前超时"
+        assert "## 执行错误" in markdown and "当前超时" in markdown
+    else: assert exported["audit"]["pass"] is False
+
+
+@pytest.mark.parametrize("entry", ["manual", "new", "queued"])
+def test_early_terminal_export_failure_reports_persistence_without_regeneration(app_ctx, tmp_path, monkeypatch, entry):
+    from app.config import Config
+    from app.repositories import repo_gold_story as repo
+    from app.services.gold_story.collect import pipeline as p
+    from app.services.gold_story.collect.search import VideoCandidate
+    sid = {"manual": "BV1SNAP00004", "new": "BV1SNAP00005", "queued": "BV1SNAP00006"}[entry]
+    gid = None if entry == "new" else (_failed_collect_source(sid) if entry == "manual" else _pending_source(sid))
+    candidate = VideoCandidate(source="bili", source_id=sid, url="", title="原片",
+                               description="", view_count=1, reply_count=1, keyword="")
+    calls = []
+    monkeypatch.setattr(p, "_build_candidate_from_bvid", lambda *a, **k: candidate)
+    def process(*a, **k): calls.append(1); return {"action": "reject", "stage": "LLM", "reason": "内容不适用"}
+    monkeypatch.setattr(p, "process_candidate", process)
+    def broken(*a, **k): raise OSError("export storage unavailable")
+    monkeypatch.setattr(p, "export_story_files", broken)
+    if entry == "manual": result = p.overwrite_existing_story(gid, config=Config())
+    elif entry == "new": result = p.import_or_overwrite_source(sid, config=Config())
+    else:
+        report = p.drain_pending_stories(config=Config(), limit=1)
+        assert report["failed"] == 1
+        result = report["results"][0]
+    assert len(calls) == 1 and repo.get_by_source_id(source_id=sid)["status"] == "rejected"
+    assert result["action"] == "error" and result["stage"] == "export" and result["persisted"] is True
+    assert result["retryable"] is False and result["error"] == "export storage unavailable"

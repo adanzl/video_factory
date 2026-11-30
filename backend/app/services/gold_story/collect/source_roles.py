@@ -210,6 +210,11 @@ def binding_errors(seed: list[Any], ledger: dict[str, Any], contract: dict[str, 
 
 
 
+class SourceCastMappingError(llm.ModelOutputError):
+    """Valid actor fields that merge owners or transfer an adult/child identity."""
+    retryable = False
+
+
 def validate_cast(cast: Any, ledger: dict[str, Any]) -> dict[str, str]:
     owners = {turn["role"] for turn in ledger["turns"] if turn["role"] != "unknown" and turn["kind"] == "speech"}
     required_lines = set(ledger.get("required_source_lines", []))
@@ -226,13 +231,13 @@ def validate_cast(cast: Any, ledger: dict[str, Any]) -> dict[str, str]:
     if any(not isinstance(actor, str) or actor not in {"昭昭", "灿灿", "妈妈", "爸爸"} for actor in cast.values()):
         raise llm.ModelOutputError("source role cast invalid actor")
     if len(set(cast.values())) != len(cast):
-        raise llm.ModelOutputError("source role cast merged distinct owners")
+        raise SourceCastMappingError("source role cast merged distinct owners")
     for owner, actor in cast.items():
         kind = ledger["roles"][owner]["kind"]
         if kind == "parent" and actor not in {"妈妈", "爸爸"}:
-            raise llm.ModelOutputError("source role cast adult transferred to child: " + owner)
+            raise SourceCastMappingError("source role cast adult transferred to child: " + owner)
         if kind == "child" and actor not in {"昭昭", "灿灿"}:
-            raise llm.ModelOutputError("source role cast child transferred to parent: " + owner)
+            raise SourceCastMappingError("source role cast child transferred to parent: " + owner)
     return cast
 
 

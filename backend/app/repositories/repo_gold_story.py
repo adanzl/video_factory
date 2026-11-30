@@ -1095,6 +1095,9 @@ def insert_pending(
             body["audit"] = collection_rejection_audit(outcome)
     else:
         body.setdefault("pipeline_stage", "queued")
+    current_source = collection_source_snapshot(outcome or {}, previous_payload=body)
+    body.update(current_source)
+    backend = "qwen-omni-source-facts" if current_source else None
     c_hash = content_hash(f"pending:{source}:{source_id}")
     result = sql.execute(
         """
@@ -1103,7 +1106,7 @@ def insert_pending(
             theme_family, title, conflict_core, auto_score, engagement_score,
             content_hash, transcript_backend, transcript_path, payload_json,
             created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, 0, ?, ?, NULL, NULL, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, NULL, ?, NULL, 0, ?, ?, ?, NULL, ?, ?, ?)
         """,
         (
             source,
@@ -1115,6 +1118,7 @@ def insert_pending(
             title,
             engagement_score,
             c_hash,
+            backend,
             json.dumps(body, ensure_ascii=False),
             now,
             now,
@@ -1211,6 +1215,46 @@ def collection_rejection_audit(outcome: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def collection_source_snapshot(outcome: dict[str, Any], *, previous_payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Current source diagnostics; historical candidate text is explicitly marked."""
+    if outcome.get("source_flow_version") != "source_facts_v1":
+        return {}
+    fields = (
+        "source_flow_version", "source_fact_record", "source_clip", "source_inputs",
+        "collection_stage_records", "original_source_context", "transcript_status",
+        "transcript_failure_reason", "transcript_repaired_path", "transcript_repair_confidence",
+        "transcript_speakers", "transcript_repair_notes", "transcript_repair_lines",
+        "transcript_repair_audit", "transcript_unusable_lines", "transcript_scene_line_indices",
+        "transcript_scene_evidence", "transcript_resolution", "transcript_resolution_repair_audit",
+        "transcript_event_plan", "source_acoustic_hints",
+    )
+    snapshot = {field: outcome.get(field) for field in fields}
+    record = outcome.get("source_fact_record")
+    source = record.get("source") if isinstance(record, dict) else None
+    usable = outcome.get("transcript_status") == "source_video_facts" and isinstance(source, dict)
+    snapshot.update(
+        story_raw="\n".join(str(fact["text"]) for fact in source.get("facts", [])) if usable else "",
+        source_type=source.get("source_type") if usable else None,
+        perspective="source_facts" if usable else None,
+        extract_confidence=source.get("confidence") if usable else None,
+        source_fidelity_audit=None,
+        candidate_generation_state="previous_attempt" if (previous_payload or {}).get("scene_contract") or
+            (previous_payload or {}).get("dialogue_seed") else "not_generated",
+    )
+    if outcome.get("action") == "error":
+        snapshot["audit"] = None
+    return snapshot
+
+
+def _collection_source_sql(payload_sql: str, outcome: dict[str, Any], previous_payload: dict[str, Any]) -> tuple[str, list[Any], str]:
+    snapshot = collection_source_snapshot(outcome, previous_payload=previous_payload)
+    if not snapshot:
+        return payload_sql, [], ""
+    pairs = ", ".join(f"'$.{field}', json(?)" for field in snapshot)
+    args = [json.dumps(value, ensure_ascii=False) for value in snapshot.values()]
+    return f"json_set({payload_sql}, {pairs})", args, ", transcript_backend='qwen-omni-source-facts'"
+
+
 def apply_reimport_gate(
     gold_story_id: int, outcome: dict[str, Any], *, expected_row: dict[str, Any],
 ) -> bool:
@@ -1226,26 +1270,11 @@ def apply_reimport_gate(
         value = outcome
         status = "failed"
         payload_sql = "json_set(COALESCE(payload_json, '{}'), '$.collect_failure', json(?))"
-    source_args: list[Any] = []
-    if outcome.get("source_flow_version") == "source_facts_v1":
-        # Store the current attempt's source even on early rejection; never present
-        # an old ASR repair or a previous accepted fact record as this attempt.
-        fields = (
-            "source_flow_version", "source_fact_record", "source_clip", "source_inputs",
-            "collection_stage_records", "original_source_context", "transcript_status",
-            "transcript_failure_reason", "transcript_repaired_path", "transcript_repair_confidence",
-            "transcript_speakers", "transcript_repair_notes", "transcript_repair_lines",
-            "transcript_repair_audit", "transcript_unusable_lines", "transcript_scene_line_indices",
-            "transcript_scene_evidence", "transcript_resolution", "transcript_resolution_repair_audit",
-            "transcript_event_plan", "source_acoustic_hints",
-        )
-        source_pairs = ", ".join(f"'$.{field}', json(?)" for field in fields)
-        payload_sql = f"json_set({payload_sql}, {source_pairs})"
-        source_args.extend(json.dumps(outcome.get(field), ensure_ascii=False) for field in fields)
+    payload_sql, source_args, backend_sql = _collection_source_sql(payload_sql, outcome, expected_row.get("payload") or {})
     attempts = int(outcome.get("attempts") or (expected_row.get("payload") or {}).get("collect_attempts") or 0)
     payload_sql = f"json_set({payload_sql}, '$.collect_attempts', ?)"
     result = sql.execute(
-        f"""UPDATE gold_story SET status=?, payload_json={payload_sql}, updated_at=datetime('now')
+        f"""UPDATE gold_story SET status=?, payload_json={payload_sql}{backend_sql}, updated_at=datetime('now')
             WHERE id=? AND payload_json IS ? AND status IS ?
               AND mechanism IS ? AND structure_type IS ? AND conflict_core IS ?
               AND title IS ? AND gold_chat_daily_story_id IS ?""",
@@ -1269,11 +1298,12 @@ def record_collect_failure(
     if rejected:
         payload_sql = f"json_remove({payload_sql}, '$.collect_failure')"
     status = "rejected" if rejected else ("processing" if retry else "failed")
-    result = sql.execute(f"""UPDATE gold_story SET status=?, payload_json={payload_sql},
+    payload_sql, source_args, backend_sql = _collection_source_sql(payload_sql, outcome, expected_row.get("payload") or {})
+    result = sql.execute(f"""UPDATE gold_story SET status=?, payload_json={payload_sql}{backend_sql},
             updated_at=datetime('now') WHERE id=? AND status='processing'
               AND payload_json IS ? AND mechanism IS ? AND structure_type IS ?
               AND conflict_core IS ? AND title IS ? AND gold_chat_daily_story_id IS ?""",
-        (status, key, json.dumps(value, ensure_ascii=False), gold_story_id,
+        (status, key, json.dumps(value, ensure_ascii=False), *source_args, gold_story_id,
          expected_row["_payload_json_snapshot"], expected_row.get("mechanism"),
          expected_row.get("structure_type"), expected_row.get("conflict_core"),
          expected_row.get("title"), expected_row.get("gold_chat_daily_story_id")))

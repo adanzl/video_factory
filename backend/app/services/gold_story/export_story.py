@@ -131,6 +131,8 @@ def load_transcript_for_row(
         "source_inputs": payload.get("source_inputs"),
         "source_flow_version": payload.get("source_flow_version"),
         "source_fact_record": payload.get("source_fact_record"),
+        "candidate_generation_state": payload.get("candidate_generation_state"),
+        "collect_failure": payload.get("collect_failure"),
         "has_transcript": bool(transcript_main or transcript_raw or transcript_repaired),
         "has_repaired": bool(transcript_repaired),
         "transcript_raw": raw_display,
@@ -174,6 +176,8 @@ def export_story_files(
         "source_type": payload.get("source_type"),
         "source_flow_version": payload.get("source_flow_version"),
         "source_fact_record": payload.get("source_fact_record"),
+        "candidate_generation_state": payload.get("candidate_generation_state"),
+        "collect_failure": payload.get("collect_failure"),
         "source_clip": payload.get("source_clip"),
         "transcript_repair_lines": payload.get("transcript_repair_lines"),
         "transcript_repair_audit": payload.get("transcript_repair_audit"),
@@ -233,6 +237,12 @@ def export_story_files(
         f"- 弹幕笑密度: {export.get('danmaku_laugh_ratio')}",
         f"- 热评笑反应: {export.get('comment_laugh_ratio')}",
     ]
+    generation_state = payload.get("candidate_generation_state")
+    if generation_state in {"previous_attempt", "not_generated"}:
+        md_lines.append("- 候选稿：本轮未生成新候选；已有结构和种子仅作历史参考。")
+    failure = payload.get("collect_failure")
+    if isinstance(failure, dict):
+        md_lines.extend(["", "## 执行错误", str(failure.get("error") or failure.get("reason") or "未知错误")])
     audit_pass = audit.get("pass")
     if audit_pass is not None:
         md_lines.append(f"- 机审: {'通过' if audit_pass else '未通过'}")

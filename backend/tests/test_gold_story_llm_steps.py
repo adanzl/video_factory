@@ -2098,3 +2098,70 @@ def test_negative_semantic_audit_remains_rejection_without_meta_review(monkeypat
     monkeypatch.setattr(llm_steps,"_chat_json",lambda *a,**k:pytest.fail("no meta-review"))
     assert llm_steps.audit_story_fit(**_evidence_review_arguments()) == expected
     assert len(calls)==1
+
+
+@pytest.mark.parametrize("outer_seconds", [None, 20.0])
+def test_gold_text_call_caps_budget_and_restores_outer_deadline(monkeypatch, outer_seconds):
+    from time import monotonic
+    from types import SimpleNamespace
+    from app.services.llm.llm_mgr import llm_deadline, llm_request_timeout, LLMTimeBudgetExceeded
+    from app.services.gold_story.collect import llm
+    outer = None if outer_seconds is None else monotonic() + outer_seconds
+    token = llm_deadline.set(outer)
+    calls = []
+    def chat(*a, **k):
+        timeout = llm_request_timeout()
+        assert isinstance(timeout, tuple)
+        assert 0 < sum(timeout) <= (60 if outer_seconds is None else outer_seconds)
+        calls.append(timeout)
+        return {"ok": True}, "stop"
+    monkeypatch.setattr(llm, "_client", lambda: SimpleNamespace(_chat_json=chat))
+    try:
+        assert llm._chat_json("rules", "source", model="qwen-test") == {"ok": True}
+        assert len(calls) == 1 and llm_deadline.get() == outer
+    finally: llm_deadline.reset(token)
+
+
+def test_gold_text_budget_expiry_is_timeout_not_protocol_retry(monkeypatch):
+    from types import SimpleNamespace
+    from app.services.llm.llm_mgr import llm_deadline, llm_request_timeout, LLMTimeBudgetExceeded
+    from app.services.gold_story.collect import llm
+    previous = llm_deadline.get()
+    calls = []
+    def chat(*a, **k):
+        calls.append(1)
+        raise LLMTimeBudgetExceeded("budget exhausted")
+    monkeypatch.setattr(llm, "_client", lambda: SimpleNamespace(_chat_json=chat))
+    with pytest.raises(TimeoutError, match="60秒"):
+        llm._chat_json("rules", "source", model="qwen-test")
+    assert len(calls) == 1 and llm_deadline.get() == previous
+
+
+@pytest.mark.parametrize("kind,cast,rejected", [
+    ("child", {"S1": "昭昭", "S2": "昭昭"}, True),
+    ("parent", {"S1": "昭昭", "S2": "灿灿"}, True),
+    ("child", {"S1": "妈妈", "S2": "灿灿"}, True),
+    ("child", {"S1": "昭昭"}, False),
+])
+def test_cast_correction_is_owned_once_and_semantic_failure_is_content_rejection(monkeypatch, kind, cast, rejected):
+    from app.services.gold_story.collect import llm
+    from app.services.gold_story.collect.pipeline import _checkpoint_call
+    ledger = {"source_actor_registry": True, "required_source_actor_ids": ["S1", "S2"],
+              "roles": {"S1": {"kind": kind}, "S2": {"kind": "child"}},
+              "required_source_lines": [1, 2], "closing_turn_ids": [2], "turns": [
+                  {"role": "S1", "kind": "narration", "source_line": 1, "id": 1},
+                  {"role": "S2", "kind": "narration", "source_line": 2, "id": 2}]}
+    calls = []
+    def chat(*a, **k): calls.append(1); return {"source_role_cast": dict(cast)}
+    monkeypatch.setattr(llm, "_chat_json", chat)
+    monkeypatch.setattr(llm, "_fact_text_model", lambda: "qwen-test")
+    records = []
+    expected = llm.SourceRejected if rejected else llm.ModelOutputError
+    with pytest.raises(expected) as caught:
+        _checkpoint_call(records, "H3a", llm.build_scene_contract, story_raw="同一份原片事实", h3={},
+                         source_grounded=True, source_role_ledger=ledger)
+    assert len(calls) == 2 and len(records) == 1
+    if rejected:
+        assert "source_mapping_unavailable" in str(caught.value)
+        assert caught.value.diagnostics["source_role_cast"] == cast
+    else: assert caught.value.retryable is False

@@ -689,6 +689,13 @@ class ContractBudgetReplanRequired(ModelOutputError):
 
 
 def _chat_json(system: str, user: str, *, thinking_enabled: bool = False, model: str | None = None, max_tokens: int | None = None) -> dict[str, Any]:
+    from time import monotonic
+    from app.services.llm.llm_mgr import llm_deadline, LLMTimeBudgetExceeded
+    # One shared budget includes the client's empty/invalid JSON corrections.
+    # Context-local deadlines work for synchronous CLI and background workers.
+    deadline = monotonic() + 60.0
+    outer = llm_deadline.get()
+    token = llm_deadline.set(min(outer, deadline) if outer else deadline)
     try:
         options: dict[str, Any] = {
             "thinking_enabled": thinking_enabled, "temperature": 0.35,
@@ -697,8 +704,12 @@ def _chat_json(system: str, user: str, *, thinking_enabled: bool = False, model:
         if model:
             options["model"] = model
         raw, _finish = _client()._chat_json(system, user, **options)  # type: ignore[attr-defined]
+    except LLMTimeBudgetExceeded as exc:
+        raise TimeoutError("金故事文字模型调用预算已耗尽（单次上限60秒）") from exc
     except ValueError as exc:
         raise ModelOutputError("LLM JSON response invalid") from exc
+    finally:
+        llm_deadline.reset(token)
     if _finish == "length":
         raise ModelOutputTruncated("LLM JSON response truncated (finish_reason=length)")
     if not isinstance(raw, dict):
@@ -1771,11 +1782,19 @@ def build_scene_contract(
             user += title_retry_hint
         data = chat(system, user)
         if source_role_ledger:
-            from .source_roles import validate_cast
+            from .source_roles import validate_cast, SourceCastMappingError
             try:
                 data["source_role_cast"] = validate_cast(data.get("source_role_cast"), source_role_ledger)
             except ModelOutputError as exc:
                 if attempt:
+                    if source_grounded and isinstance(exc, SourceCastMappingError):
+                        raise SourceRejected(
+                            "H3a source_mapping_unavailable: 角色局部修正后仍合并主体或转移家长/儿童身份；" + str(exc),
+                            diagnostics={"stage": "H3a", "source_role_cast": data.get("source_role_cast"),
+                                         "repair_attempts": 2}) from exc
+                    # This function already owns one local correction. Do not
+                    # multiply it with a second outer stage retry.
+                    exc.retryable = False
                     raise
                 planning_feedback = str(exc)
                 continue
