@@ -46,7 +46,7 @@ def build_ledger(lines: list[dict[str, Any]], plan: dict[str, Any]) -> dict[str,
             ledger = _validate_ledger(data, evidence, plan)
             return review_ledger(ledger)
         except llm.ModelOutputError as exc:
-            if attempt:
+            if attempt or not exc.retryable:
                 exc.retryable = False
                 raise
             feedback = str(exc) + "。只改有原文依据的归属；无法确定的发言role=unknown，不要按影视记忆或轮换猜测。"

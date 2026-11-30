@@ -151,3 +151,34 @@ def test_daily_script_rejects_reordered_or_reassigned_dialogue(monkeypatch):
 
     with pytest.raises(JobStageFailureError, match="分镜对白与原稿不一致"):
         client.generate_daily_script(source)
+
+
+@pytest.mark.parametrize("content", ["", '{"broken": ', '{"ok": true}'])
+def test_truncated_chat_json_never_retries_as_empty_or_bad_json(monkeypatch, content):
+    client=_bare_client();calls=[]
+    def chat(*args,**kwargs):
+        calls.append(1);return content,"length"
+    monkeypatch.setattr(client,"_chat",chat)
+    monkeypatch.setattr(llm_deepseek.time,"sleep",lambda *_a:pytest.fail("truncation must not sleep or retry"))
+    parsed,finish=client._chat_json("sys","user")
+    assert finish=="length" and len(calls)==1
+    assert parsed==({"ok":True} if content=='{"ok": true}' else {})
+
+
+def test_format_retry_that_truncates_does_not_start_more_calls(monkeypatch):
+    client=_bare_client();calls=[]
+    def chat(*args,**kwargs):
+        calls.append(1);return ('{"bad": ',"stop") if len(calls)==1 else ("","length")
+    monkeypatch.setattr(client,"_chat",chat)
+    parsed,finish=client._chat_json("sys","user")
+    assert parsed=={} and finish=="length" and len(calls)==2
+
+
+def test_genuine_empty_stop_can_still_recover(monkeypatch):
+    client=_bare_client();calls=[]
+    def chat(*args,**kwargs):
+        calls.append(1);return ("","stop") if len(calls)==1 else ('{"ok": true}',"stop")
+    monkeypatch.setattr(client,"_chat",chat)
+    monkeypatch.setattr(llm_deepseek.time,"sleep",lambda *_a:None)
+    assert client._chat_json("sys","user")==({"ok":True},"stop")
+    assert len(calls)==2

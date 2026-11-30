@@ -836,6 +836,11 @@ class DeepSeekClient(LLMClient):
                     temperature=temperature,
                     model=model,
                 )
+            if finish == "length":
+                try:
+                    return _loads_llm_json(content), finish
+                except ValueError:
+                    return {}, finish
             if content.strip():
                 break
             logger.warning(
@@ -879,6 +884,11 @@ class DeepSeekClient(LLMClient):
                         temperature=temperature,
                         model=model,
                     )
+                if finish == "length":
+                    try:
+                        return _loads_llm_json(content), finish
+                    except ValueError:
+                        return {}, finish
                 continue
             break
         return parsed, finish

@@ -296,3 +296,13 @@ def test_conflicting_whole_groups_do_not_allow_incomplete_quote_partition():
     data,evidence=_mixed_source_line();data["quote_turns"].pop()
     with pytest.raises(llm.ModelOutputError,match="omit source words"):
         roles._validate_ledger(data,evidence,{"source_hash":"frozen","closing_line":1})
+
+
+def test_truncated_role_output_does_not_repeat_same_budget(monkeypatch):
+    calls=[]
+    def chat(*_a,**_kw):
+        calls.append(1);raise llm.ModelOutputTruncated("LLM JSON response truncated (finish_reason=length)")
+    monkeypatch.setattr(llm,"_h0c_chat_json",chat)
+    with pytest.raises(llm.ModelOutputTruncated) as error:
+        roles.build_ledger([{"text":"照片在哪里"}],{"kept_lines":[1]})
+    assert error.value.retryable is False and len(calls)==1

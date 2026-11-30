@@ -670,6 +670,12 @@ class ModelOutputError(ValueError):
     retryable: bool = True
 
 
+class ModelOutputTruncated(ModelOutputError):
+    """当前输出预算已耗尽，不以相同输入和预算重复请求。"""
+
+    retryable: bool = False
+
+
 class TranscriptRepairRejected(ModelOutputError):
     """合法审核结论否定当前整理，允许在 H0c 内有限返修。"""
 
@@ -694,7 +700,7 @@ def _chat_json(system: str, user: str, *, thinking_enabled: bool = False, model:
     except ValueError as exc:
         raise ModelOutputError("LLM JSON response invalid") from exc
     if _finish == "length":
-        raise ModelOutputError("LLM JSON response truncated")
+        raise ModelOutputTruncated("LLM JSON response truncated (finish_reason=length)")
     if not isinstance(raw, dict):
         raise ModelOutputError("LLM JSON must be object")
     return raw
