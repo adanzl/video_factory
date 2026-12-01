@@ -332,3 +332,18 @@ def test_reaction_repair_receives_only_past_dialogue_and_available_visual_action
     monkeypatch.setattr(expand,'_chat_json',respond)
     fixed=expand._fix_chat_with_llm(value,'第[2]句抢说后续事件',banned_literals=[])
     assert fixed['dialogue'][2]==value['dialogue'][2]
+
+
+
+def test_visual_actions_can_follow_exact_seed_refs_when_legacy_event_refs_missing():
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_visual_actions,source_visual_action_evidence
+    row,chat=visual_fixture_data()
+    row['payload']['dialogue_seed']=[{'speaker':line['speaker'],'source_refs':[i]} for i,line in enumerate(chat['dialogue'],1)]
+    for beat in row['payload']['scene_contract']['beat_chain']:beat.pop('source_refs',None)
+    before=copy.deepcopy(row)
+    proof=source_visual_action_evidence(prepare_source_visual_actions(chat,row))
+    assert proof and [(item['line'],item['source_fact']) for item in proof['items']]==[(1,1),(3,3)]
+    assert row==before
+    row['payload']['dialogue_seed'][0]['source_refs']=[True]
+    proof=source_visual_action_evidence(prepare_source_visual_actions(chat,row))
+    assert proof and [item['source_fact'] for item in proof['items']]==[3]

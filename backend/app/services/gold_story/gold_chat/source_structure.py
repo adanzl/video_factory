@@ -179,6 +179,20 @@ def source_visual_actions_for_plan(plan: list[dict[str, Any]], row: dict[str, An
                  if isinstance(beat, dict) and fact_id in (beat.get("source_refs") or [])}
         anchors = [slot["line"] for slot in plan
                    if slot.get("beat") in beats and type(slot.get("line")) is int and slot["line"] > 0]
+        # Older event contracts omit source_refs, while their locked content
+        # slots still reference the actual seed units. Resolve that exact chain,
+        # without guessing word overlap or rewriting the event/seed contracts.
+        seed = payload.get("dialogue_seed")
+        if isinstance(seed, list):
+            for slot in plan:
+                ids = slot.get("source_seed_ids")
+                if (slot.get("role") != "content" or not isinstance(ids, list)
+                        or type(slot.get("line")) is not int or slot["line"] <= 0
+                        or any(type(ref) is not int or not 1 <= ref <= len(seed) for ref in ids)):
+                    continue
+                if any(isinstance(seed[ref - 1], dict) and any(type(value) is int and value == fact_id
+                       for value in (seed[ref - 1].get("source_refs") or [])) for ref in ids):
+                    anchors.append(slot["line"])
         owners = fact.get("performer_ids", fact.get("actor_ids"))
         if not anchors or not isinstance(owners, list) or not owners or any(owner not in cast for owner in owners):
             continue
