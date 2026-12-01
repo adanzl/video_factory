@@ -280,7 +280,22 @@ def source_visual_actions_for_plan(plan: list[dict[str, Any]], row: dict[str, An
             if any(min(slot["source_seed_ids"]) < action["seed_id"] < max(slot["source_seed_ids"]) for slot in content):
                 continue  # Speech merged across the original action is ambiguous.
             following = [slot["line"] for slot in content if min(slot["source_seed_ids"]) > action["seed_id"]]
-            anchors = [min(following)] if following else [max(slot["line"] for slot in plan)]
+            if following:
+                # An observed action belongs to the gap between its original
+                # speech units. Inserted reactions in that gap may already see
+                # it; waiting until the next source utterance makes them appear
+                # to react before the action exists. Never cross source speech.
+                previous = [slot["line"] for slot in content
+                            if max(slot["source_seed_ids"]) < action["seed_id"]]
+                lower = max(previous, default=0)
+                upper = min(following)
+                gap = [slot["line"] for slot in plan
+                       if type(slot.get("line")) is int and lower < slot["line"] <= upper]
+                if not gap or lower >= upper:
+                    continue  # Inconsistent source order has no safe anchor.
+                anchors = [min(gap)]
+            else:
+                anchors = [max(slot["line"] for slot in plan)]
             timing = "before" if following else "after"
         no = min(anchors)
         # Only exact duplicate events may be dropped. Distinct fragments of

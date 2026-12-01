@@ -144,7 +144,7 @@ def test_independent_voice_review_does_not_receive_extractor_voice_verdict(monke
 
 
 @pytest.mark.parametrize("at_end",[False,True])
-def test_pure_actions_bind_before_next_original_speech_or_after_last_without_new_voice(monkeypatch,tmp_path,at_end):
+def test_pure_actions_bind_before_gap_reactions_or_after_last_without_new_voice(monkeypatch,tmp_path,at_end):
     from app.services.gold_story.gold_chat import source_structure as structure
     row,p,r=fixture_data(monkeypatch,tmp_path)
     if at_end:
@@ -161,7 +161,7 @@ def test_pure_actions_bind_before_next_original_speech_or_after_last_without_new
                                 {"line":3,"speaker":"昭昭","beat":3,"role":"content","source_seed_ids":[2 if at_end else 3]}]}
     before=copy.deepcopy(chat);bound=structure.prepare_source_visual_actions(chat,row);proof=structure.source_visual_action_evidence(bound)
     assert proof and len(proof["items"])==1
-    assert proof["items"][0]["line"]==3 and proof["items"][0]["timing"]==("after" if at_end else "before")
+    assert proof["items"][0]["line"]==(3 if at_end else 2) and proof["items"][0]["timing"]==("after" if at_end else "before")
     assert proof["items"][0]["text"]=="S2把手伸向界线"
     assert chat==before and len(bound["dialogue"])==3
 

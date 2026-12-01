@@ -1028,3 +1028,45 @@ def test_fragment_action_ids_must_be_positive_distinct_integers(monkeypatch,inva
     evidence=chat["gold_source_visual_actions"];evidence["items"][1]["action_id"]=invalid_id
     evidence["binding"]=structure._visual_action_binding(chat,evidence)
     assert structure.source_visual_action_evidence(chat) is None
+
+
+@pytest.mark.parametrize("reactions",[0,1,3])
+def test_pure_action_precedes_inserted_reactions_in_its_original_source_gap(monkeypatch,reactions):
+    from app.services.gold_story.gold_chat import source_actions,source_structure as structure
+    row,chat=visual_fixture_data();before=copy.deepcopy(row)
+    projected=[{"seed_id":2,"source_fact":1,"text":"S1给鞋底涂抹胶水。",
+                "source_actor_ids":["S1"],"actors":["昭昭"],"pure_action":True}]
+    monkeypatch.setattr(source_actions,"cached_source_action_projection",lambda unused:projected)
+    plan=[{"line":1,"role":"content","source_seed_ids":[1]}]
+    plan += [{"line":i+2,"role":"reaction","source_seed_ids":[]} for i in range(reactions)]
+    plan += [{"line":reactions+2,"role":"content","source_seed_ids":[3]}]
+    proof=structure.source_visual_actions_for_plan(plan,row);assert proof
+    action=next(x for x in proof["items"] if x["source_fact"]==1)
+    assert action["line"]==2 and action["timing"]=="before"
+    assert row==before
+
+
+@pytest.mark.parametrize("position",["opening","closing","crossed_speech","reversed_speech"])
+def test_pure_action_gap_anchoring_preserves_original_speech_boundaries(monkeypatch,position):
+    from app.services.gold_story.gold_chat import source_actions,source_structure as structure
+    row,chat=visual_fixture_data()
+    action={"seed_id":2,"source_fact":1,"text":"S1给鞋底涂抹胶水。",
+            "source_actor_ids":["S1"],"actors":["昭昭"],"pure_action":True}
+    if position=="opening":
+        action["seed_id"]=1
+        plan=[{"line":1,"role":"reaction","source_seed_ids":[]},{"line":2,"role":"content","source_seed_ids":[2]}]
+    elif position=="closing":
+        action["seed_id"]=3
+        plan=[{"line":1,"role":"content","source_seed_ids":[1]},{"line":2,"role":"reaction","source_seed_ids":[]}]
+    elif position=="crossed_speech":
+        plan=[{"line":1,"role":"content","source_seed_ids":[1,3]}]
+    else:
+        plan=[{"line":1,"role":"content","source_seed_ids":[3]},{"line":2,"role":"reaction","source_seed_ids":[]},{"line":3,"role":"content","source_seed_ids":[1]}]
+    monkeypatch.setattr(source_actions,"cached_source_action_projection",lambda unused:[action])
+    proof=structure.source_visual_actions_for_plan(plan,row)
+    if position in ["crossed_speech","reversed_speech"]:
+        assert proof is None
+    else:
+        assert proof and len(proof["items"])==1
+        item=proof["items"][0]
+        assert (item["line"],item["timing"])==((1,"before") if position=="opening" else (2,"after"))
