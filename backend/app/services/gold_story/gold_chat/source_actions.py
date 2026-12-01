@@ -9,14 +9,18 @@ from typing import Any
 
 from app.config import get_settings
 
-VERSION = "mixed_source_actions_v1"
+VERSION = "mixed_source_actions_v3"
 EXTRACT_SYSTEM = (
     "你只从只读来源事实提取本场已经发生的可见动作，不写对白。action_units和seed只是派生安排，不能证明动作真实。"
     "fact_catalog的source_fact是程序指定的1起始编号，禁止使用数组下标。每个单元最多提取一项，"
-    "只能引用其source_refs中的事实。quote须为该项text中包含实际主语S编号的逐字连续子串，保留否定、条件和时态，不改词。"
+    "只能引用其source_refs中的事实。excerpt_catalog已按原文顺序给出逐字片段；只选择对应事实的连续span_ids，程序从原文取回文本。"
+    "不输出quote字段、不改写原文，选择须保留完整否定、条件和时态及实际主语S编号。"
     "spoken事实也可能含可见动作。只接受本场实际动作，要求、答应、假设、否认、指控、过去转述不等于本场已执行，不能删掉这些限定取其子串。"
-    "执行者须与cast和单元speaker一致，不能借单孩对白共享映射转移私有动作。按全文和前后单元核对，无从确定就省略。"
-    "只输出JSON：actions数组，每项seed_id整数、source_fact整数、quote原样文本、performer_ids执行者S编号列表、reason依据。没有则空数组。"
+    "执行者须与cast和单元speaker一致，不能借单孩对白共享映射转移私有动作。每个真实动作只选一个最合适时点，不跨单元重复安排。按全文和前后单元核对，无从确定就省略。"
+    "单元可含speech。voice_required只判断本seed单元是否仍有必须配音的原发言，不能把同一事实内其他seed已保留的发言强加到纯动作单元。"
+    "例如拿起物品可以是纯动作，另一单元的条件或拒绝仍由该单元配音保留。只有本单元纯可见动作且没有原发言才填false，不确定填true。"
+    "span_ids只选该单元的原动作片段，不把整条复合事实和别人的发言打包进来。不能用画面替代宣布规则、提问、答应或任何原发言。"
+    "只输出JSON：actions数组，每项seed_id整数、source_fact整数、span_ids连续片段整数编号列表、performer_ids执行者S编号列表、voice_required布尔、reason依据。没有则空数组。"
 )
 REVIEW_SYSTEM = (
     "你独立审核动作摘录，不改写、不预设通过，不参考提取者的理由。唯一事实来源是fact_catalog与source，action_units和seed不是事实证据。"
@@ -24,7 +28,9 @@ REVIEW_SYSTEM = (
     "执行者是否完整正确并符合cast与单元speaker、是否与前后单元时点一致；不能把一个动作重复安排在不同单元。"
     "要求、承诺、假设、指控、被否认动作、过去复述不能当本场实际动作；逐字匹配本身不能证明成立。"
     "答应推一下不等于已推；他说以前打过不等于本场打；手指靠近不等于实际过线。无确定依据则pass=false。"
-    "只输出JSON：reviews数组，与actions顺序一致，每项seed_id、source_fact、pass布尔、reason独立依据。"
+    "另独立判断voice_required，只核对本seed单元，不把同一事实中其他seed已保留的发言算成本单元缺话。"
+    "其他单元的原发言仍须逐项保留；不能借动作单元隐藏本应由其说出的规则或问答。只有本单元纯动作且没有原发言才为false，不确定为true。不能因提取者的判断而附和。"
+    "只输出JSON：reviews数组，与actions顺序一致，每项seed_id、source_fact、pass布尔、voice_required布尔、reason独立依据。"
 )
 
 
@@ -51,23 +57,55 @@ def _context(row: dict[str, Any] | None) -> dict[str, Any] | None:
     facts = record["source"]["facts"]
     if not isinstance(seed, list):
         return None
+    if not any(isinstance(unit, dict) and unit.get("material_kind") == "action" for unit in seed):
+        return None
     units = []
     for no, unit in enumerate(seed, 1):
-        if not isinstance(unit, dict) or unit.get("material_kind") != "action":
+        if not isinstance(unit, dict):
             continue
         refs = unit.get("source_refs")
         if (not isinstance(refs, list) or not refs or any(type(ref) is not int or not 1 <= ref <= len(facts) for ref in refs)):
             continue
-        if any(facts[ref - 1]["kind"] == "spoken" for ref in refs):
+        if any(facts[ref - 1]["kind"] in {"spoken", "observed"} for ref in refs):
             units.append({**unit, "seed_id": no})
-    if not units:
+    if not units or not any(unit.get("material_kind") == "action" for unit in units):
         return None
     model = get_settings().deepseek_model
     source = record["source"]
     return {"source_record_hash": record["record_hash"], "model": model,
+            "policy_hash": _hash({"extract": EXTRACT_SYSTEM, "review": REVIEW_SYSTEM}),
             "source": {key: value for key, value in source.items() if key != "facts"},
             "fact_catalog": [{**fact, "source_fact": no} for no, fact in enumerate(facts, 1)],
+            "excerpt_catalog": [{"source_fact": no, "spans": [
+                {"span_id": index, "text": match.group(), "start": match.start(), "end": match.end()}
+                for index, match in enumerate(re.finditer(r"[^，。；！？\n]+[，。；！？\n]?", fact["text"]), 1)]}
+                for no, fact in enumerate(facts, 1)],
             "cast": cast, "seed": seed, "action_units": units}
+
+
+def _resolve_action_excerpts(context: dict[str, Any], proposal: Any) -> Any:
+    """Only program-owned original spans can become model-selected action text."""
+    from copy import deepcopy
+    from app.services.gold_story.collect.llm import ModelOutputError
+    result = deepcopy(proposal)
+    if not isinstance(result, dict) or not isinstance(result.get("actions"), list):
+        return result
+    catalog = {item["source_fact"]: item["spans"] for item in context["excerpt_catalog"]}
+    facts = {item["source_fact"]: item["text"] for item in context["fact_catalog"]}
+    for item in result["actions"]:
+        if not isinstance(item, dict) or "span_ids" not in item:
+            continue  # Legacy explicit quotes still face the strict provenance check.
+        fact_id, refs = item.get("source_fact"), item["span_ids"]
+        if (type(fact_id) is not int or fact_id not in catalog or not isinstance(refs, list) or not refs
+                or any(type(ref) is not int or not 1 <= ref <= len(catalog[fact_id]) for ref in refs)
+                or refs != list(range(refs[0], refs[-1] + 1))):
+            raise ModelOutputError("mixed source action span IDs must be contiguous original catalog indices")
+        spans = catalog[fact_id]
+        quote = facts[fact_id][spans[refs[0]-1]["start"]:spans[refs[-1]-1]["end"]]
+        if "quote" in item and item["quote"] != quote:
+            raise ModelOutputError("mixed source action explicit quote conflicts with original catalog spans")
+        item["quote"] = quote
+    return result
 
 
 def _approved(context: dict[str, Any], proposal: Any, review: Any) -> list[dict[str, Any]]:
@@ -85,29 +123,50 @@ def _approved(context: dict[str, Any], proposal: Any, review: Any) -> list[dict[
         if not isinstance(action, dict) or not isinstance(verdict, dict):
             raise ModelOutputError("mixed source action or review must be object")
         no, fact_id, quote = action.get("seed_id"), action.get("source_fact"), action.get("quote")
-        if (type(no) is not int or no not in units or no in seen or type(fact_id) is not int
-                or fact_id not in units[no]["source_refs"] or facts[fact_id]["kind"] != "spoken"
-                or not isinstance(quote, str) or len(quote.strip()) < 4 or quote not in facts[fact_id]["text"]
-                or (fact_id, quote) in excerpts):
-            raise ModelOutputError("mixed source action must use one exact original fact excerpt per seed")
-        owners = action.get("performer_ids")
-        fact = facts[fact_id]
-        if (not isinstance(owners, list) or not owners or any(not isinstance(owner, str) for owner in owners)
-                or len(owners) != len(set(owners))
-                or any(not isinstance(owner, str) or owner not in fact.get("performer_ids", fact["actor_ids"])
-                       or owner not in context["cast"] or owner not in re.findall(r"S[1-9][0-9]*", quote) for owner in owners)
-                or units[no].get("speaker") not in [context["cast"][owner] for owner in owners]):
-            raise ModelOutputError("mixed source action performer does not match original actor and seed")
         if (type(verdict.get("seed_id")) is not int or verdict["seed_id"] != no
                 or type(verdict.get("source_fact")) is not int or verdict["source_fact"] != fact_id
                 or type(verdict.get("pass")) is not bool
                 or not isinstance(verdict.get("reason"), str) or not verdict["reason"].strip()):
             raise ModelOutputError("mixed source action independent verdict identity invalid")
+        if verdict["pass"] is False:
+            continue  # Rejected excerpts remain in the receipt, never in visual evidence.
+        if (type(no) is not int or no not in units or no in seen or type(fact_id) is not int
+                or fact_id not in units[no]["source_refs"] or facts[fact_id]["kind"] not in {"spoken", "observed"}
+                or not isinstance(quote, str) or len(quote.strip()) < 4 or quote not in facts[fact_id]["text"]
+                ):
+            raise ModelOutputError("mixed source action must use one exact original fact excerpt per seed: "
+                                   + json.dumps({"seed_id": no, "source_fact": fact_id, "quote": quote}, ensure_ascii=False))
+        owners = action.get("performer_ids")
+        fact = facts[fact_id]
+        if (not isinstance(owners, list) or not owners or any(not isinstance(owner, str) for owner in owners)
+                or len(owners) != len(set(owners))
+                or any(not isinstance(owner, str) or owner not in fact.get("performer_ids", fact["actor_ids"])
+                       or owner not in context["cast"] for owner in owners)
+                or units[no].get("speaker") not in [context["cast"][owner] for owner in owners]):
+            raise ModelOutputError("mixed source action performer does not match original actor and seed")
         seen.add(no)
+        if (fact_id, quote) in excerpts:
+            # The same joint action can be referenced by two distinct speech
+            # units. Render the physical event once; do not give the duplicate
+            # unit additional pure-action credit or remove its speech.
+            existing = next(item for item in result if item["source_fact"] == fact_id and item["text"] == quote)
+            if set(existing["source_actor_ids"]) != set(owners):
+                raise ModelOutputError("mixed source duplicate action has conflicting performers")
+            if no < existing["seed_id"]:
+                existing["seed_id"] = no
+                existing.pop("pure_action", None)
+                if (units[no].get("material_kind") == "action" and action.get("voice_required") is False
+                        and verdict.get("voice_required") is False):
+                    existing["pure_action"] = True
+            continue
         excerpts.add((fact_id, quote))
         if verdict["pass"]:
-            result.append({"seed_id": no, "source_fact": fact_id, "text": quote,
-                           "source_actor_ids": owners, "actors": [context["cast"][owner] for owner in owners]})
+            item = {"seed_id": no, "source_fact": fact_id, "text": quote,
+                    "source_actor_ids": owners, "actors": [context["cast"][owner] for owner in owners]}
+            if (units[no].get("material_kind") == "action" and action.get("voice_required") is False
+                    and verdict.get("voice_required") is False):
+                item["pure_action"] = True
+            result.append(item)
     return result
 
 
@@ -148,17 +207,30 @@ def ensure_source_action_projection(row: dict[str, Any] | None) -> None:
             _read(path, context)
             return
         proposal = llm._chat_json(EXTRACT_SYSTEM, json.dumps(context, ensure_ascii=False),
-                                  model=llm._fact_text_model(), thinking_enabled=False, max_tokens=1600)
+                                  model=llm._fact_text_model(), thinking_enabled=False, max_tokens=4096)
+        try:
+            proposal = _resolve_action_excerpts(context, proposal)
+        except llm.ModelOutputError as exc:
+            import uuid
+            source_record._atomic(path.with_name(path.stem + ".rejected-" + uuid.uuid4().hex + ".json"),
+                {"version": VERSION, "input_hash": _hash(context), "proposal": proposal, "error": str(exc)})
+            raise
         actions = proposal.get("actions") if isinstance(proposal, dict) else None
         if not isinstance(actions, list):
             raise llm.ModelOutputError("mixed source actions missing actions array")
         review = {"reviews": []}
         if actions:
-            request = {**context, "actions": [{key: value for key, value in action.items() if key != "reason"}
+            request = {**context, "actions": [{key: value for key, value in action.items() if key not in {"reason", "voice_required"}}
                        if isinstance(action, dict) else action for action in actions]}
             review = llm._chat_json(REVIEW_SYSTEM, json.dumps(request, ensure_ascii=False),
-                                    model=llm._fact_text_model(), thinking_enabled=False, max_tokens=1600)
-        _approved(context, proposal, review)
+                                    model=llm._fact_text_model(), thinking_enabled=False, max_tokens=4096)
+        try:
+            _approved(context, proposal, review)
+        except llm.ModelOutputError as exc:
+            import uuid
+            source_record._atomic(path.with_name(path.stem + ".rejected-" + uuid.uuid4().hex + ".json"),
+                {"version": VERSION, "input_hash": _hash(context), "proposal": proposal, "review": review, "error": str(exc)})
+            raise
         data = {"version": VERSION, "input_hash": _hash(context), "proposal": proposal, "review": review}
         data["evidence_hash"] = _hash({key: data[key] for key in ("proposal", "review")})
         source_record._atomic(path, data)

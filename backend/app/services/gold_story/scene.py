@@ -40,9 +40,12 @@ MOM_PREACH_JIAO_RE = re.compile(r"(?<![谁哪])教")
 def parent_line_looks_preachy(line: str) -> bool:
     """家长台词是否像说教（含「教」的说教用法，放过追问出处）。"""
     text = str(line or "")
-    if any(word in text for word in MOM_BANNED_IN_LINE):
+    # Asking someone to report what happened is ordinary interaction, not
+    # instruction. Keep other preaching markers and actual 教 usages intact.
+    speech = re.sub(r"告诉(?:我(?:们)?|妈妈|爸爸|大家)", "", text)
+    if any(word in speech for word in MOM_BANNED_IN_LINE):
         return True
-    return bool(MOM_PREACH_JIAO_RE.search(text))
+    return bool(MOM_PREACH_JIAO_RE.search(speech))
 
 # 身份自称归属：孩子标签（逐字稿/seed 都可能用）与家长标签。
 # 只认「身份自称」这一强排他谓词，不碰任何剧情/行为词。

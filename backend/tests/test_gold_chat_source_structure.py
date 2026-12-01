@@ -652,3 +652,90 @@ def test_source_semantic_spot_repair_preserves_publication_length_without_length
     assert len(calls)==2
     assert calls[1]["previous_rejected_fixes"]
     assert ("正文总字数须≤370" if overflow else "正文总字数须≥216") in calls[1]["errors"]
+
+
+
+def voice_visual_skeleton_fixture():
+    from app.services.gold_story.gold_chat import expand
+    speakers=["妈妈"]+["昭昭" if i%2 else "灿灿" for i in range(1,13)]+["妈妈"]
+    beats=[{"speaker":sp,"intent":f"原始素材{i}的实际内容"} for i,sp in enumerate(speakers,1)]
+    seed=[{**beat,"source_origin":"source","source_refs":[i]} for i,beat in enumerate(beats,1)]
+    sc={"characters":["妈妈","昭昭","灿灿"],"story_type":"N","mom_lines_max":0,"dad_lines_max":0,"parent_lines_max":0}
+    plan,visual=expand._source_material_skeleton(sc,beats,seed,visual_seed_ids={1,14})
+    declared={str(i):[ref for row in plan if row["beat"]==i for ref in row["source_seed_ids"]] for i in range(1,15)}
+    return sc,beats,seed,plan,visual,declared
+
+
+def test_voice_and_visual_material_preserve_original_ids_and_cover_every_unit_once():
+    from app.services.gold_story.gold_chat import expand
+    sc,beats,seed,plan,visual,declared=voice_visual_skeleton_fixture()
+    assert [row["source_seed_ids"] for row in plan]==[[i] for i in range(2,14)]
+    assert [row["beat"] for row in plan]==list(range(2,14))
+    assert visual==[{"beat":1,"speaker":"妈妈","source_seed_ids":[1]},{"beat":14,"speaker":"妈妈","source_seed_ids":[14]}]
+    _,errors=expand._validate_source_line_plan({"lines":plan,"beat_sources":declared},scene_contract=sc,beat_chain=beats,seed=seed,visual_units=visual,validate_intents=False)
+    assert errors==[]
+    assert len(plan)==12 and all(row["speaker"]!="妈妈" for row in plan)
+
+
+@pytest.mark.parametrize("corruption",["duplicate","wrong_actor","missing_action","missing_speech","model_self_declared"])
+def test_voice_visual_coverage_cannot_drop_duplicate_or_reassign_original_material(corruption):
+    from app.services.gold_story.gold_chat import expand
+    sc,beats,seed,plan,visual,declared=voice_visual_skeleton_fixture()
+    if corruption=="duplicate":visual.append(copy.deepcopy(visual[0]))
+    elif corruption=="wrong_actor":visual[0]["speaker"]="灿灿"
+    elif corruption=="missing_action":visual.pop()
+    elif corruption=="missing_speech":plan.pop(3);declared["5"]=[]
+    data={"lines":plan,"beat_sources":declared,"visual_units":visual}
+    _,errors=expand._validate_source_line_plan(data,scene_contract=sc,beat_chain=beats,seed=seed,visual_units=None if corruption=="model_self_declared" else visual,validate_intents=False)
+    assert errors
+
+
+def test_source_material_does_not_mutate_seed_contract_or_beats_and_never_adds_all_visual_speech():
+    from app.services.gold_story.gold_chat import expand
+    from app.services.gold_story.gold_chat.repair import GoldChatContractError
+    sc,beats,seed,_,_,_=voice_visual_skeleton_fixture();before=copy.deepcopy((sc,beats,seed))
+    expand._source_material_skeleton(sc,beats,seed,visual_seed_ids={1,14})
+    assert (sc,beats,seed)==before
+    with pytest.raises(GoldChatContractError,match="只有画面动作"):
+        expand._source_material_skeleton(sc,beats,seed,visual_seed_ids=set(range(1,15)))
+
+
+def test_source_compaction_never_merges_across_a_removed_visual_event():
+    from app.services.gold_story.gold_chat import expand
+    sc={"characters":["妈妈","昭昭","灿灿"],"story_type":"N","mom_lines_max":1,"parent_lines_max":1}
+    plan=[{"beat":1,"speaker":"妈妈","intent":"回答第一个问题","addressee":"昭昭","role":"content","source_seed_ids":[1]},
+          {"beat":1,"speaker":"昭昭","intent":"问第二个问题","role":"reaction","source_seed_ids":[]},
+          {"beat":1,"speaker":"妈妈","intent":"回答第二个问题","addressee":"昭昭","role":"content","source_seed_ids":[3]}]
+    plan += [{"beat":i,"speaker":sp,"intent":"原有后续回答","role":"content","source_seed_ids":[i+2]}
+             for i,sp in enumerate(["昭昭","灿灿","昭昭"],2)]
+    compact=expand._compact_source_skeleton(plan,sc)
+    assert len(compact)==len(plan)-2 and compact[0]["source_seed_ids"]==[1,3]
+    assert expand._compact_source_skeleton(plan,sc,visual_seed_ids={2})==plan
+
+
+
+def test_structure_protocol_requests_catalog_ids_and_program_resolves_exact_quotes(monkeypatch):
+    record,chat,_=fixture_data();seen=[]
+    def respond(system,user,**kwargs):
+        seen.append(system)
+        assert "不输出quote字段" in system
+        assert "quote原样引文" not in system
+        return {"progression_complete":True,"closing_complete":True,
+                "progression_evidence":[{"line":1,"channel":"dialogue"},{"line":2,"channel":"dialogue"}],
+                "closing_evidence":[{"line":3,"channel":"dialogue"}],"reason":"实际目录证据完整"}
+    monkeypatch.setattr(llm,"_chat_json",respond);monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
+    result=ensure_source_structure_review(chat,record);evidence=source_structure_evidence(result)
+    assert evidence and evidence["closing_evidence"][0]["quote"]==chat["dialogue"][2]["line"]
+    assert len(seen)==1
+
+
+@pytest.mark.parametrize("line",["你们俩别蹦了，告诉妈妈，到底为什么吵起来？","你告诉我，刚才是谁先拿的？","先告诉爸爸发生了什么。","告诉我们你现在想怎么办。"])
+def test_parent_request_for_information_is_not_lecturing(line):
+    from app.services.gold_story.scene import parent_line_looks_preachy
+    assert parent_line_looks_preachy(line) is False
+
+
+@pytest.mark.parametrize("line",["我告诉你，以后不能这样。","告诉我，你应该怎么做才对？","你记住，不要再犯了。","让我来教你应该怎么做。"])
+def test_parent_request_exception_does_not_hide_other_instruction_markers(line):
+    from app.services.gold_story.scene import parent_line_looks_preachy
+    assert parent_line_looks_preachy(line) is True

@@ -115,3 +115,96 @@ def test_mixed_fact_action_reaches_actual_seed_line_and_invalidates_with_changed
     assert len(calls)==2 and (row,chat)==before
     bound["dialogue"][1]["line"]="改过的话。"
     assert structure.source_visual_action_evidence(bound) is None
+
+
+@pytest.mark.parametrize("extract_voice,review_voice",[(False,False),(False,True),(True,False),(None,False),(False,None)])
+def test_only_both_independent_pure_action_decisions_can_remove_voice(monkeypatch,tmp_path,extract_voice,review_voice):
+    row,p,r=fixture_data(monkeypatch,tmp_path)
+    if extract_voice is not None:p["actions"][0]["voice_required"]=extract_voice
+    if review_voice is not None:r["reviews"][0]["voice_required"]=review_voice
+    approved=actions._approved(actions._context(row),p,r)
+    assert bool(approved[0].get("pure_action"))==(extract_voice is False and review_voice is False)
+    row["payload"]["dialogue_seed"][1]["material_kind"]="speech"
+    # A speaker's actual speech cannot be removed merely because both models
+    # also found a visible gesture in the same unit.
+    row["payload"]["dialogue_seed"][0]["material_kind"]="action"
+    approved=actions._approved(actions._context(row),p,r)
+    assert not approved[0].get("pure_action")
+
+
+def test_independent_voice_review_does_not_receive_extractor_voice_verdict(monkeypatch,tmp_path):
+    row,p,r=fixture_data(monkeypatch,tmp_path);p["actions"][0]["voice_required"]=False;r["reviews"][0]["voice_required"]=False;calls=[]
+    def respond(system,user,**kwargs):
+        data=json.loads(user);calls.append(data)
+        if len(calls)==1:return copy.deepcopy(p)
+        assert "voice_required" not in data["actions"][0] and "reason" not in data["actions"][0]
+        return copy.deepcopy(r)
+    monkeypatch.setattr(llm,"_chat_json",respond);actions.ensure_source_action_projection(row)
+    assert actions.cached_source_action_projection(row)[0]["pure_action"] is True
+
+
+@pytest.mark.parametrize("at_end",[False,True])
+def test_pure_actions_bind_before_next_original_speech_or_after_last_without_new_voice(monkeypatch,tmp_path,at_end):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    row,p,r=fixture_data(monkeypatch,tmp_path)
+    if at_end:
+        payload=row["payload"];payload["dialogue_seed"]=[payload["dialogue_seed"][0],payload["dialogue_seed"][2],payload["dialogue_seed"][1]]
+        record=payload["source_fact_record"];record["source"]["facts"][0]["text"]="S1让S2离界线远一点，S1再次阻止；S2把手伸向界线。"
+        record["record_hash"]=source_record._content_hash(record);payload["scene_contract"]["source_role_ledger"]=source_record.compile_ledger(record)
+        p["actions"][0]["seed_id"]=3;r["reviews"][0]["seed_id"]=3
+    p["actions"][0]["voice_required"]=False;r["reviews"][0]["voice_required"]=False
+    replies=iter([p,r]);monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:copy.deepcopy(next(replies)));actions.ensure_source_action_projection(row)
+    chat={"gold_source_grounded":True,"source_raw":row["payload"]["source_fact_record"]["source"]["source_story"],"source_role_mapping":"原始演员映射",
+        "dialogue":[{"speaker":"昭昭","line":"姐姐，别靠近我这边。"},{"speaker":"灿灿","line":"你管得也太宽了吧。"},{"speaker":"昭昭","line":"刚说好一人一边的呀。"}],
+        "gold_source_line_plan":[{"line":1,"speaker":"昭昭","beat":1,"role":"content","source_seed_ids":[1]},
+                                {"line":2,"speaker":"灿灿","beat":1,"role":"reaction","source_seed_ids":[]},
+                                {"line":3,"speaker":"昭昭","beat":3,"role":"content","source_seed_ids":[2 if at_end else 3]}]}
+    before=copy.deepcopy(chat);bound=structure.prepare_source_visual_actions(chat,row);proof=structure.source_visual_action_evidence(bound)
+    assert proof and len(proof["items"])==1
+    assert proof["items"][0]["line"]==3 and proof["items"][0]["timing"]==("after" if at_end else "before")
+    assert proof["items"][0]["text"]=="S2把手伸向界线"
+    assert chat==before and len(bound["dialogue"])==3
+
+
+
+def test_action_catalog_resolves_original_text_without_model_transcription(monkeypatch,tmp_path):
+    row,p,r=fixture_data(monkeypatch,tmp_path);context=actions._context(row);p["actions"][0].pop("quote");p["actions"][0]["span_ids"]=[2]
+    resolved=actions._resolve_action_excerpts(context,p)
+    assert resolved["actions"][0]["quote"]=="S2把手伸向界线，"
+    assert "quote" not in p["actions"][0]
+    assert actions._approved(context,resolved,r)[0]["text"]=="S2把手伸向界线，"
+
+
+@pytest.mark.parametrize("spans",[[0],[True],[1,3],[2,2],[99]])
+def test_action_catalog_cannot_invent_or_skip_original_spans(monkeypatch,tmp_path,spans):
+    row,p,_=fixture_data(monkeypatch,tmp_path);p["actions"][0].pop("quote");p["actions"][0]["span_ids"]=spans
+    with pytest.raises(llm.ModelOutputError):actions._resolve_action_excerpts(actions._context(row),p)
+
+
+def test_independently_rejected_wrong_excerpt_does_not_destroy_valid_other_actions(monkeypatch,tmp_path):
+    row,p,r=fixture_data(monkeypatch,tmp_path);p["actions"][0]["quote"]="不存在的动作";r["reviews"][0]["pass"]=False
+    assert actions._approved(actions._context(row),p,r)==[]
+
+
+
+def test_implicit_subject_uses_full_fact_review_and_still_requires_actual_unit_actor(monkeypatch,tmp_path):
+    row,p,r=fixture_data(monkeypatch,tmp_path);record=row["payload"]["source_fact_record"]
+    record["source"]["facts"][0]["performer_ids"]=["S2"];record["record_hash"]=source_record._content_hash(record)
+    row["payload"]["scene_contract"]["source_role_ledger"]=source_record.compile_ledger(record)
+    p["actions"][0]["quote"]="把手伸向界线"
+    assert actions._approved(actions._context(row),p,r)[0]["actors"]==["灿灿"]
+    record["source"]["facts"][0]["performer_ids"]=["S1","S2"];record["record_hash"]=source_record._content_hash(record)
+    row["payload"]["scene_contract"]["source_role_ledger"]=source_record.compile_ledger(record)
+    assert actions._approved(actions._context(row),p,r)[0]["actors"]==["灿灿"]
+    row["payload"]["dialogue_seed"][1]["speaker"]="昭昭"
+    with pytest.raises(llm.ModelOutputError):actions._approved(actions._context(row),p,r)
+
+
+
+def test_same_joint_action_referenced_by_distinct_speech_units_is_rendered_once(monkeypatch,tmp_path):
+    row,p,r=fixture_data(monkeypatch,tmp_path);context=actions._context(row);quote=context["fact_catalog"][0]["text"]
+    p={"actions":[{"seed_id":i,"source_fact":1,"quote":quote,"performer_ids":["S1","S2"],"voice_required":True} for i in [2,1]]}
+    r={"reviews":[{"seed_id":i,"source_fact":1,"pass":True,"voice_required":True,"reason":"同一共同动作，原发言仍保留"} for i in [2,1]]}
+    result=actions._approved(context,p,r)
+    assert len(result)==1 and result[0]["seed_id"]==1
+    assert result[0]["source_actor_ids"]==["S1","S2"] and not result[0].get("pure_action")

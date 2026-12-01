@@ -1830,6 +1830,7 @@ def _validate_line_plan(
     beat_chain: list[Any],
     target_lines: int,
     validate_intents: bool = True,
+    visual_units: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """计划的结构校验：句数/说话人/额度/拍序/覆盖/intent，全部确定性。"""
     from app.services.gold_story.scene import resolve_parent_lines_budget
@@ -1897,12 +1898,20 @@ def _validate_line_plan(
         errors.append(f"爸爸 {dad} 句 > 上限 {dad_max}")
     if mom + dad > parent_max:
         errors.append(f"家长合计 {mom + dad} 句 > 上限 {parent_max}")
-    if plan[0]["beat"] != 1:
-        errors.append("第1句不在第1拍")
-    if plan[-1]["beat"] != len(beats):
-        errors.append("最后一句不在最后一拍")
-    last_speaker = str(beats[-1].get("speaker") or "").strip()
-    if last_speaker and plan[-1]["speaker"] != last_speaker:
+    visual_owners: dict[int, set[str]] = {}
+    for unit in visual_units or []:
+        visual_owners.setdefault(unit["beat"], set()).add(unit["speaker"])
+    voiced_beats = [no for no in range(1, len(beats) + 1)
+                    if no not in visual_owners or any(row["beat"] == no for row in plan)]
+    if not voiced_beats:
+        return errors + ["来源没有实际配音拍"]
+    if plan[0]["beat"] != voiced_beats[0]:
+        errors.append("第1句不在第1个配音拍")
+    if plan[-1]["beat"] != voiced_beats[-1]:
+        errors.append("最后一句不在最后一个配音拍")
+    last_speaker = str(beats[voiced_beats[-1] - 1].get("speaker") or "").strip()
+    if (last_speaker and last_speaker not in visual_owners.get(voiced_beats[-1], set())
+            and plan[-1]["speaker"] != last_speaker):
         errors.append(f"最后一句不是收束拍说话人「{last_speaker}」")
     rows_by_beat: dict[int, list[int]] = {}
     for idx, row in enumerate(plan, 1):
@@ -1910,13 +1919,15 @@ def _validate_line_plan(
     for no, beat in enumerate(beats, 1):
         rows = rows_by_beat.get(no) or []
         if not rows:
+            if no in visual_owners:
+                continue
             from app.services.gold_story.scene import is_n_filler_intent
             if all(r.get("source_plan") for r in plan) and no != len(beats) and (beat.get("witness_only") or is_n_filler_intent(str(beat.get("intent") or ""))):
                 continue
             errors.append(f"第{no}拍没有一句台词")
             continue
         beat_speaker = str(beat.get("speaker") or "").strip()
-        if beat_speaker and all(
+        if beat_speaker and beat_speaker not in visual_owners.get(no, set()) and all(
             plan[idx - 1]["speaker"] != beat_speaker for idx in rows
         ):
             errors.append(f"第{no}拍说话人「{beat_speaker}」没有出声")
@@ -2017,7 +2028,8 @@ def _source_beat_is_synthetic(beat: dict[str, Any], seed: list[dict[str, Any]]) 
     return True
 
 
-def _compact_source_skeleton(plan: list[dict[str, Any]], scene_contract: dict[str, Any]) -> list[dict[str, Any]]:
+def _compact_source_skeleton(plan: list[dict[str, Any]], scene_contract: dict[str, Any],
+                             *, visual_seed_ids: set[int] | None = None) -> list[dict[str, Any]]:
     """Merge only adjacent same-party short units when a real production limit is exceeded."""
     from collections import Counter
     from app.services.gold_story.scene import chat_line_cap, resolve_parent_lines_budget, CHAT_MAX_LINE_CHARS
@@ -2050,6 +2062,9 @@ def _compact_source_skeleton(plan: list[dict[str, Any]], scene_contract: dict[st
                     or second.get("beat") != first.get("beat")
                     or str(second.get("addressee") or "") != str(first.get("addressee") or "")):
                 continue
+            if any(max(first["source_seed_ids"]) < no < min(second["source_seed_ids"])
+                   for no in (visual_seed_ids or set())):
+                continue  # Do not merge speech across a real visual event.
             combined = "；".join(str(row.get("intent") or "").rstrip("。！？!?，,；; ") for row in (first, second))
             if len(combined) + 1 > CHAT_MAX_LINE_CHARS:
                 continue
@@ -2072,11 +2087,24 @@ def _source_plan_skeleton(
     scene_contract: dict[str, Any], beat_chain: list[Any], seed: list[dict[str, Any]],
     *, source_beats: list[int] | None = None,
 ) -> list[dict[str, Any]]:
+    return _source_material_skeleton(scene_contract, beat_chain, seed, source_beats=source_beats)[0]
+
+
+def _source_material_skeleton(
+    scene_contract: dict[str, Any], beat_chain: list[Any], seed: list[dict[str, Any]],
+    *, source_beats: list[int] | None = None,
+    visual_seed_ids: set[int] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """按角色与先后顺序对齐显式素材单元；真实事件映射不唯一时不猜。"""
     from functools import lru_cache
     from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN, chat_line_cap, is_n_filler_intent
     from app.services.gold_story.gold_chat.repair import GoldChatContractError, GoldChatSourceMappingError
 
+    visual_seed_ids = visual_seed_ids or set()
+    if any(type(no) is not int or not 1 <= no <= len(seed)
+           or seed[no - 1].get("source_origin") == "synthetic" for no in visual_seed_ids):
+        raise GoldChatContractError("perbeat: 画面单元须引用已验证的实际来源seed")
+    visual_units: list[dict[str, Any]] = []
     beats = [b for b in beat_chain if isinstance(b, dict)]
     synthetic = [_source_beat_is_synthetic(b, seed) for b in beats]
 
@@ -2134,6 +2162,9 @@ def _source_plan_skeleton(
         owner = str(beats[bid - 1].get("speaker") or "")
         rows = []
         for index in range(si, si + count):
+            if index + 1 in visual_seed_ids:
+                visual_units.append({"beat": bid, "speaker": seed[index]["speaker"], "source_seed_ids": [index + 1]})
+                continue
             if seed[index].get("source_origin") == "synthetic":
                 rows.append(reaction(bid, str(seed[index]["speaker"])))
                 continue
@@ -2141,7 +2172,11 @@ def _source_plan_skeleton(
                          "addressee": str(seed[index].get("addressee") or ""),
                          "role": "content", "source_seed_ids": [index + 1],
                          "source_plan": True, "from_beat": True})
+        if not rows and any(unit["beat"] == bid for unit in visual_units):
+            si += count
+            continue
         if not rows and synthetic[bid - 1] and bid != len(beats):
+            si += count
             continue
         if not rows:
             rows = [reaction(bid, owner, str(beats[bid - 1].get("intent") or ""))]
@@ -2153,7 +2188,9 @@ def _source_plan_skeleton(
                 plan.append(reaction(int(plan[-1]["beat"]), other))
             plan.append(row)
         si += count
-    plan = _compact_source_skeleton(plan, scene_contract)
+    plan = _compact_source_skeleton(plan, scene_contract, visual_seed_ids=visual_seed_ids)
+    if not plan:
+        raise GoldChatContractError("perbeat: 来源只有画面动作，没有可配音素材；不得凭空补台词")
     # 不增加任何事实单元；仅在不同说话人之间有第三位在场孩子时补一个接话位。
     while len(plan) < CHAT_LINE_COUNT_MIN:
         # 接话分散到不同来源拍，不能每次逆序插在结尾，把收束挤成反复追问。
@@ -2190,7 +2227,7 @@ def _source_plan_skeleton(
         plan[i:i] = [reaction(bid, first), reaction(bid, second)]
     if len(plan) > chat_line_cap(str(scene_contract.get("story_type") or "")):
         raise GoldChatContractError("perbeat: 素材分句后超过类型句数上限")
-    return plan
+    return plan, visual_units
 
 
 def _validate_source_line_plan(
@@ -2200,6 +2237,7 @@ def _validate_source_line_plan(
     beat_chain: list[Any],
     seed: list[dict[str, Any]],
     validate_intents: bool = True,
+    visual_units: list[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """校验模型声明的素材单元和句槽映射；内容是否忠实仍交全文终验。"""
     from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN, chat_line_cap, is_n_filler_intent
@@ -2208,6 +2246,19 @@ def _validate_source_line_plan(
     if not isinstance(raw, list) or not raw:
         return [], ["缺少 lines"]
     beats = [b for b in beat_chain if isinstance(b, dict)]
+    visual_units = visual_units or []
+    visual_ids: list[int] = []
+    for unit in visual_units:
+        refs = unit.get("source_seed_ids") if isinstance(unit, dict) else None
+        if (not isinstance(unit, dict) or type(unit.get("beat")) is not int or not 1 <= unit["beat"] <= len(beats)
+                or not isinstance(refs, list) or not refs
+                or any(type(ref) is not int or not 1 <= ref <= len(seed)
+                       or seed[ref - 1].get("speaker") != unit.get("speaker")
+                       or seed[ref - 1].get("source_origin") == "synthetic" for ref in refs)):
+            return [], ["画面单元引用、原拍号或实际演员无效"]
+        visual_ids.extend(refs)
+    if len(visual_ids) != len(set(visual_ids)):
+        return [], ["画面不能重复落实同一来源单元"]
     plan: list[dict[str, Any]] = []
     errors: list[str] = []
     used: list[int] = []
@@ -2247,8 +2298,8 @@ def _validate_source_line_plan(
             "addressee": str(seed[refs[0] - 1].get("addressee") or "") if role == "content" else "",
             "source_speech_act": str(seed[refs[0] - 1].get("speech_act") or "") if role == "content" else "",
         })
-    if sorted(used) != [i for i, row in enumerate(seed, 1) if row.get("source_origin") != "synthetic"]:
-        errors.append("每个 seed 必须且只能分配给一个内容句，不能丢失或复述素材")
+    if sorted(used + visual_ids) != [i for i, row in enumerate(seed, 1) if row.get("source_origin") != "synthetic"]:
+        errors.append("每个 seed 必须且只能分配给一个内容句或已验证画面，不能丢失或复述素材")
     content_order = [ref for r in plan if r["role"] == "content" for ref in r["source_seed_ids"]]
     if content_order != sorted(content_order):
         errors.append("素材先后顺序须与 seed 一致")
@@ -2262,8 +2313,8 @@ def _validate_source_line_plan(
             errors.append(f"第{bid}拍是合成反应拍，不能承载真实素材内容")
         # 旧流水线插入的态度模板不是源素材事件，不要求它凭空拥有一个 seed。
         if not synthetic and not any(
-            r["beat"] == bid and r["role"] == "content"
-            and r["speaker"] == beat.get("speaker") for r in plan
+            r["beat"] == bid and r["speaker"] == beat.get("speaker")
+            for r in [*[item for item in plan if item["role"] == "content"], *visual_units]
         ):
             errors.append(f"第{bid}拍缺少拍主的内容句")
     cap = chat_line_cap(str(scene_contract.get("story_type") or ""))
@@ -2271,7 +2322,7 @@ def _validate_source_line_plan(
         errors.append(f"句数须{CHAT_LINE_COUNT_MIN}–{cap}，当前{len(plan)}")
     errors.extend(_validate_line_plan(plan, scene_contract=scene_contract,
                                       beat_chain=beats, target_lines=len(plan),
-                                      validate_intents=validate_intents))
+                                      validate_intents=validate_intents, visual_units=visual_units))
     return plan, errors
 
 
@@ -2279,6 +2330,7 @@ def _build_source_line_plan(
     *, scene_contract: dict[str, Any], beat_chain: list[Any],
     seed: list[dict[str, Any]], story_raw: str, temperature: float,
     retry_feedback: str = "",
+    visual_seed_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """多素材单元不能被压成每拍一句；先声明完整映射，再按固定计划填词。"""
     from app.services.gold_story.gold_chat.prompts import (
@@ -2287,8 +2339,14 @@ def _build_source_line_plan(
     )
     from app.services.gold_story.gold_chat.repair import GoldChatContractError, GoldChatSourceMappingError
 
+    def skeleton_for(source_beats: list[int] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if visual_seed_ids:
+            return _source_material_skeleton(scene_contract, beat_chain, seed, source_beats=source_beats,
+                                             visual_seed_ids=visual_seed_ids)
+        return _source_plan_skeleton(scene_contract, beat_chain, seed, source_beats=source_beats), []
+
     try:
-        skeleton = _source_plan_skeleton(scene_contract, beat_chain, seed)
+        skeleton, visual_units = skeleton_for()
     except GoldChatSourceMappingError as exc:
         # 只修正索引协议，不为一个倒序编号重建 H3a/H3b 或改写来源。
         mapping_feedback = ""
@@ -2324,14 +2382,14 @@ def _build_source_line_plan(
             mapping_feedback = ("\n上一版索引协议错误：" + reason + "。仅修正分配编号；同一事件可包含多角色问答，"
                                 "后续回答或反应不能把拍号倒退。不可为满足编号改变事件真实归属，无合法解则输出空assignments。"
                                 "上一版：" + json.dumps(assignments, ensure_ascii=False))
-        skeleton = _source_plan_skeleton(scene_contract, beat_chain, seed, source_beats=source_beats)
+        skeleton, visual_units = skeleton_for(source_beats)
         logger.info("[GOLD_CHAT] source beat mapping explicit units=%s", len(seed))
     declared = {str(b): [s for row in skeleton if row["beat"] == b for s in row["source_seed_ids"]]
                 for b in range(1, len(beat_chain) + 1)}
     # 覆盖、角色、顺序和额度不合格时，改写接话意图也无法修复，直接重建契约。
     _, structural_errors = _validate_source_line_plan(
         {"lines": skeleton, "beat_sources": declared}, scene_contract=scene_contract,
-        beat_chain=beat_chain, seed=seed, validate_intents=False,
+        beat_chain=beat_chain, seed=seed, validate_intents=False, visual_units=visual_units,
     )
     if structural_errors:
         raise GoldChatContractError("perbeat: 素材分句结构不合格：" + "；".join(structural_errors[:8]))
@@ -2354,7 +2412,7 @@ def _build_source_line_plan(
         rows = _merge_line_plan_intents(skeleton, data)
         plan, errors = _validate_source_line_plan(
             {"lines": rows, "beat_sources": declared},
-            scene_contract=scene_contract, beat_chain=beat_chain, seed=seed,
+            scene_contract=scene_contract, beat_chain=beat_chain, seed=seed, visual_units=visual_units,
         )
         if not errors:
             logger.info("[GOLD_CHAT] source line_plan ok attempt=%s lines=%s units=%s",
@@ -2375,6 +2433,7 @@ def _build_line_plan(
     no_material_speakers: set[str] | None = None,
     seed: list[Any] | None = None,
     retry_feedback: str = "",
+    visual_seed_ids: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """确定性骨架 + 一次 intent 规划：结构不过关只重写 intent，不动骨架。"""
     from app.services.gold_story.gold_chat.prompts import (
@@ -2397,7 +2456,7 @@ def _build_line_plan(
         return _build_source_line_plan(
             scene_contract=scene_contract, beat_chain=beats, seed=source_units,
             story_raw=story_raw, temperature=temperature,
-            retry_feedback=retry_feedback,
+            retry_feedback=retry_feedback, visual_seed_ids=visual_seed_ids,
         )
     capacity_errors = _line_plan_capacity(
         scene_contract, beats, target_lines=target_lines
@@ -5784,12 +5843,19 @@ def _generate_perbeat_candidate(
 
     # 拍比 12 还多时按拍数排（每拍至少一句）；超过句数上限说明契约拍拆太碎。
     beats = [b for b in beat_chain or [] if isinstance(b, dict)]
+    visual_seed_ids: set[int] = set()
+    payload_seed = ((row or {}).get("payload") or {}).get("dialogue_seed")
+    if (scene_contract.get("source_grounded") is True and isinstance(seed, list)
+            and seed == payload_seed):
+        from app.services.gold_story.gold_chat.source_actions import ensure_source_action_projection, cached_source_action_projection
+        ensure_source_action_projection(row)
+        visual_seed_ids = {item["seed_id"] for item in cached_source_action_projection(row) if item.get("pure_action") is True}
     line_cap = chat_line_cap(structure_type)
-    if len(beats) > line_cap:
+    if len(beats) > line_cap and not visual_seed_ids:
         raise ValueError(
             f"perbeat: 契约 {len(beats)} 拍 > 句数上限 {line_cap}"
         )
-    target = max(LINE_PLAN_TARGET_LINES, len(beats))
+    target = max(LINE_PLAN_TARGET_LINES, len(beats) - len(visual_seed_ids))
     logger.debug(
         "[GOLD_CHAT] perbeat target=%s beats=%s legacy=%s",
         target,
@@ -5842,6 +5908,7 @@ def _generate_perbeat_candidate(
                 no_material_speakers=no_material_speakers,
                 seed=seed,
                 retry_feedback=format_retry_missing_events_block(row or {}),
+                visual_seed_ids=visual_seed_ids,
             )
         except ValueError as exc:
             # 骨架排不出 / intent 两轮不合格：退回旧槽，但要让日志能看见。

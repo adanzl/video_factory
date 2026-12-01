@@ -120,10 +120,11 @@ def ensure_source_structure_review(chat: dict[str, Any], record: dict[str, Any])
         "不能用契约中有、成稿没落实的剧情替正文通过。candidate.source_visual_actions是程序从已审核原片观察事实提取、绑定具体对白行的画面动作，属于实际成稿画面指令，不是配音。"
         "这些动作可在对应行通过画面落实，不要求角色朗读操作步骤；仍核对人物、顺序、因果及动作结果。复合事实中的原有发言不能用动作替代。"
         "每个true必须选择evidence_catalog中的实际成稿证据：对白写line与channel=dialogue；画面动作写line、channel=visual、source_fact。"
-        "不必抄写quote，程序按明确编号取回实际文本；若给quote则必须逐字匹配，不能把画面动作冒充口播。"
+        "不要抄写quote，程序按明确编号取回实际文本，不能把画面动作冒充口播。"
         "推进引用至少两条不同对白行时点，收束引用末三句时点；可以引用该时点已绑定的画面动作。"
         "不确定或缺失就false，不得预设通过。返回JSON：progression_complete布尔、closing_complete布尔、"
-        "progression_evidence/closing_evidence数组（line整数、quote原样引文）、reason字符串。"
+        "progression_evidence/closing_evidence数组、reason字符串。证据项只返回line整数与channel，"
+        "对白channel=dialogue；画面channel=visual并给source_fact整数。不输出quote字段，程序只按目录编号读取原始证据。"
     )
     feedback = ""
     for attempt in range(2):
@@ -214,10 +215,15 @@ def source_visual_actions_for_plan(plan: list[dict[str, Any]], row: dict[str, An
         return None
     ledger = source_record.compile_ledger(record)
     cast = source_roles.validate_cast(cast, ledger)
+    from app.services.gold_story.gold_chat.source_actions import cached_source_action_projection
+    projected = cached_source_action_projection(row)
+    projected_facts = {item["source_fact"] for item in projected}
     items = []
     chain = contract.get("beat_chain") or []
     for fact_id, fact in enumerate(facts, 1):
-        if fact.get("kind") != "observed":
+        # Atomic reviewed excerpts carry their own exact unit time. Do not also
+        # render an entire compound fact early at its first spoken reference.
+        if fact.get("kind") != "observed" or fact_id in projected_facts:
             continue
         beats = {index for index, beat in enumerate(chain, 1)
                  if isinstance(beat, dict) and fact_id in (beat.get("source_refs") or [])}
@@ -244,20 +250,27 @@ def source_visual_actions_for_plan(plan: list[dict[str, Any]], row: dict[str, An
             "after" if any(fact_id in (beat.get("source_visual_after_refs") or []) for beat in chain) else "during")
         items.append({"line": min(anchors), "source_fact": fact_id, "text": fact["text"], "timing": timing,
                       "source_actor_ids": list(owners), "actors": [cast[owner] for owner in owners]})
-    from app.services.gold_story.gold_chat.source_actions import cached_source_action_projection
-    for action in cached_source_action_projection(row):
-        anchors = [slot["line"] for slot in plan if slot.get("role") == "content"
+    for action in projected:
+        content = [slot for slot in plan if slot.get("role") == "content"
                    and type(slot.get("line")) is int and slot["line"] > 0
-                   and isinstance(slot.get("source_seed_ids"), list)
-                   and action["seed_id"] in slot["source_seed_ids"]]
+                   and isinstance(slot.get("source_seed_ids"), list) and slot["source_seed_ids"]
+                   and all(type(ref) is int for ref in slot["source_seed_ids"])]
+        anchors = [slot["line"] for slot in content if action["seed_id"] in slot["source_seed_ids"]]
+        timing = "during"
         if not anchors:
-            continue
+            if action.get("pure_action") is not True or not content:
+                continue
+            if any(min(slot["source_seed_ids"]) < action["seed_id"] < max(slot["source_seed_ids"]) for slot in content):
+                continue  # Speech merged across the original action is ambiguous.
+            following = [slot["line"] for slot in content if min(slot["source_seed_ids"]) > action["seed_id"]]
+            anchors = [min(following)] if following else [max(slot["line"] for slot in plan)]
+            timing = "before" if following else "after"
         no = min(anchors)
         # Keep the existing (line, fact) evidence identity unambiguous.
         if any(item["line"] == no and item["source_fact"] == action["source_fact"] for item in items):
             continue
         items.append({key: action[key] for key in ("source_fact", "text", "source_actor_ids", "actors")}
-                     | {"line": no, "timing": "during"})
+                     | {"line": no, "timing": timing})
     if not items:
         return None
     return {"version": VISUAL_VERSION, "source_record_hash": record["record_hash"],
