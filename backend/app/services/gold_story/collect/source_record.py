@@ -35,12 +35,14 @@ _PROMPT = (
     "只有影响主体、否定、数量、因果或收束的真实不确定性才列入，不能猜补。"
     "evidence_time_sec只作辅助定位，用当前半速输入局部秒数；无法可靠定位时填null，不猜时间。事实依据可以来自同原片对往事的明确复述。"
     "closing_fact_indices是facts数组中实际收束事实的1起始整数索引。required只标不能省略的不同关键事实。"
+    "source_type只选field、tutorial、mixed中的一个；fact.kind只选spoken、observed、reported_narration、allegation、denial中的一个。"
+    "类型值不得使用竖线拼接或数组；同一事实同时含说话和可见动作时，按主要依据选一个类型，完整事实文本仍保留。"
     "输出一个完整JSON对象，字段不得省略："
-    '{"has_complete_event":true,"confidence":0.9,"source_type":"field|tutorial|mixed",'
+    '{"has_complete_event":true,"confidence":0.9,"source_type":"field",'
     '"source_story":"按原人物S编号写清完整事件，不凑字数",'
     '"actors":[{"id":"S1","kind":"child","entity_type":"human","participation":"active","label":"原片可见外观或原声明确的身份"}],'
     '"facts":[{"actor_ids":["S1"],"performer_ids":["S1"],"text":"原片的具体事实，明确主语、对象及是要求/答应/已发生/指控/否认",'
-    '"kind":"spoken|observed|reported_narration|allegation|denial","required":true,"evidence_time_sec":0}],'
+    '"kind":"observed","required":true,"evidence_time_sec":0}],'
     '"closing_fact_indices":[1],"critical_uncertainties":[],"reason":"完整性与来源依据"}。'
 )
 
@@ -55,12 +57,12 @@ def validate(data: Any, duration_sec: float) -> dict[str, Any]:
     if type(data.get("has_complete_event")) is not bool:
         raise ModelOutputError("source record has_complete_event missing boolean")
     confidence=data.get("confidence")
-    if type(confidence) not in (int,float) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
+    if not isinstance(confidence,(int,float)) or isinstance(confidence,bool) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
         raise ModelOutputError("source record confidence invalid")
     for field in ("source_story","reason"):
         if not isinstance(data.get(field),str) or not data[field].strip():
             raise ModelOutputError("source record missing " + field)
-    if data.get("source_type") not in {"field","tutorial","mixed"}:
+    if not isinstance(data.get("source_type"), str) or data["source_type"] not in {"field","tutorial","mixed"}:
         raise ModelOutputError("source record source_type invalid")
     actors=data.get("actors")
     if not isinstance(actors,list):
@@ -69,7 +71,7 @@ def validate(data: Any, duration_sec: float) -> dict[str, Any]:
     for actor in actors:
         if (not isinstance(actor,dict) or not isinstance(actor.get("id"),str)
                 or not re.fullmatch(r"S[1-9][0-9]*",actor["id"]) or actor["id"] in known
-                or actor.get("kind") not in {"parent","child","adult_other","unknown"}
+                or not isinstance(actor.get("kind"), str) or actor["kind"] not in {"parent","child","adult_other","unknown"}
                 or not isinstance(actor.get("label"),str) or not actor["label"].strip()):
             raise ModelOutputError("source record actor invalid")
         if actor.get("entity_type", "human") not in {"human", "animal", "object"}:
@@ -80,24 +82,40 @@ def validate(data: Any, duration_sec: float) -> dict[str, Any]:
     facts=data.get("facts")
     if not isinstance(facts,list):
         raise ModelOutputError("source record facts missing")
-    for fact in facts:
+    for index, fact in enumerate(facts, 1):
         if (not isinstance(fact,dict) or not isinstance(fact.get("text"),str) or not fact["text"].strip()
-                or fact.get("kind") not in {"spoken","observed","reported_narration","allegation","denial"}
+                or not isinstance(fact.get("kind"), str) or fact["kind"] not in {"spoken","observed","reported_narration","allegation","denial"}
                 or type(fact.get("required")) is not bool or not isinstance(fact.get("actor_ids"),list)
                 or any(not isinstance(v,str) or v not in known for v in fact["actor_ids"])):
-            raise ModelOutputError("source record fact invalid")
+            if not isinstance(fact, dict):
+                details = "expected object"
+            else:
+                invalid = []
+                if not isinstance(fact.get("text"), str) or not fact["text"].strip():
+                    invalid.append("text must be nonempty string")
+                if not isinstance(fact.get("kind"), str) or fact["kind"] not in {"spoken","observed","reported_narration","allegation","denial"}:
+                    invalid.append("kind=" + repr(fact.get("kind"))[:100]
+                                   + "; choose exactly one of spoken, observed, reported_narration, allegation, denial")
+                if type(fact.get("required")) is not bool:
+                    invalid.append("required must be boolean")
+                if not isinstance(fact.get("actor_ids"), list) or any(not isinstance(v,str) or v not in known for v in fact.get("actor_ids", [])):
+                    invalid.append("actor_ids must be a list of declared actor IDs: " + ",".join(sorted(known)))
+                details = "; ".join(invalid)
+            raise ModelOutputError(f"source record fact invalid at facts[{index}] (1-based): {details}")
         performers = fact.get("performer_ids", fact["actor_ids"])
         if (not isinstance(performers, list) or any(not isinstance(v, str) or v not in fact["actor_ids"] for v in performers)):
             raise ModelOutputError("source record performer_ids invalid")
         at=fact.get("evidence_time_sec")
         if at is None and fact.get("evidence_time_status") == "unverified":
             continue
-        if type(at) not in (int,float) or not math.isfinite(at) or not 0 <= at <= duration_sec + 1:
+        if not isinstance(at,(int,float)) or isinstance(at,bool) or not math.isfinite(at) or not 0 <= at <= duration_sec + 1:
             raise ModelOutputError("source record fact timestamp invalid")
     closing=data.get("closing_fact_indices")
     if (not isinstance(closing,list) or any(type(v) is not int or not 1 <= v <= len(facts) for v in closing)
             or (data["has_complete_event"] and (not facts or not closing))):
-        raise ModelOutputError("source record closing facts missing or invalid")
+        raise ModelOutputError("source record closing facts missing or invalid: closing_fact_indices="
+                               + repr(closing)[:160] + f"; expected 1-based indices within facts[1..{len(facts)}]"
+                               + (" and at least one actual closing fact" if data["has_complete_event"] else ""))
     uncertain=data.get("critical_uncertainties")
     if not isinstance(uncertain,list) or any(not isinstance(v,str) or not v.strip() for v in uncertain):
         raise ModelOutputError("source record uncertainties missing or invalid")
@@ -134,7 +152,7 @@ def _normalize_evidence_times(data: Any, duration_sec: float) -> None:
         if not isinstance(fact, dict):
             continue
         value = fact.get("evidence_time_sec")
-        valid = type(value) in (int, float) and math.isfinite(value) and 0 <= value <= duration_sec + 1
+        valid = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and 0 <= value <= duration_sec + 1
         if not valid:
             fact["evidence_time_reported"] = value
             fact["evidence_time_sec"] = None

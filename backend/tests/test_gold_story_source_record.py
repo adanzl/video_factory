@@ -653,3 +653,41 @@ def test_formal_single_child_seed_requires_semantic_redistribution_not_odd_even_
     assert len(calls)==2 and "不能冒认他人的私有经历" in calls[1]
     assert caught.value.diagnostics["candidate_seed"][1]["speaker"]=="昭昭"
     assert rows==before
+
+
+@pytest.mark.parametrize("kind", ["spoken|observed", "observed|spoken", ["spoken", "observed"], None])
+def test_invalid_fact_kind_identifies_exact_field_instead_of_untyped_error(kind):
+    data=sample();data["facts"][0]["kind"]=kind
+    with pytest.raises(ModelOutputError,match=r"facts\[1\].*kind=.*choose exactly one"):
+        source.validate(data,10)
+
+
+def test_invalid_closing_indices_identify_actual_fact_range():
+    data=sample();data["closing_fact_indices"]=[999]
+    with pytest.raises(ModelOutputError,match=r"closing_fact_indices=\[999\].*1-based indices within facts"):
+        source.validate(data,10)
+
+
+def test_source_record_retry_carries_bad_field_and_rechecks_same_source_without_coercion(monkeypatch,tmp_path):
+    calls=[];bad=sample();bad["facts"][0]["kind"]="spoken|observed"
+    monkeypatch.setattr(source.source_media,"prepare",lambda d:{"prepared_path":str(tmp_path/"prepared.mp4"),
+        "original_sha256":"a"*64,"prepared_duration_sec":10})
+    def respond(system,user,**kwargs):
+        calls.append((system,user,kwargs))
+        result=copy.deepcopy(bad if len(calls)==1 else sample());result["_source_video_evidence"]={"receipt_path":"receipt.json"}
+        return result
+    monkeypatch.setattr(source.source_media,"chat_json",respond)
+    descriptor={"source_id":"same_original","event_window":None}
+    record=source.get_record(descriptor)
+    assert len(calls)==2 and "facts[1]" in calls[1][1] and "choose exactly one" in calls[1][1]
+    assert calls[0][2]["descriptor"]==calls[1][2]["descriptor"]==descriptor
+    assert record["source"]["facts"]==sample()["facts"]
+    assert bad["facts"][0]["kind"]=="spoken|observed"
+    assert record["record_hash"]==source._content_hash(record)
+
+
+@pytest.mark.parametrize("value", [None,True,float("inf"),float("nan")])
+def test_source_numeric_confidence_is_finite_and_bool_is_not_number(value):
+    data=sample();data["confidence"]=value
+    with pytest.raises(ModelOutputError,match="confidence invalid"):
+        source.validate(data,10)
