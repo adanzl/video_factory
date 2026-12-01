@@ -108,6 +108,55 @@ def _resolve_action_excerpts(context: dict[str, Any], proposal: Any) -> Any:
     return result
 
 
+def _validate_action_identity(context: dict[str, Any], action: dict[str, Any], seen: set[int]) -> tuple[int, int, str, list[str]]:
+    """Program checks only; this never grants independent action/voice approval."""
+    from app.services.gold_story.collect.llm import ModelOutputError
+    units = {unit["seed_id"]: unit for unit in context["action_units"]}
+    facts = {fact["source_fact"]: fact for fact in context["fact_catalog"]}
+    no, fact_id, quote = action.get("seed_id"), action.get("source_fact"), action.get("quote")
+    if (type(no) is not int or no not in units or no in seen or type(fact_id) is not int
+            or fact_id not in units[no]["source_refs"] or facts[fact_id]["kind"] not in {"spoken", "observed"}
+            or not isinstance(quote, str) or len(quote.strip()) < 4 or quote not in facts[fact_id]["text"]
+            ):
+        raise ModelOutputError("mixed source action must use one exact original fact excerpt per seed: "
+                               + json.dumps({"seed_id": no, "source_fact": fact_id, "quote": quote}, ensure_ascii=False))
+    owners = action.get("performer_ids")
+    fact = facts[fact_id]
+    if (not isinstance(owners, list) or not owners or any(not isinstance(owner, str) for owner in owners)
+            or len(owners) != len(set(owners))
+            or any(not isinstance(owner, str) or owner not in fact.get("performer_ids", fact["actor_ids"])
+                   or owner not in context["cast"] for owner in owners)
+            or units[no].get("speaker") not in [context["cast"][owner] for owner in owners]):
+        raise ModelOutputError("mixed source action performer does not match original actor and seed")
+    return no, fact_id, quote, owners
+
+
+def _reviewable_actions(context: dict[str, Any], proposal: Any) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Keep invalid optional excerpts out of evidence without losing valid siblings.
+
+    Rejected units retain their original voice requirements; only the existing
+    full independent review can approve a selected action or remove its voice.
+    """
+    from app.services.gold_story.collect.llm import ModelOutputError
+    raw = proposal.get("actions") if isinstance(proposal, dict) else None
+    if not isinstance(raw, list):
+        raise ModelOutputError("mixed source actions missing actions array")
+    selected: list[dict[str, Any]] = []
+    rejected: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for index, item in enumerate(raw):
+        try:
+            if not isinstance(item, dict):
+                raise ModelOutputError("mixed source action must be object")
+            resolved = _resolve_action_excerpts(context, {"actions": [item]})["actions"][0]
+            _validate_action_identity(context, resolved, seen)
+            selected.append(resolved)
+            seen.add(resolved["seed_id"])
+        except ModelOutputError as exc:
+            rejected.append({"proposal_index": index, "action": item, "error": str(exc)})
+    return {"actions": selected}, rejected
+
+
 def _approved(context: dict[str, Any], proposal: Any, review: Any) -> list[dict[str, Any]]:
     from app.services.gold_story.collect.llm import ModelOutputError
     actions = proposal.get("actions") if isinstance(proposal, dict) else None
@@ -115,7 +164,6 @@ def _approved(context: dict[str, Any], proposal: Any, review: Any) -> list[dict[
     if not isinstance(actions, list) or not isinstance(reviews, list) or len(actions) != len(reviews):
         raise ModelOutputError("mixed source actions missing complete independent review")
     units = {unit["seed_id"]: unit for unit in context["action_units"]}
-    facts = {fact["source_fact"]: fact for fact in context["fact_catalog"]}
     result = []
     seen: set[int] = set()
     excerpts: set[tuple[int, str]] = set()
@@ -130,20 +178,7 @@ def _approved(context: dict[str, Any], proposal: Any, review: Any) -> list[dict[
             raise ModelOutputError("mixed source action independent verdict identity invalid")
         if verdict["pass"] is False:
             continue  # Rejected excerpts remain in the receipt, never in visual evidence.
-        if (type(no) is not int or no not in units or no in seen or type(fact_id) is not int
-                or fact_id not in units[no]["source_refs"] or facts[fact_id]["kind"] not in {"spoken", "observed"}
-                or not isinstance(quote, str) or len(quote.strip()) < 4 or quote not in facts[fact_id]["text"]
-                ):
-            raise ModelOutputError("mixed source action must use one exact original fact excerpt per seed: "
-                                   + json.dumps({"seed_id": no, "source_fact": fact_id, "quote": quote}, ensure_ascii=False))
-        owners = action.get("performer_ids")
-        fact = facts[fact_id]
-        if (not isinstance(owners, list) or not owners or any(not isinstance(owner, str) for owner in owners)
-                or len(owners) != len(set(owners))
-                or any(not isinstance(owner, str) or owner not in fact.get("performer_ids", fact["actor_ids"])
-                       or owner not in context["cast"] for owner in owners)
-                or units[no].get("speaker") not in [context["cast"][owner] for owner in owners]):
-            raise ModelOutputError("mixed source action performer does not match original actor and seed")
+        no, fact_id, quote, owners = _validate_action_identity(context, action, seen)
         seen.add(no)
         if (fact_id, quote) in excerpts:
             # The same joint action can be referenced by two distinct speech
@@ -208,16 +243,14 @@ def ensure_source_action_projection(row: dict[str, Any] | None) -> None:
             return
         proposal = llm._chat_json(EXTRACT_SYSTEM, json.dumps(context, ensure_ascii=False),
                                   model=llm._fact_text_model(), thinking_enabled=False, max_tokens=4096)
-        try:
-            proposal = _resolve_action_excerpts(context, proposal)
-        except llm.ModelOutputError as exc:
+        raw_proposal = proposal
+        proposal, rejected = _reviewable_actions(context, proposal)
+        if rejected:
             import uuid
             source_record._atomic(path.with_name(path.stem + ".rejected-" + uuid.uuid4().hex + ".json"),
-                {"version": VERSION, "input_hash": _hash(context), "proposal": proposal, "error": str(exc)})
-            raise
-        actions = proposal.get("actions") if isinstance(proposal, dict) else None
-        if not isinstance(actions, list):
-            raise llm.ModelOutputError("mixed source actions missing actions array")
+                {"version": VERSION, "input_hash": _hash(context), "proposal": raw_proposal,
+                 "rejected_actions": rejected, "error": "invalid optional excerpts excluded; original voice preserved"})
+        actions = proposal["actions"]
         review = {"reviews": []}
         if actions:
             request = {**context, "actions": [{key: value for key, value in action.items() if key not in {"reason", "voice_required"}}
@@ -231,6 +264,7 @@ def ensure_source_action_projection(row: dict[str, Any] | None) -> None:
             source_record._atomic(path.with_name(path.stem + ".rejected-" + uuid.uuid4().hex + ".json"),
                 {"version": VERSION, "input_hash": _hash(context), "proposal": proposal, "review": review, "error": str(exc)})
             raise
-        data = {"version": VERSION, "input_hash": _hash(context), "proposal": proposal, "review": review}
+        data = {"version": VERSION, "input_hash": _hash(context), "proposal": proposal, "review": review,
+                "rejected_actions": rejected}
         data["evidence_hash"] = _hash({key: data[key] for key in ("proposal", "review")})
         source_record._atomic(path, data)

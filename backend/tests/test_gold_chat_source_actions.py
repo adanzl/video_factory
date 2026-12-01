@@ -208,3 +208,41 @@ def test_same_joint_action_referenced_by_distinct_speech_units_is_rendered_once(
     result=actions._approved(context,p,r)
     assert len(result)==1 and result[0]["seed_id"]==1
     assert result[0]["source_actor_ids"]==["S1","S2"] and not result[0].get("pure_action")
+
+
+@pytest.mark.parametrize("invalid", ["actor", "spans", "quote", "empty_performer"])
+def test_invalid_optional_excerpt_does_not_abort_valid_sibling_or_gain_voice_credit(monkeypatch, tmp_path, invalid):
+    row,p,r=fixture_data(monkeypatch,tmp_path);before=copy.deepcopy(row)
+    good=copy.deepcopy(p["actions"][0]);good["voice_required"]=False
+    bad=copy.deepcopy(good);bad["seed_id"]=1
+    if invalid=="actor":bad["performer_ids"]=["S2"]
+    elif invalid=="spans":bad.pop("quote");bad["span_ids"]=[1,3]
+    elif invalid=="quote":bad["quote"]="源中没有的动作"
+    else:bad["performer_ids"]=[]
+    verdict=copy.deepcopy(r);verdict["reviews"][0]["voice_required"]=False
+    calls=[]
+    def respond(system,user,**kwargs):
+        request=json.loads(user);calls.append(request)
+        if len(calls)==1:return {"actions":[bad,good]}
+        assert request["actions"]==[{k:v for k,v in good.items() if k not in {"reason","voice_required"}}]
+        return verdict
+    monkeypatch.setattr(llm,"_chat_json",respond)
+    actions.ensure_source_action_projection(row)
+    approved=actions.cached_source_action_projection(row)
+    assert len(approved)==1 and approved[0]["seed_id"]==2 and approved[0]["pure_action"] is True
+    assert row==before and len(calls)==2
+    context=actions._context(row);data=json.loads(actions._path(context).read_text())
+    assert len(data["rejected_actions"])==1 and data["rejected_actions"][0]["action"]==bad
+    assert list(tmp_path.rglob("*.rejected-*.json"))
+
+
+def test_all_invalid_optional_actions_keep_voice_and_skip_unnecessary_review(monkeypatch,tmp_path):
+    row,p,r=fixture_data(monkeypatch,tmp_path);p["actions"][0]["performer_ids"]=["S1"]
+    calls=[]
+    def respond(*a,**k):calls.append(1);assert len(calls)==1;return p
+    monkeypatch.setattr(llm,"_chat_json",respond)
+    actions.ensure_source_action_projection(row)
+    assert actions.cached_source_action_projection(row)==[]
+    data=json.loads(actions._path(actions._context(row)).read_text())
+    assert data["proposal"]=={"actions":[]} and data["review"]=={"reviews":[]}
+    assert data["rejected_actions"] and row["payload"]["dialogue_seed"][1]["material_kind"]=="action"
