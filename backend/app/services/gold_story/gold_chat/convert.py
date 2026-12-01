@@ -2420,6 +2420,8 @@ def review_gold_chat_candidate(
         cancel_deadline = start_llm_deadline_timer()
         candidate, _, _ = remap_chat_kinship_metadata(candidate, theme=str(row.get("title") or sid))
         candidate["story_type"] = str(row.get("structure_type") or candidate.get("story_type") or "")
+        from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
+        candidate = prepare_source_structure_review(candidate, row)
         validate_gold_chat_story_for_row(candidate, row)
         candidate = _attach_gold_chat_structure_score(candidate, row)
         _gate_gold_chat_structure_score(candidate)

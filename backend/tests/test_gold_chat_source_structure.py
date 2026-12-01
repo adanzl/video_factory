@@ -120,3 +120,30 @@ def test_bound_semantic_progression_is_not_overruled_by_numeric_spelling(monkeyp
         elif mode=='negative_review':changed['gold_source_structure_review']['progression_complete']=False
         else:changed['gold_source_structure_review']['progression_evidence'][0]['quote']='未说过的内容'
         assert collect_opening_causality_issues(changed,beats)
+
+
+
+def test_candidate_review_prepares_bound_semantic_evidence_before_first_validation(monkeypatch):
+    from app.services.gold_story.gold_chat import convert,status,import_story
+    record,chat,result=fixture_data()
+    chat['gold_source_line_plan']=[{'line':i} for i in range(1,4)]
+    original=copy.deepcopy(chat)
+    row={'id':1,'source_id':'BV_existing_candidate','structure_type':'H','title':'来源稿',
+         'payload':{'source_fact_record':record,'audit':{'pass':True}}}
+    calls=[]
+    monkeypatch.setattr(status,'gold_chat_recovery',lambda r:{'revision':'same','candidate':original})
+    monkeypatch.setattr(status,'record_gold_chat_failure',lambda *a,**k:None)
+    monkeypatch.setattr(convert.repo_gold_story,'get_story',lambda gid:row)
+    monkeypatch.setattr(llm,'_fact_text_model',lambda:'deepseek-test')
+    def review(*a,**k):calls.append('semantic_structure');return copy.deepcopy(result)
+    monkeypatch.setattr(llm,'_chat_json',review)
+    def validate(candidate,actual_row):
+        calls.append('first_validation')
+        assert source_structure_evidence(candidate)
+        assert candidate['dialogue']==original['dialogue']
+        raise ValueError('verified_first_validation')
+    monkeypatch.setattr(import_story,'validate_gold_chat_story_for_row',validate)
+    with pytest.raises(ValueError,match='verified_first_validation'):
+        convert.review_gold_chat_candidate(row,'same')
+    assert calls==['semantic_structure','first_validation']
+    assert chat==original
