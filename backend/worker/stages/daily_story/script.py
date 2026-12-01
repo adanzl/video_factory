@@ -117,6 +117,10 @@ class DailyScriptStage(StageExecutor):
         total_chars = sum((len(d.get('line', '')) for d in story_content.get('dialogue') or []))
         from app.services.llm.llm_deepseek import _VISUAL_STYLE_BY_CONTENT_STYLE
         script = {'title': title, 'narration': narration, 'word_count': len(narration), 'segments': segments, 'total_duration_seconds': sum((s['duration_sec'] for s in segments)), 'daily_story_id': daily_story_id, 'daily_story_theme': story.get('theme', ''), 'setting': str(story_content.get('setting') or '').strip(), 'total_chars': total_chars, 'visual_style': _VISUAL_STYLE_BY_CONTENT_STYLE['daily_story'], 'content_style': 'daily_story'}
+        # 已审核原片的动作是画面依据，不混入 narration 或 TTS。
+        if story_content.get('gold_source_grounded') is True and story_content.get('source_raw'):
+            script['source_raw'] = str(story_content['source_raw'])
+            script['source_role_mapping'] = str(story_content.get('source_role_mapping') or '')
         closeup_count = sum(1 for s in segments if s.get('shot_type') == '特写')
         _persist_daily_script(
             job_id,

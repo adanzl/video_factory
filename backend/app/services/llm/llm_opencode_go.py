@@ -20,20 +20,43 @@ _opencode_client_cls: type | None = None
 
 
 def _post_with_connect_retry(url: str, **kwargs: Any):
-    """Retry only transport connection failures within the caller's existing deadline."""
+    """Retry connection failures and provider rate limits within the original deadline."""
     import requests
+    from app.services.llm.llm_mgr import LLMTimeBudgetExceeded, LLMDeadlineExpired
+
+    retry_reason = None
     for attempt in range(1, 4):
         options = {**kwargs, "timeout": llm_request_timeout()}
         try:
-            return llm_http_post(url, attempt=attempt,
-                retry_reason="connection_retry" if attempt > 1 else None, **options)
+            response = llm_http_post(url, attempt=attempt, retry_reason=retry_reason, **options)
         except (requests.ConnectTimeout, requests.ConnectionError) as exc:
             if attempt == 3:
                 raise
             delay = 2 * attempt
             remaining_llm_time(reserve=delay + 1)
             logger.warning("OpenCode Go connection failed; retry=%s/3 error_type=%s", attempt + 1, type(exc).__name__)
-            time.sleep(delay)
+            retry_reason = "connection_retry"
+        else:
+            if getattr(response, "status_code", None) != 429 or attempt == 3:
+                return response
+            # Honor the real provider cooldown; do not restart the complete draft for one 429.
+            raw_delay = response.headers.get("Retry-After")
+            try:
+                delay = max(0.0, float(raw_delay)) if raw_delay is not None else 15.0 * attempt
+            except (ValueError, TypeError):
+                from email.utils import parsedate_to_datetime
+                from datetime import datetime, timezone
+                try:
+                    delay = max(0.0, (parsedate_to_datetime(str(raw_delay)) - datetime.now(timezone.utc)).total_seconds())
+                except (ValueError, TypeError, OverflowError):
+                    delay = 15.0 * attempt
+            try:
+                remaining_llm_time(reserve=delay + 1)
+            except (LLMTimeBudgetExceeded, LLMDeadlineExpired):
+                return response  # Preserve 429 so the batch can resume after cooldown.
+            logger.warning("OpenCode Go rate limited; retry=%s/3 wait=%.1fs", attempt + 1, delay)
+            retry_reason = "rate_limit_retry"
+        time.sleep(delay)
     raise AssertionError("unreachable connection retry")
 
 

@@ -2545,3 +2545,48 @@ def test_narrative_word_emergence_is_not_spoken_question(text, narration):
 def test_asking_about_silence_is_spoken_question_not_narration(text, expected):
     from app.services.gold_story.scene import looks_like_narration_line
     assert looks_like_narration_line(text) is expected
+
+
+@pytest.mark.parametrize("line", [
+    "妈妈你别不说话，理理我好不好？",
+    "哼！妈妈你怎么一直不说话，我喊你也不理我。",
+    "妈妈，你为什么还不说话呀？",
+    "妈妈你不说话，我也不想理你。",
+    "姐姐，我也没被妈妈亲，我们俩一样。",
+    "我没有被昭昭推倒，你看错啦。",
+])
+def test_spoken_request_or_negative_experience_preserves_original_seed(line):
+    from app.services.gold_story.scene import sanitize_dialogue_seed_speech, looks_like_narration_line
+    rows=[{"speaker":"昭昭","intent":line}]
+    assert not looks_like_narration_line(line)
+    assert sanitize_dialogue_seed_speech(rows)==rows
+
+
+@pytest.mark.parametrize("line", [
+    "妈妈你别不说话，拎起书包就走。",
+    "妈妈你怎么一直不说话，转身回房间。",
+    "我也没被妈妈亲，摇摇头又叹气。",
+    "挣扎着还手，被灿灿按在地上。",
+])
+def test_spoken_state_does_not_hide_a_separate_stage_action(line):
+    from app.services.gold_story.scene import looks_like_narration_line
+    assert looks_like_narration_line(line)
+
+
+@pytest.mark.parametrize("story_type", ["H", "K", "N"])
+def test_source_seed_keeps_observed_action_instead_of_creative_speech_template(story_type):
+    from app.services.gold_story.gold_chat.expand import _prepare_expansion_seed
+    seed=[{"speaker":"昭昭","intent":"蹲下给黑色皮鞋鞋底涂抹胶水"},
+          {"speaker":"妈妈","intent":"看孩子可怜兮兮，也跟他道歉，两人和好"}]
+    before=__import__("copy").deepcopy(seed)
+    prepared=_prepare_expansion_seed(seed,source_grounded=True,structure_type=story_type,k_close_mode="K-A")
+    assert prepared==before and seed==before
+    prepared[0]["intent"]="later mutation"
+    assert seed==before
+
+
+def test_free_seed_retains_existing_spoken_template_cleanup():
+    from app.services.gold_story.gold_chat.expand import _prepare_expansion_seed
+    from app.services.gold_story.scene import looks_like_narration_line
+    prepared=_prepare_expansion_seed([{"speaker":"昭昭","intent":"抽抽搭搭抹眼泪，瞪灿灿一眼不说话。"}],source_grounded=False,structure_type="N",k_close_mode="")
+    assert not looks_like_narration_line(prepared[0]["intent"])

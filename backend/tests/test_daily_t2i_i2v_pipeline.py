@@ -2117,3 +2117,27 @@ def test_parent_suffixed_layout_preserved(parent):
     motion=_inject_mouth_motion(head+f'{parent}说话，同时微微点头。镜头固定。',seg,[('慢点',2.0)])
     assert _extract_speak_windows(_stabilize_motion_prompt(motion,speakers=['灿灿',parent,'昭昭']))==[(0,2,'中间'+parent)]
     assert f'此时左侧女孩嘴巴闭合不动、右侧男孩嘴巴闭合不动' in motion
+
+
+@pytest.mark.parametrize("grounded", [True,False])
+def test_source_actions_reach_visual_generation_without_becoming_tts(app_ctx,monkeypatch,grounded):
+    from types import SimpleNamespace
+    from app.repositories import repo_daily_story,repo_job
+    from app.services.script import image_prompt
+    from worker.stages.daily_story.script import DailyScriptStage,llm_mgr
+    line="姐姐你别追着我跑啦。";source="昭昭给姐姐鞋底抹胶，姐姐发现后追着昭昭跑。"
+    content={"scene_title":"鞋底胶水","setting":"客厅","gold_source_grounded":grounded,"source_raw":source,
+             "source_role_mapping":"昭昭抹胶，灿灿追赶","dialogue":[{"speaker":"昭昭","line":line}],"quality":{}}
+    did=repo_daily_story.insert_story(theme="鞋底胶水",story=content,status="active")
+    job=repo_job.create_job("鞋底胶水",info={"daily_story_id":did});seen=[]
+    monkeypatch.setattr(llm_mgr,"generate_daily_script",lambda *a,**k:{"scenes":[{"dialogue":[{"speaker":"昭昭","text":line}]}]})
+    def visual(script,**kwargs):
+        seen.append(dict(script));script["segments"][0]["visual_brief"]="昭昭在客厅躲开姐姐。"
+    monkeypatch.setattr(llm_mgr,"fill_visual_briefs",visual)
+    monkeypatch.setattr(llm_mgr,"fill_image_prompts_with_retries",lambda script,**k:script["segments"][0].update(image_prompt="客厅里的姐弟"))
+    monkeypatch.setattr(image_prompt,"wrap_image_prompts",lambda *a,**k:None)
+    DailyScriptStage().run(SimpleNamespace(fill_missing=False,job=job,script_speech_chars_per_sec=4,script_skip_title_optimize=True))
+    final=repo_job.get_job(job["id"])["script_json"]
+    assert final["narration"]==line and seen[0]["narration"]==line
+    assert (seen[0].get("source_raw")==source) is grounded
+    assert (final.get("source_raw")==source) is grounded

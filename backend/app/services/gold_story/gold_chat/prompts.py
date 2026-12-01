@@ -2100,12 +2100,12 @@ pass 只有在来源支持且当前全文里的上下句仍自然成立时为tru
 """
 
 SOURCE_BATCH_SYSTEM = DAILY_STORY_RELATION_RULE + "\n" + """你是对白编剧，任务是润色扩写简略素材，写成自然家庭对白，只输出JSON。
-序号、说话人、内容单元归属与顺序不可改变。content行润色素材，完整表达事实；reaction行已是上一阶段生成的直接台词，只校正代词、口语和长度，保留意思及一二人称，不重新生成接话意图。
+序号、说话人、内容单元归属与顺序不可改变。content行润色素材，完整表达原文事实；reaction行是上一阶段生成的接话草稿，不是原文证据。接话无源、指代错误或答非所问时，允许改正意图，保留说话人、序号与顺序。
 content行表达自己被分配的素材；reaction行仅对已出事件表态或追问，不能代说后续答案、补新事实、空转或重复。原文中尚未在前面台词交代的细节，也不能被reaction提前说出。
 昭昭7岁、灿灿10岁，接话要像孩子当面对家人说话，不用成人评论员口吻分析论证、话术或台词作用。旁观者不能替被问的人回答，只能说听完后的当场感受。
 旁观陈述不必推进争执或被下一句回答，但不能只复述加“害怕/紧张”；优先点出两条已说内容之间的具体反差，同篇各次接话作用不能雷同。不能拿后面才说的事来评价前面。
 先核对上句“你”指谁：问另一个人的话不能认作“让我/叫我”，也不能替对方承认、否认或自述动作；原文角色对应按角色映射理解。
-回忆/引用过去的对话要让人称明确；人物是在聊天，不是在念舞台动作。每句完整，前后问答自然，不能为了凑字添前情。
+回忆/引用过去的对话要让人称明确；人物是在聊天，不是在念舞台动作。来源动作可以通过原有结果、在场人的当场反应自然表达，不要求逐词朗读姿态和操作步骤；仍须交代关键事实，不能把未发生变成已发生、把否定变肯定或交换行动者。每句完整，前后问答自然，不能为了凑字添前情。
 回忆里的第一/二人称反问须明确引用对象，例如“我问他……”，不能把原对话的受话人换成当前聊天的人。
 每句含标点8–24字，reaction不单独扩写凑字。不能把“你/我”的当面接话改写为“妈妈说/姐姐问”的第三人称解说。全文仍须达标，content可补清省略的说话对象与回忆指代，不能用重复或新前情凑字。
 仅无来源约束的自由创作N类须自然具备设问、追问、孩子自洽、末段大人服了或接不住。已有真实来源时以原文实际问答、笑点与收束为准，不为类型标签新增因果或语塞结尾。若表达契约为rhetorical，自洽通过来源反问成立，追问保留原有问答形态，不硬塞为什么/因为/所以；没有此契约时使用显式追问与因果表达。
@@ -2113,18 +2113,44 @@ content行表达自己被分配的素材；reaction行仅对已出事件表态�
 只输出 {"lines":[{"i":1,"line":"台词"}]}，不输出角色名或解释。
 """
 
+def _source_growth_targets(slots: list[dict], filled: dict[int, str], failures: list[tuple[int, str, str]]) -> dict[int, int]:
+    """Give an existing short draft concrete line budgets without inventing extra reactions."""
+    import re
+    floors = [int(match.group(1)) for _, _, reason in failures
+              if (match := re.search(r"正文总字数须≥(\d+)", reason))]
+    if not floors:
+        return {}
+    lengths = {i: len(filled.get(i, "")) for i in range(1, len(slots) + 1)}
+    remaining = max(0, max(floors) + 6 - sum(lengths.values()))
+    targets = dict(lengths)
+    content = [i for i, slot in enumerate(slots, 1)
+               if not slot.get("is_filler") and slot.get("role") != "reaction"]
+    reactions = [i for i in lengths if i not in content]
+    for group in (content, reactions):
+        while remaining:
+            available = [i for i in group if targets[i] < CHAT_MAX_LINE_CHARS - 2]
+            if not available:
+                break
+            i = min(available, key=lambda no: (targets[no], no))
+            targets[i] += 1
+            remaining -= 1
+    return {i: size for i, size in targets.items() if size > lengths[i]}
+
+
 def format_source_revision_user(
     *, scene_contract: dict, slots: list[dict], filled: dict[int, str],
     failures: list[tuple[int, str, str]], source_text: str,
 ) -> str:
     """只交付失败行的编辑任务；完整候选只提供上下文，不重复整表填词。"""
     global_repair = any(i == 0 for i, _, _ in failures)
+    growth_targets = _source_growth_targets(slots, filled, failures)
     reasons: dict[int, str] = {}
     for i, _, why in failures:
         reasons[i] = "；".join(x for x in (reasons.get(i), why) if x)
     targets = [
         {"i": i, "speaker": slot["speaker"], "source_meaning": slot.get("intent"),
          "current_line": filled.get(i, ""), "current_chars": len(filled.get(i, "")),
+         "suggested_chars": growth_targets.get(i),
          "min_chars": 8 if slot.get("source_plan") else 14 if slot.get("is_filler") else 8, "max_chars": CHAT_MAX_LINE_CHARS,
          "over_limit_chars": max(0, len(filled.get(i, "")) - CHAT_MAX_LINE_CHARS),
          "compression_target": CHAT_MAX_LINE_CHARS - 2 if len(filled.get(i, "")) > CHAT_MAX_LINE_CHARS else None,
@@ -2147,7 +2173,9 @@ def format_source_revision_user(
         "字数超限时压缩冗余措辞，保留事实、因果和指代，不硬截句、不增删槽位或改说话人/顺序。"
         "超长句按compression_target留出余量，所有必现语义与词组仍须保留。"
         "只编辑editable=true的句子；反应不得抢先说后面content的事件或问题，重复时优先改抢话的反应。"
-        "不要照抄原句，不添加事实，不重复填词。每句最多24字，按must_fix给出的目标完成。\n"
+        "不要照抄原句，不添加事实，不重复填词。每句最多24字，按must_fix给出的目标完成。"
+        "suggested_chars给出补足全文的逐句建议，优先补清原有对象与指代；未分配增量的反应句保持简洁。"
+        "建议字数不允许新增事件、凭空解释或灌空话。\n"
         f"【全文字数】当前{total_chars}字，上限{DAILY_STORY_BODY_CHARS_MAX}字（含标点）；"
         "修后合并原样保留的句子仍须满足上限。\n"
         f"【需要改写】{json.dumps(targets, ensure_ascii=False)}\n"

@@ -249,7 +249,7 @@ def test_explicit_source_mapping_supports_multi_role_turns_without_rewriting(mon
     reactions = ["听完刚才的话再确认那个问题", "对已经说出的理由提出具体疑问", "用前一句提到的东西来作比较", "接着刚说到的结果问个明白"]
     def chat(system, user, **_kwargs):
         calls.append((system, user))
-        if len(calls) == 1:
+        if "一条 seed 是不可拆分的素材单元" in system:
             if corruption == "invalid_json":
                 raise ValueError("invalid JSON")
             assert "角色顺序快路失败诊断" in user
@@ -261,7 +261,7 @@ def test_explicit_source_mapping_supports_multi_role_turns_without_rewriting(mon
         with pytest.raises(GoldChatContractError) as caught:
             gex._build_source_line_plan(scene_contract=contract, beat_chain=beats, seed=seed,
                                         story_raw="完整源故事", temperature=0.4)
-        assert len(calls) == 1, "结构错误不应继续请求接话填词"
+        assert len(calls) == (2 if corruption in {"missing","rewrite","duplicate","reverse","out_of_range"} else 1), "只允许修正一次索引协议，结构错误不得继续填词"
         if corruption == "empty":
             assert "模型判断" in str(caught.value)
         elif corruption == "synthetic":
@@ -6966,3 +6966,88 @@ def test_material_collection_contract_is_rebuilt_before_formal_dialogue(monkeypa
     with pytest.raises(llm.ModelOutputError,match="formal rebuild required"):
         gc._rebuild_h3a_h3b_on_convert(row)
     assert len(called)==1
+
+
+@pytest.mark.parametrize("overlap", [False,True])
+def test_source_g_pivot_and_close_can_use_distinct_clauses_in_one_reply(overlap):
+    from app.services.daily_story.story_types.g.validate import source_g_audit_error
+    story=_source_g_structure_fixture()
+    line="我也跟你道歉，咱们已经和好啦。"
+    story["dialogue"][-1]["line"]=line
+    story["source_raw"]+=line
+    items=story["gold_g_source_structure"]["items"]
+    items[1].update(line=5,quote="我也跟你道歉",source_quote="我也跟你道歉")
+    items[2].update(line=5,quote="我也跟你道歉" if overlap else "咱们已经和好啦",source_quote="咱们已经和好啦")
+    assert bool(source_g_audit_error(story,items)) is overlap
+
+
+def test_source_g_can_end_with_other_person_responding_to_same_helpers_change():
+    from app.services.daily_story.story_types.g.validate import source_g_audit_error
+    story=_source_g_structure_fixture()
+    close="姐姐肯帮我啦，我跟你一起拼。"
+    story["dialogue"].append({"speaker":"昭昭","line":close});story["source_raw"]+=close
+    story["gold_g_source_structure"]["items"][2].update(line=6,quote=close,source_quote=close)
+    assert source_g_audit_error(story,story["gold_g_source_structure"]["items"])==""
+
+
+def test_short_source_revision_assigns_concrete_growth_to_content_before_reactions():
+    from app.services.gold_story.gold_chat.prompts import _source_growth_targets
+    slots=[{"speaker":"昭昭" if i%2==0 else "灿灿","is_filler":i%3==2} for i in range(12)]
+    filled={i:"这件事情原片已经交代清楚啦。" for i in range(1,13)}
+    before=dict(filled)
+    goals=_source_growth_targets(slots,filled,[(0,"全文","正文总字数须≥216，当前180")])
+    assert filled==before
+    assert sum(goals.get(i,len(filled[i])) for i in filled)==222
+    assert all(len(filled[i])<size<=22 for i,size in goals.items())
+    assert all(not slots[i-1]["is_filler"] for i in goals)
+
+
+def test_source_revision_does_not_expand_when_only_compression_is_requested():
+    from app.services.gold_story.gold_chat.prompts import _source_growth_targets
+    assert _source_growth_targets([{}],{1:"已经很长的原句"},[(1,"原句","须最多24字")])=={}
+
+
+def test_source_mapping_repairs_order_once_without_rebuilding_source_or_cast(monkeypatch):
+    from copy import deepcopy
+    contract,seed,_=_source_plan_fixture();seed.insert(4,{"speaker":"灿灿","intent":"同一事件中的独立追问内容"})
+    original=deepcopy(seed);ids=[1,2,3,4,4,4,5,6,6,7];calls=[];mapping_calls=[]
+    def chat(system,user,**kwargs):
+        calls.append(system)
+        if "一条 seed 是不可拆分的素材单元" in system:
+            mapping_calls.append(user);mapping=list(ids)
+            if len(mapping_calls)==1:mapping[2]=1
+            return {"assignments":[{"seed_id":i,"beat":no} for i,no in enumerate(mapping,1)]}
+        skeleton=gex._source_plan_skeleton(contract,contract["beat_chain"],seed,source_beats=ids)
+        reactions=iter(["听完刚才的话再确认那个问题","对已经说出的理由提出具体疑问","用前一句提到的东西来作比较","接着刚说到的结果问个明白"])
+        return {"lines":[{"i":i,"line":next(reactions)} for i,row in enumerate(skeleton,1) if row["role"]=="reaction"]}
+    monkeypatch.setattr(gex,"_chat_json",chat)
+    plan=gex._build_source_line_plan(scene_contract=contract,beat_chain=contract["beat_chain"],seed=seed,story_raw="完整源故事",temperature=.4)
+    assert len(mapping_calls)==2 and "上一版索引协议错误" in mapping_calls[1]
+    assert seed==original and [r["intent"] for r in plan if r["role"]=="content"]==[r["intent"] for r in seed]
+
+
+def test_source_targeted_edit_retries_unchanged_long_line_with_explicit_budget(monkeypatch):
+    from copy import deepcopy
+    original="你嘴上说爱我陪我，却天天想骗我零花钱，你是我亲爹吗？"
+    story={"dialogue":[{"speaker":"昭昭","line":original},{"speaker":"灿灿","line":"你先听爸爸怎么回答吧。"}],
+           "gold_source_line_plan":[{"line":1,"role":"content","intent":original},{"line":2,"role":"reaction","intent":"听回答"}],
+           "source_raw":"原片父亲说爱孩子却想骗走孩子的零花钱，孩子质问亲爹。","quality":{"semantic_pass":True}}
+    before=deepcopy(story);calls=[]
+    def chat(system,user,**kwargs):
+        data=json.loads(user);calls.append(data)
+        return {"fixes":[{"no":1,"line":original if len(calls)==1 else "你说爱我却天天骗我零花钱，是亲爹吗？"}]}
+    monkeypatch.setattr(gex,"_chat_json",chat)
+    fixed=gex._fix_chat_with_llm(story,"单句过长",banned_literals=[])
+    assert len(calls)==2 and calls[0]["shape_targets"][0]["compression_target"]==22
+    assert "未改变任何正文" in calls[1]["errors"] and "quality" not in calls[0]["story"]
+    assert fixed["dialogue"][1]==before["dialogue"][1] and story==before
+    assert len(fixed["dialogue"][0]["line"])<=24
+
+
+def test_source_targeted_edit_never_returns_unchanged_draft_as_repaired(monkeypatch):
+    story={"dialogue":[{"speaker":"昭昭","line":"妈妈你能不能先听我说呀。"}],"gold_source_line_plan":[{"line":1,"role":"content"}]}
+    calls=[]
+    def chat(*args,**kwargs):calls.append(1);return {"fixes":[{"no":1,"line":story["dialogue"][0]["line"]}]}
+    monkeypatch.setattr(gex,"_chat_json",chat)
+    with pytest.raises(ValueError,match="修稿未生效"):gex._fix_chat_with_llm(story,"主语错位",banned_literals=[])
+    assert len(calls)==2

@@ -511,3 +511,14 @@ def test_collect_prompts_includes_followup_steps_when_script_ready():
     prompts = collect_prompts(job, "测试标题", script=script)
     steps = [item["step"] for item in prompts]
     assert steps == ["narration", "visual_brief", "image_prompts", "title_optimize"]
+
+
+def test_daily_visual_prompt_uses_source_actions_as_context_not_spoken_narration():
+    source="昭昭先在姐姐鞋底抹胶，姐姐发现后追着他跑。"
+    script={"source_raw":source,"source_role_mapping":"昭昭抹胶，灿灿追赶","setting":"客厅","narration":"姐姐你别追我啦。",
+            "segments":[{"segment_index":1,"text":"姐姐你别追我啦。","dialogue":[{"speaker":"昭昭","text":"姐姐你别追我啦。"}]}]}
+    prompt=build_visual_brief_prompts(script,content_style="daily_story")
+    assert source in prompt["user"] and source not in prompt["system"]
+    assert "不要求角色先朗读动作" in prompt["user"]
+    assert "不能将行动者" in prompt["user"] and "禁止提前画后续事件" in prompt["user"]
+    assert script["narration"]=="姐姐你别追我啦。"

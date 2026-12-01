@@ -174,9 +174,11 @@ def append_g_body_errors(story: dict, errors: list[str]) -> None:
 G_SOURCE_ASPECTS = ('resistance', 'pivot', 'closing')
 G_SOURCE_AUDIT_RULES = (
     '独立审核G嘴硬心软结构，不以既有分数或前序审核作证据。'
-    '按resistance/pivot/closing三项核验：先数落或拒绝；同一人随后改变姿态愿意帮助；'
+    '按resistance/pivot/closing三项核验：先数落或拒绝；同一人随后改变姿态，主动示好、道歉和好或愿意帮助；'
     '末段以具体示好或明确承诺收束。转折可由询问如何帮助表现，最终承诺才完成暖收。'
-    '每项须有原文及当前成稿连续引文和语义支持，三项用不同句，按行号严格递增，closing在末三句。'
+    '每项须有原文及当前成稿连续引文和语义支持；resistance早于pivot，closing不早于pivot且在末三句。'
+    '同一句可先表明态度转变再表达具体和好结果，但pivot和closing必须引用互不重叠、顺序正确的不同分句，不能重复计算同一承诺。'
+    '拒绝与态度转变须为同一人；收束可以是对方有来源支持的回应，不能把对方屈服算作数落者心软。'
     '冷嘲贯穿、交易要挟、被迫屈服、没有前后态度反差、仅口头停止争吵均不算，pass=false。'
     '原文仅承诺时不能说已执行；不要求惊讶、护短或特定词汇。'
     '三项须分别说明语义依据，不能把同一句同一承诺重复算成转折和收束。'
@@ -205,20 +207,26 @@ def source_g_audit_error(story: dict, items: object) -> str:
             return 'G来源结构审核项须为对象'
         no = item.get('line')
         if (item.get('aspect') != aspect or type(no) is not int
-                or not previous < no <= len(rows) or type(item.get('pass')) is not bool):
-            return 'G来源结构审核须给出顺序递增的不同合法行号和布尔判定'
+                or not 1 <= no <= len(rows) or no < previous
+                or (no == previous and aspect != 'closing') or type(item.get('pass')) is not bool):
+            return 'G来源结构审核须给出合法有序行号和布尔判定，拒绝须早于转折'
         if aspect == 'closing' and no < len(rows) - 2:
             return 'G暖收须发生在末三句'
         quote, source_quote = str(item.get('quote') or ''), str(item.get('source_quote') or '')
         if len(quote) < 2 or quote not in str(rows[no - 1].get('line') or ''):
             return f'G来源结构审核{aspect}引文不在第{no}句'
+        if aspect == 'closing' and no == previous:
+            pivot_quote = str(items[1].get('quote') or '')
+            text = str(rows[no - 1].get('line') or '')
+            if not pivot_quote or text.find(quote) < text.find(pivot_quote) + len(pivot_quote):
+                return 'G同句转折与暖收须引用前后不同且不重叠的分句'
         if len(source_quote) < 4 or source_quote not in source:
             return f'G来源结构审核{aspect}的source_quote={source_quote!r}不在原文中；须逐字复制source_raw，不得用成稿台词或改写称谓'
         if not str(item.get('reason') or '').strip():
             return 'G来源结构审核缺少语义依据'
         previous = no
     if all(item['pass'] for item in items):
-        speakers = [rows[item['line'] - 1].get('speaker') for item in items]
+        speakers = [rows[item['line'] - 1].get('speaker') for item in items[:2]]
         if not speakers[0] or len(set(speakers)) != 1:
             return 'G拒绝到示好必须由同一个人完成，不能将对方屈服算成心软'
     return ''

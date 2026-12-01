@@ -581,34 +581,60 @@ def _fix_chat_with_llm(
 ) -> dict[str, Any]:
     if story.get("gold_source_line_plan"):
         original = story.get("dialogue") or []
-        draft = _chat_json(
-            "你是来源对话稿的定点修稿编辑。只改错误涉及的台词；不增删、移动行或更换说话人，"
-            "不改变来源事实、问答方向和收束。不补新经历或动作；保留未涉及的台词。"
-            "每句8–24字，须是完整的当场对白，不含括号旁白。"
-            '仅输出JSON：{"fixes":[{"no":从1开始的行号,"line":"修改后的台词"}]}。',
-            json.dumps({"errors": errors, "story": story, "scene_contract": scene_contract,
-                        "banned_literals": banned_literals, "mom_lines_max": mom_lines_max},
-                       ensure_ascii=False),
-            temperature=0.55, model=_source_plan_model(), json_mode=False, max_tokens=4096,
+        prompt_story = {k: v for k, v in story.items() if k != "quality"}
+        shape_targets = [{"no": i, "current_chars": len(str(row.get("line") or "")),
+                          "compression_target": 22}
+                         for i, row in enumerate(original, 1) if len(str(row.get("line") or "")) > 24]
+        from app.services.gold_story.gold_chat.prompts import _source_growth_targets
+        plan_rows = story.get("gold_source_line_plan") or []
+        if len(plan_rows) != len(original):
+            raise ValueError("来源计划与正文行数不一致，须重建来源计划后再修稿")
+        growth = _source_growth_targets(
+            [{**slot, "is_filler": slot.get("role") == "reaction"} for slot in plan_rows],
+            {i: str(row.get("line") or "") for i, row in enumerate(original, 1)},
+            [(0, "全文", errors)],
         )
-        fixes = draft.get("fixes")
-        if not isinstance(fixes, list) or not fixes:
-            raise ValueError("来源分句修稿须返回非空 fixes")
-        result = copy.deepcopy(story)
-        seen: set[int] = set()
-        for fix in fixes:
-            if not isinstance(fix, dict) or set(fix) != {"no", "line"}:
-                raise ValueError("来源分句修稿只允许 no/line 字段")
-            no, line = fix["no"], fix["line"]
-            if (type(no) is not int or not 1 <= no <= len(original) or no in seen
-                    or not isinstance(line, str) or not line.strip()):
-                raise ValueError("来源分句修稿行号无效、重复或台词为空")
-            seen.add(no)
-            result["dialogue"][no - 1]["line"] = line.strip()
-            for slot in result["gold_source_line_plan"]:
-                if slot.get("line") == no and slot.get("role") == "reaction":
-                    slot["intent"] = line.strip()
-        return result
+        shape_targets.extend({"no": no, "current_chars": len(str(original[no - 1].get("line") or "")),
+                              "suggested_chars": size} for no, size in growth.items())
+        feedback = ""
+        for revision_attempt in range(2):
+            draft = _chat_json(
+                "你是来源对话稿的定点修稿编辑。只改错误涉及的台词；不增删、移动行或更换说话人，"
+                "不改变来源事实、问答方向和收束。不补新经历或动作；保留未涉及的台词。"
+                "每句8–24字，须是完整的当场对白，不含括号旁白。超长句按compression_target压缩留余量，"
+                "不能返回原句冒充已修好。旧素材计划是派生安排，原文source_raw才是事实依据。"
+                '仅输出JSON：{"fixes":[{"no":从1开始的行号,"line":"修改后的台词"}]}。',
+                json.dumps({"errors": errors + feedback, "story": prompt_story, "scene_contract": scene_contract,
+                            "shape_targets": shape_targets,
+                            "banned_literals": banned_literals, "mom_lines_max": mom_lines_max}, ensure_ascii=False),
+                temperature=0.55, model=_source_plan_model(), json_mode=False, max_tokens=4096,
+            )
+            fixes = draft.get("fixes")
+            if not isinstance(fixes, list) or not fixes:
+                raise ValueError("来源分句修稿须返回非空 fixes")
+            result = copy.deepcopy(story)
+            seen: set[int] = set()
+            invalid: list[str] = []
+            for fix in fixes:
+                if not isinstance(fix, dict) or set(fix) != {"no", "line"}:
+                    raise ValueError("来源分句修稿只允许 no/line 字段")
+                no, line = fix["no"], fix["line"]
+                if (type(no) is not int or not 1 <= no <= len(original) or no in seen
+                        or not isinstance(line, str) or not line.strip()):
+                    raise ValueError("来源分句修稿行号无效、重复或台词为空")
+                seen.add(no)
+                if not 8 <= len(line.strip()) <= 24:
+                    invalid.append(f"第{no}句仍为{len(line.strip())}字，须8至24字")
+                result["dialogue"][no - 1]["line"] = line.strip()
+                for slot in result["gold_source_line_plan"]:
+                    if slot.get("line") == no and slot.get("role") == "reaction":
+                        slot["intent"] = line.strip()
+            if result["dialogue"] == original:
+                invalid.append("未改变任何正文，须真正改正已指出的问题")
+            if not invalid:
+                return result
+            feedback = "\n上次修稿未生效：" + "；".join(invalid)
+        raise ValueError("来源分句修稿未生效：" + "；".join(invalid))
     user = _FIX_USER.format(
         errors=errors,
         cast_block=format_cast_block(scene_contract),
@@ -2138,30 +2164,41 @@ def _build_source_line_plan(
     try:
         skeleton = _source_plan_skeleton(scene_contract, beat_chain, seed)
     except GoldChatSourceMappingError as exc:
-        # 模型仅分配索引；正文、角色、顺序都从原 seed 回填，不允许改写或丢素材。
-        try:
-            data = _chat_json(
-                SOURCE_BEAT_MAPPING_SYSTEM,
-                format_source_beat_mapping_user(scene_contract=scene_contract, beat_chain=beat_chain,
-                                              seed=seed, story_raw=story_raw, diagnostic=str(exc)),
-                temperature=0.0, max_tokens=1800, json_mode=False, model=_source_plan_model(),
-            )
-        except ValueError as mapping_exc:
-            from app.services.llm.llm_mgr import LLMTimeBudgetExceeded
-
-            if isinstance(mapping_exc, LLMTimeBudgetExceeded):
-                raise
-            raise GoldChatContractError(f"perbeat: 显式素材分配失败：{mapping_exc}") from mapping_exc
-        assignments = data.get("assignments") if isinstance(data, dict) else None
-        if assignments == [] and seed:
-            raise GoldChatContractError("perbeat: 模型判断素材与事件拍无合法映射；" + str(exc)) from exc
-        if (not isinstance(assignments, list) or len(assignments) != len(seed)
-                or any(not isinstance(item, dict) or set(item) != {"seed_id", "beat"}
-                       or type(item["seed_id"]) is not int or item["seed_id"] != i
-                       for i, item in enumerate(assignments, 1))):
-            raise GoldChatContractError("perbeat: 显式素材分配须按原顺序逐条给出 seed_id/beat，不能增删或改写素材") from exc
-        skeleton = _source_plan_skeleton(scene_contract, beat_chain, seed,
-                                         source_beats=[item["beat"] for item in assignments])
+        # 只修正索引协议，不为一个倒序编号重建 H3a/H3b 或改写来源。
+        mapping_feedback = ""
+        for mapping_attempt in range(2):
+            try:
+                data = _chat_json(
+                    SOURCE_BEAT_MAPPING_SYSTEM,
+                    format_source_beat_mapping_user(scene_contract=scene_contract, beat_chain=beat_chain,
+                                                  seed=seed, story_raw=story_raw, diagnostic=str(exc)) + mapping_feedback,
+                    temperature=0.0, max_tokens=1800, json_mode=False, model=_source_plan_model(),
+                )
+            except ValueError as mapping_exc:
+                from app.services.llm.llm_mgr import LLMTimeBudgetExceeded
+                if isinstance(mapping_exc, LLMTimeBudgetExceeded):
+                    raise
+                raise GoldChatContractError(f"perbeat: 显式素材分配失败：{mapping_exc}") from mapping_exc
+            assignments = data.get("assignments") if isinstance(data, dict) else None
+            if assignments == [] and seed:
+                raise GoldChatContractError("perbeat: 模型判断素材与事件拍无合法映射；" + str(exc)) from exc
+            shape_valid = (isinstance(assignments, list) and len(assignments) == len(seed)
+                           and all(isinstance(item, dict) and set(item) == {"seed_id", "beat"}
+                                   and type(item["seed_id"]) is int and item["seed_id"] == i
+                                   for i, item in enumerate(assignments, 1)))
+            source_beats = [item["beat"] for item in assignments] if shape_valid and isinstance(assignments, list) else []
+            order_valid = (shape_valid and all(type(no) is int and 1 <= no <= len(beat_chain) for no in source_beats)
+                           and source_beats == sorted(source_beats))
+            if order_valid:
+                break
+            reason = ("显式素材分配须按原顺序逐条给出 seed_id/beat，不能增删或改写素材"
+                      if not shape_valid else "显式分配须逐条覆盖素材，拍号合法且不倒序")
+            if mapping_attempt == 1:
+                raise GoldChatContractError("perbeat: " + reason) from exc
+            mapping_feedback = ("\n上一版索引协议错误：" + reason + "。仅修正分配编号；同一事件可包含多角色问答，"
+                                "后续回答或反应不能把拍号倒退。不可为满足编号改变事件真实归属，无合法解则输出空assignments。"
+                                "上一版：" + json.dumps(assignments, ensure_ascii=False))
+        skeleton = _source_plan_skeleton(scene_contract, beat_chain, seed, source_beats=source_beats)
         logger.info("[GOLD_CHAT] source beat mapping explicit units=%s", len(seed))
     declared = {str(b): [s for row in skeleton if row["beat"] == b for s in row["source_seed_ids"]]
                 for b in range(1, len(beat_chain) + 1)}
@@ -6594,6 +6631,22 @@ def _gate_forced_m14_p_or_raise(row: dict[str, Any]) -> None:
             "缺道具互整认怂链（亲子成人反将不可硬套 P）"
         )
 
+def _prepare_expansion_seed(
+    seed: Any, *, source_grounded: bool, structure_type: str, k_close_mode: str,
+) -> Any:
+    """Source intents remain evidence; only free drafts use creative speech templates."""
+    if source_grounded:
+        from copy import deepcopy
+        return deepcopy(seed)
+    if isinstance(seed, list):
+        from app.services.gold_story.scene import sanitize_dialogue_seed_speech
+        seed = sanitize_dialogue_seed_speech(seed)
+        if structure_type == "K":
+            from app.services.daily_story.story_types import sanitize_gold_chat_dialogue_seed
+            seed = sanitize_gold_chat_dialogue_seed(seed, structure_type="K", k_close_mode=k_close_mode)
+    return seed
+
+
 def gold_story_to_gold_chat(
     row: dict[str, Any],
     *,
@@ -6641,7 +6694,7 @@ def gold_story_to_gold_chat(
     if sc_conflict:
         conflict_core = sc_conflict
     mechanism = str(row.get("mechanism") or "")
-    if mechanism.upper() == "M5" and structure_type == "H":
+    if mechanism.upper() == "M5" and structure_type == "H" and scene_contract.get("source_grounded") is not True:
         repaired_core, core_changed = repair_m5_h_conflict_core(
             conflict_core,
             scene_contract,
@@ -6654,28 +6707,14 @@ def gold_story_to_gold_chat(
         )
         if sc_changed:
             scene_contract = repaired_sc
-    seed = payload.get("dialogue_seed") or []
-    if isinstance(seed, list):
-        from app.services.gold_story.scene import (
-            sanitize_dialogue_seed_speech,
-        )
-
-        seed = sanitize_dialogue_seed_speech(seed)
     k_close_mode = str(
-        payload.get("k_close_mode")
-        or scene_contract.get("k_close_mode")
-        or ""
+        payload.get("k_close_mode") or scene_contract.get("k_close_mode") or ""
     ).strip()
-    if structure_type == "K" and isinstance(seed, list):
-        from app.services.daily_story.story_types import (
-            sanitize_gold_chat_dialogue_seed,
-        )
-
-        seed = sanitize_gold_chat_dialogue_seed(
-            seed,
-            structure_type="K",
-            k_close_mode=k_close_mode,
-        )
+    seed = _prepare_expansion_seed(
+        payload.get("dialogue_seed") or [],
+        source_grounded=scene_contract.get("source_grounded") is True,
+        structure_type=structure_type, k_close_mode=k_close_mode,
+    )
     banned = sanitize_banned_literals(
         payload.get("banned_literals") or scene_contract.get("banned_literals"),
         scene_contract=scene_contract,

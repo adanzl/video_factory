@@ -2489,6 +2489,15 @@ def build_visual_brief_prompts(
         if profile_style == CONTENT_STYLE_DAILY_STORY
         else _VISUAL_BRIEF_CONTENT_RULE
     )
+    source_visual_context = ""
+    if profile_style == CONTENT_STYLE_DAILY_STORY and script.get("source_raw"):
+        source_visual_context = (
+            "\n【已审核原片画面事实】以下仅用于还原当前段落已发生的画面动作，不是配音台词。"
+            "按当前对白所处时点还原原片动作与结果，不要求角色先朗读动作，禁止提前画后续事件或增添无源动作。"
+            "人物按角色映射理解，不能将行动者、受影响者或亲属职责互换。\n"
+            + str(script["source_raw"])
+            + "\n【来源角色映射】" + str(script.get("source_role_mapping") or "")
+        )
     partial = segment_indices is not None
     coverage = (
         "segments 仅需输出标记为【需生成】的分镜；【仅上下文】分段无需输出；"
@@ -2514,7 +2523,7 @@ def build_visual_brief_prompts(
         "须通读全文 narration，保证相邻分镜画面衔接自然、叙事节奏连贯，"
         "避免前后镜主体/场景毫无关联的跳跃；"
         + (
-            "同时每镜 visual_subjects 只表达本段 text 内容，禁止提前画后续段落情节。"
+            "同时每镜 visual_subjects 表达本段 text 及同一时点原片已发生的画面动作，禁止提前画后续段落情节。"
             if profile_style == CONTENT_STYLE_DAILY_STORY
             else "同时每镜 visual_brief 只表达本段 text 内容，禁止提前画后续段落情节。"
         )
@@ -2574,6 +2583,7 @@ def build_visual_brief_prompts(
             f"标题：{title}\n"
             f"{setting_line}"
             f"{style_line}"
+            f"{source_visual_context}\n"
             f"【口播全文 narration】（供把握画面节奏与连贯性，勿改写）：\n{narration}\n\n"
             f"{seg_header}"
             f"{seg_lines}"
