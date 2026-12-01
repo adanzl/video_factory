@@ -5133,6 +5133,9 @@ def _audit_source_f_structure(story: dict[str, Any]) -> None:
 
 
 def _audit_source_g_structure(story: dict[str, Any]) -> None:
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    if has_complete_source_structure(story):
+        return
     from app.services.daily_story.story_types.g.validate import (
         G_SOURCE_AUDIT_RULES, source_g_audit_error, source_g_binding,
         source_g_evidence_catalog, resolve_source_g_evidence,
@@ -5903,6 +5906,8 @@ def _generate_perbeat_candidate(
         raise error
 
     data["dialogue"] = [{"speaker": sp, "line": ln} for sp, ln in lines]
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
+    data = prepare_source_structure_review(_normalize_chat_speakers(data), row)
     _audit_source_f_structure(data)
     _audit_source_g_structure(data)
     logger.info(
@@ -5921,9 +5926,6 @@ def _generate_perbeat_candidate(
             )
         except Exception:  # noqa: BLE001 调试落盘失败不影响主流程
             pass
-    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
-
-    data = prepare_source_structure_review(_normalize_chat_speakers(data), row)
     return _validate_expand_chat(
         data,
         banned_literals=list(banned_literals or []),

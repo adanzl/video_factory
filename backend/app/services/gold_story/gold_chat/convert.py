@@ -1605,6 +1605,10 @@ def _attach_gold_chat_structure_score(
     )
     out["_gold_chat_mom_lines_max"] = int(mom_contract)
     out["_gold_chat_dad_lines_max"] = int(dad_contract)
+    if out.get("source_link_review") and st in {"F", "G"}:
+        out["source_role_mapping"] = str(scene_contract.get("remap_note") or "")
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
+    out = prepare_source_structure_review(out, row)
     if out.get("source_link_review") and st == "F":
         from app.services.gold_story.gold_chat.expand import _audit_source_f_structure
 
@@ -1617,8 +1621,6 @@ def _attach_gold_chat_structure_score(
         _audit_source_g_structure(out)
     # 按正文一体计分：勿把前 2 句 sync 成 discovery_opening 再扣开场分
     out.pop("discovery_opening", None)
-    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
-    out = prepare_source_structure_review(out, row)
     attach_daily_story_quality(out, theme=theme, finalize=True, skip_relevancy=True)
     sync_discovery_opening_from_dialogue(out)
     return out

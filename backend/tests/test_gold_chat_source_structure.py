@@ -358,3 +358,77 @@ def test_final_review_prompt_actually_includes_cast_mapping_for_source_plan():
     assert chat['source_role_mapping'] in user
     assert 'speaker是实际演员标签' in user
     assert '实际台词称谓、事件主人和物权归属' in user
+
+
+def complete_g_source_fixture(monkeypatch):
+    record, chat, result = fixture_data()
+    text = ["老板，这个东西要多少钱呀？", "这个五块钱，你要买吗？", "可我今天只带了两块钱呀。",
+            "我看看你到底想说什么。", "老板，你的肌肉真好看呀。", "你这是在夸我的肌肉吗？",
+            "还有你的头发，也特别好看。", "那好吧，两块钱卖给你了。", "我也带了两块，能买水吗？",
+            "可以，这瓶水你拿着吧。", "老板，你今天看起来真帅。", "那这颗糖也送给你拿着。"]
+    chat.update(story_type="G", punchline_explain="G类嘴硬心软", source_link_review=True,
+                dialogue=[{"speaker":"灿灿" if i % 2 == 0 else "爸爸", "line":line} for i,line in enumerate(text)])
+    chat["gold_source_line_plan"] = [{"line":i,"speaker":row["speaker"],"role":"content","source_seed_ids":[i],"intent":row["line"]}
+                                    for i,row in enumerate(chat["dialogue"],1)]
+    chat["source_raw"] = record["source"]["source_story"] = "女孩两元砍价，夸奖店主后成交，另一女孩买水，店主最后送糖。"
+    record["record_hash"] = source_record._content_hash(record)
+    result.update(progression_evidence=[{"line":1,"quote":text[0]},{"line":8,"quote":text[7]}],
+                  closing_evidence=[{"line":12,"quote":text[11]}],reason="还价、夸奖成交、赠糖符合原片推进和实际收束")
+    monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
+    monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:copy.deepcopy(result))
+    return ensure_source_structure_review(chat,record)
+
+
+def test_complete_original_g_structure_does_not_require_invented_rejection(monkeypatch):
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    from app.services.gold_story.gold_chat import expand
+    from app.services.daily_story.story_types.g.validate import append_g_body_errors
+    from app.services.daily_story.story_types.g.humor import collect_g_humor_issues
+    from app.services.daily_story.story_types.g.quality import score_punchline
+    from app.services.daily_story.review import build_review_prompts, _validate_source_audit, _source_audit_failures
+    chat=complete_g_source_fixture(monkeypatch)
+    assert has_complete_source_structure(chat)
+    errors=[];append_g_body_errors(chat,errors);assert errors==[]
+    lines=[r["line"] for r in chat["dialogue"]]
+    assert collect_g_humor_issues(lines,story=chat)==[]
+    assert score_punchline(lines,[],"",lines[-1],story=chat)==(6,["有原片绑定证据的实际推进与收束"])
+    monkeypatch.setattr(expand,"_chat_json",lambda *a,**k:pytest.fail("must not request nonexistent G stages"))
+    expand._audit_source_g_structure(chat)
+    chat["gold_g_source_structure"]={"binding":"stale","items":[]}
+    _,prompt=build_review_prompts("原片",chat)
+    assert "规范原片改编的结构标准" in prompt and "【G来源结构独立终审】" not in prompt
+    assert _validate_source_audit({},chat)=="source_audit 须按来源计划逐行给出判定，不能缺项"
+    raw={"source_audit":[{"line":i,"role":"content","source_seed_ids":[i],"pass":True,"quote":row["line"],"reason":"依据来源"}
+                         for i,row in enumerate(chat["dialogue"],1)]}
+    assert _validate_source_audit(raw,chat)==""
+    raw["source_audit"][0].update({"pass":False,"reason":"事实主体被换给其他人"})
+    assert _source_audit_failures(raw)[0]["source_audit_failed"] is True
+
+
+@pytest.mark.parametrize("mode",["legacy","no_plan","wrong_speaker","missing_row","changed_body","changed_source","changed_cast","negative_progression","negative_closing","bad_quote"])
+def test_original_structure_scope_rejects_stale_negative_or_unbound_candidates(monkeypatch,mode):
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    from app.services.daily_story.story_types.g.validate import append_g_body_errors
+    chat=complete_g_source_fixture(monkeypatch)
+    if mode=="legacy":chat.pop("gold_source_grounded")
+    elif mode=="no_plan":chat.pop("gold_source_line_plan")
+    elif mode=="wrong_speaker":chat["gold_source_line_plan"][0]["speaker"]="妈妈"
+    elif mode=="missing_row":chat["gold_source_line_plan"].pop()
+    elif mode=="changed_body":chat["dialogue"][0]["line"]="我今天不想去你家玩呀。"
+    elif mode=="changed_source":chat["source_raw"]="其他原片"
+    elif mode=="changed_cast":chat["source_role_mapping"]="其他关系"
+    elif mode=="negative_progression":chat["gold_source_structure_review"]["progression_complete"]=False
+    elif mode=="negative_closing":chat["gold_source_structure_review"]["closing_complete"]=False
+    else:chat["gold_source_structure_review"]["closing_evidence"][0]["quote"]="未说过的结局"
+    assert not has_complete_source_structure(chat)
+    errors=[];append_g_body_errors(chat,errors);assert errors
+
+
+def test_bound_original_g_closing_is_not_penalized_for_missing_creative_collapse(monkeypatch):
+    from app.services.daily_story.quality import attach_daily_story_quality
+    chat=complete_g_source_fixture(monkeypatch)
+    attach_daily_story_quality(chat,theme="原片",finalize=True,skip_relevancy=True)
+    assert "无破功软收" not in chat["quality"]["structure_cons"]
+    chat["gold_source_structure_review"]["closing_complete"]=False
+    attach_daily_story_quality(chat,theme="原片",finalize=True,skip_relevancy=True)
+    assert "无破功软收" in chat["quality"]["structure_cons"]

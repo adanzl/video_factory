@@ -1308,11 +1308,13 @@ def score_daily_story(
     punched = any(m in prev2 for m in profile.punch_before_soft_markers) or any(
         m in prev2 or m in last for m in _STRONG_END_MARKERS
     )
-    limp_exempt = punch_bonus > 0 and punchline_close_exempts_limp_soft(
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    source_close_complete = profile.code == "G" and has_complete_source_structure(story)
+    limp_exempt = source_close_complete or (punch_bonus > 0 and punchline_close_exempts_limp_soft(
         punch_details,
         profile_code=profile.code,
         close_text=prev2 + last,
-    )
+    ))
     if limp and not punched and not limp_exempt:
         score -= 20
         cons.append("无破功软收")

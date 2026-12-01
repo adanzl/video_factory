@@ -135,6 +135,9 @@ def append_g_body_errors(story: dict, errors: list[str]) -> None:
     if len(lines) < 10:
         return
 
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    if has_complete_source_structure(story):
+        return
     if _is_authority_punchline_mode(story):
         _append_g_authority_punchline_errors(story, errors, lines=lines)
         return

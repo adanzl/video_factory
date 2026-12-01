@@ -14,6 +14,8 @@
 
 from __future__ import annotations
 
+from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+
 import json
 import logging
 import re
@@ -1551,7 +1553,8 @@ def _validate_source_audit(raw: dict[str, Any], story: dict[str, Any]) -> str:
         if error:
             return error
     if (story.get("source_link_review") and story.get("story_type") == "G"
-            and "gold_g_source_structure" in story and story.get("closing_mode") != "authority_punchline"):
+            and "gold_g_source_structure" in story and story.get("closing_mode") != "authority_punchline"
+            and not has_complete_source_structure(story)):
         from app.services.daily_story.story_types.g.validate import source_g_audit_error, resolve_source_g_evidence
 
         raw["g_structure_audit"] = resolve_source_g_evidence(story, raw.get("g_structure_audit"))
@@ -2252,6 +2255,7 @@ def build_review_prompts(
             f"原片身份与实际演员映射：{str(story.get('source_role_mapping') or '')}\n"
             "speaker是实际演员标签，原片身份及亲属权限按上述映射核对；例如原片成年角色由爸爸演员饰演，"
             "不能仅因speaker标签写爸爸就把原片身份判成父亲或说原片角色换了人。"
+            "原片长辈可以用身份自称，例如爷爷对孩子说‘爷爷给你做好吃的’，不能仅因自称爷爷就判成替别人传话。"
             "仍须检查实际台词称谓、事件主人和物权归属；分配对白功能不允许把当事人的私有经历换成另一人的经历。"
             "源故事是事实依据；独立素材单元是派生的改编计划，不是原声逐字稿。"
             "计划中的无源否认、伤情、动作或动机不能当成原片事实，成稿不应为匹配计划而补入。"
@@ -2316,7 +2320,8 @@ def build_review_prompts(
             '"source_quote":"原始素材连续引文（不改称谓）","reason":"结构依据或不成立原因"}。缺项不能通过。\n'
         )
     if (story.get("source_link_review") and story.get("story_type") == "G"
-            and "gold_g_source_structure" in story and story.get("closing_mode") != "authority_punchline"):
+            and "gold_g_source_structure" in story and story.get("closing_mode") != "authority_punchline"
+            and not has_complete_source_structure(story)):
         from app.services.daily_story.story_types.g.validate import G_SOURCE_AUDIT_RULES, source_g_evidence_catalog
 
         source_block += (
@@ -2324,6 +2329,14 @@ def build_review_prompts(
             + "\nevidence_catalog=" + json.dumps(source_g_evidence_catalog(story), ensure_ascii=False)
             + "\n【原始素材原文，source_quote只能逐字取自这里】\n" + str(story.get("source_raw") or "")
             + "\n角色映射只用于理解，source_quote不得改称谓、同义替换或补字；不是引用当前成稿。\n"
+        )
+    if story.get("story_type") == "G" and has_complete_source_structure(story):
+        source_block += (
+            "\n【规范原片改编的结构标准】G是来源分类标签，不能据此要求原片没有的先拒绝、后心软或暖收。"
+            "请直接对照源故事与实际成稿，独立核验事件缘由、发展、原片结局是否完整自然。"
+            "前序结构结论不能代替本次审核；缺拍、串角色、新事实、重复或无笑点仍须指出。"
+            "逐行source_audit及重复审核仍完整输出，不输出创作模板的g_structure_audit；"
+            "不要为满足模板建议新增拒绝、道歉、帮助或不同结局。\n"
         )
     from app.services.gold_story.gold_chat.source_structure import source_visual_action_evidence
     visual_actions = source_visual_action_evidence(story)

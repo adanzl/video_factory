@@ -55,6 +55,9 @@ def score_punchline(
     *, story: dict | None = None,
 ) -> tuple[int, list[str]]:
     del speakers
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    if story and has_complete_source_structure(story):
+        return 6, ["有原片绑定证据的实际推进与收束"]
     if (story and story.get("source_link_review") and story.get("source_raw")
             and "gold_g_source_structure" in story and story.get("closing_mode") != "authority_punchline"):
         from app.services.daily_story.story_types.g.validate import source_g_structure_valid

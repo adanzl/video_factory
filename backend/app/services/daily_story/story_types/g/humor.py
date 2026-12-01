@@ -54,6 +54,9 @@ def collect_g_humor_issues(
     *, story: dict | None = None,
 ) -> list[str]:
     del speakers
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    if story and has_complete_source_structure(story):
+        return []
     if (story and story.get("source_link_review") and story.get("source_raw")
             and "gold_g_source_structure" in story and story.get("closing_mode") != "authority_punchline"):
         from app.services.daily_story.story_types.g.validate import source_g_structure_valid

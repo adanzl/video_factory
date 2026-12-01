@@ -60,6 +60,22 @@ def source_structure_evidence(chat: dict[str, Any]) -> dict[str, Any] | None:
                 return None
     return evidence
 
+def has_complete_source_structure(chat: dict[str, Any]) -> bool:
+    """Only current source-bound speech plans may use the original story structure."""
+    if not is_source_grounded_dialogue(chat):
+        return False
+    rows, plan = chat.get("dialogue") or [], chat["gold_source_line_plan"]
+    if len(rows) != len(plan) or any(
+        not isinstance(slot, dict) or not isinstance(row, dict)
+        or slot.get("line") != no or slot.get("speaker") != row.get("speaker")
+        for no, (slot, row) in enumerate(zip(plan, rows), 1)
+    ):
+        return False
+    evidence = source_structure_evidence(chat)
+    return bool(evidence and evidence["progression_complete"] is True
+                and evidence["closing_complete"] is True)
+
+
 def _resolve_structure_evidence(result: dict[str, Any], chat: dict[str, Any]) -> dict[str, Any]:
     """Resolve model-selected exact script positions, without changing its verdict."""
     from copy import deepcopy
