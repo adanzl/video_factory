@@ -2315,22 +2315,17 @@ def test_low_classification_confidence_reaches_full_content_audit_in_fact_mode(m
     assert result["structure_review_required"] is True and result["structure_confidence"]==.35
 
 
-@pytest.mark.parametrize("repair",[True,False])
-def test_fit_unexplained_false_requires_one_protocol_correction_not_silent_pass(monkeypatch,repair):
+def test_fit_redundant_false_follows_all_positive_dimensions_without_recalling_model(monkeypatch):
     calls=[]
     def chat(*a,**k):
         calls.append(1)
-        return {"pass":len(calls)>1 and repair,"source_age_compatible":True,"mapped_roles_age_compatible":True,
+        return {"pass":False,"source_age_compatible":True,"mapped_roles_age_compatible":True,
             "sibling_fit":.8,"age_fit":.8,"conflict_usable":.8,"mapping_fit":.8,"reject_reasons":[]}
     monkeypatch.setattr(llm_steps,"_chat_json",chat)
     options={k:.55 for k in ["sibling_fit","age_fit","conflict_usable","mapping_fit"]}
-    if repair:
-        assert llm_steps._fact_fit_chat_json("同一来源",thresholds=options,age_only=False)["pass"] is True
-    else:
-        with pytest.raises(llm_steps.ModelOutputError) as caught:
-            llm_steps._fact_fit_chat_json("同一来源",thresholds=options,age_only=False)
-        assert caught.value.retryable is False
-    assert len(calls)==2
+    result=llm_steps._fact_fit_chat_json("同一来源",thresholds=options,age_only=False)
+    assert result["pass"] is True and result["model_reported_pass"] is False
+    assert result["pass_basis"]=="age_flags_and_all_score_thresholds" and len(calls)==1
 
 
 def test_source_without_usable_conflict_is_not_rescued_by_classification_change(monkeypatch):

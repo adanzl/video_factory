@@ -2787,6 +2787,14 @@ def _fact_fit_chat_json(user: str, *, thresholds: dict[str, float], age_only: bo
             raw_reasons = data.get("reject_reasons", [])
             if not isinstance(raw_reasons, list) or any(not isinstance(v, str) for v in raw_reasons):
                 raise ModelOutputError("H4a fit reasons must be strings")
+            if (not age_only and not passed and source_age and mapped_age
+                    and all(scores[k] >= v for k, v in thresholds.items())
+                    and not any(v.strip() for v in raw_reasons)):
+                # pass is redundant. All independently reported gate dimensions agree;
+                # retain the contradictory model flag and still run factual review.
+                data = {**data, "pass": True, "model_reported_pass": False,
+                        "pass_basis": "age_flags_and_all_score_thresholds"}
+                passed = True
             if passed and any(v.strip() for v in raw_reasons):
                 raise ModelOutputError("H4a fit pass conflicts with rejection reasons")
             if not age_only and not passed and source_age and mapped_age and all(scores[k] >= v for k, v in thresholds.items()):

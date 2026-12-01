@@ -564,3 +564,17 @@ def test_material_contract_uses_reviewed_cast_without_editing_model_beats(monkey
     assert result["source_role_ledger"]["source_cast_review"]["source_age_compatible"] is False
     assert [(x["speaker"],x["intent"]) for x in result["beat_chain"]]==[(x["speaker"],x["intent"]) for x in proposal["beat_chain"]]
     assert result.get("contract_review_required",False) is (confidence<.35)
+
+
+@pytest.mark.parametrize("age,reasons,score", [(True,[],.8),(False,[],.8),(True,["年龄不合适"],.4)])
+def test_fit_boolean_can_only_follow_unanimous_positive_gate_dimensions(monkeypatch,age,reasons,score):
+    from app.services.gold_story.collect import llm
+    response={"pass":False,"source_age_compatible":age,"mapped_roles_age_compatible":age,
+        "sibling_fit":score,"age_fit":score,"conflict_usable":score,"mapping_fit":score,"reject_reasons":reasons}
+    calls=[]
+    def chat(*a,**k):calls.append(1);return copy.deepcopy(response)
+    monkeypatch.setattr(llm,"_chat_json",chat)
+    result=llm._fact_fit_chat_json("unchanged source and actual candidate",thresholds={k:.55 for k in ["sibling_fit","age_fit","conflict_usable","mapping_fit"]},age_only=False)
+    assert len(calls)==1
+    assert result["pass"] is (age and not reasons and score>=.55)
+    if result["pass"]:assert result["model_reported_pass"] is False
