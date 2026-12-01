@@ -14,7 +14,7 @@
 
 from __future__ import annotations
 
-from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure, is_source_grounded_dialogue
 
 import json
 import logging
@@ -2027,6 +2027,8 @@ def build_review_prompts(
         "你是儿童短视频文案的审稿人，不是作者。"
         f"{DAILY_STORY_RELATION_RULE}\n"
         "你的唯一任务是像观众一样逐句读这段对白，挑出「读着出戏」的硬伤。\n"
+        "issues只列判定确实成立的问题；已排除的疑点不得放入issues。"
+        "每项kind、desc与证据结论须一致，不能标成旁白/错位却在desc解释它是自然交际、不构成错误。\n"
         "判错前先区分客观事实、人物辩解、规则提议和引用，不能混为一层："
         "承认做了某动作、却辩称该动作不算违规，是人物的争议立场，"
         "不能仅因借口不成立就报作者事实矛盾；仍须检查对方是否接住并反驳该借口。"
@@ -2369,6 +2371,15 @@ def build_review_prompts(
             "原始视频素材仅标识改编来源，不要求逐句复刻；重构后的成稿仍须满足完整结构、无矛盾、"
             "衔接自然、无重复和好笑度标准，授权本身不构成审核通过。\n"
             + json.dumps(story["source_adaptation"], ensure_ascii=False) + "\n"
+        )
+    if is_source_grounded_dialogue(story) and str(story.get("source_role_mapping") or "").strip():
+        system += (
+            "\n【本篇来源演员与角色身份的适用规则】实际演员绑定："
+            + str(story["source_role_mapping"])
+            + "。通用家庭关系按此原片身份映射解释；speaker是出镜演员标签，不是原片角色身份。"
+            "例如爸爸演员可以饰演原片爷爷或店主，不能据speaker=爸爸推断他必是故事中孩子的父亲，"
+            "也不能默认他在现场或替远端角色传话。角色位置、称谓和亲属权限均据原片事实核对。"
+            "长辈用身份自称（爷爷给你做好吃的）可以是本人发言；仍检查真实台词是否改变人物、物权、因果或私有经历。\n"
         )
     user = (
         f"主题：{theme}\n"

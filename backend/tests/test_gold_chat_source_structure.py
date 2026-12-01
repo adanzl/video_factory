@@ -432,3 +432,19 @@ def test_bound_original_g_closing_is_not_penalized_for_missing_creative_collapse
     chat["gold_source_structure_review"]["closing_complete"]=False
     attach_daily_story_quality(chat,theme="原片",finalize=True,skip_relevancy=True)
     assert "无破功软收" in chat["quality"]["structure_cons"]
+
+
+def test_source_cast_identity_rule_reaches_system_prompt_without_exempting_actual_errors():
+    from app.services.daily_story.review import build_review_prompts
+    story={"gold_source_grounded":True,"source_raw":"孩子与视频另一端的爷爷通话。",
+           "source_role_mapping":"S2视频另一端的爷爷由爸爸演员饰演。",
+           "gold_source_line_plan":[{"line":1,"speaker":"爸爸"}],
+           "dialogue":[{"speaker":"爸爸","line":"爷爷给你做好吃的，来爷爷家住吧。"}]}
+    system,user=build_review_prompts("原片",story)
+    assert story["source_role_mapping"] in system
+    assert "不能据speaker=爸爸推断" in system
+    assert "物权、因果或私有经历" in system
+    assert "已排除的疑点不得放入issues" in system
+    story.pop("gold_source_grounded")
+    system,_=build_review_prompts("创作",story)
+    assert "【本篇来源演员与角色身份的适用规则】" not in system

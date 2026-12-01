@@ -7220,3 +7220,37 @@ def test_locked_source_acceptance_does_not_insert_missing_or_adjacent_rows(monke
     assert gcf._try_terminal_sibling_adjacency_close(chat,validate_chat=lambda c:None) is chat
     assert gcf._try_local_premise_align(chat,[{"speaker":"妈妈","intent":"缺席内容"}],lambda c:None) is None
     assert chat==before
+
+
+def test_source_fix_retry_sees_exact_rejected_text_and_remaining_whole_draft_deficit(monkeypatch):
+    import json
+    from copy import deepcopy
+    story={"dialogue":[{"speaker":"昭昭","line":"这本书我还没看完。"},{"speaker":"灿灿","line":"那你看完这本书再还给我。"}],
+           "gold_source_line_plan":[{"line":1,"role":"content"},{"line":2,"role":"reaction"}]}
+    before=deepcopy(story);calls=[]
+    rejected=[{"no":1,"line":"姐姐，这本书我还没看完。"}]
+    def respond(system,user,**kwargs):
+        data=json.loads(user);calls.append(data)
+        if len(calls)==1:return {"fixes":deepcopy(rejected)}
+        assert data["previous_rejected_fixes"]==rejected
+        assert data["character_budget"]["min_chars"]==36
+        assert "仍差" in data["errors"]
+        return {"fixes":[{"no":1,"line":"姐姐，这本书我还没看完，明天再还给你。"},
+                         {"no":2,"line":"那你明天看完这本书，再拿过来还给我吧。"}]}
+    monkeypatch.setattr(gex,"_chat_json",respond)
+    result=gex._fix_chat_with_llm(story,"正文总字数须≥36，当前22",banned_literals=[])
+    assert len(calls)==2 and story==before
+    assert sum(len(row["line"]) for row in result["dialogue"])>=36
+    assert [r["speaker"] for r in result["dialogue"]]==[r["speaker"] for r in story["dialogue"]]
+
+
+def test_source_fix_does_not_accept_changed_but_still_over_budget_draft(monkeypatch):
+    story={"dialogue":[{"speaker":"昭昭","line":"妈妈，你能不能先听我说完这些话呀。"}],
+           "gold_source_line_plan":[{"line":1,"role":"content"}]}
+    calls=[]
+    def respond(*args,**kwargs):
+        calls.append(1);return {"fixes":[{"no":1,"line":"妈妈，你能不能先听我说完呀。"}]}
+    monkeypatch.setattr(gex,"_chat_json",respond)
+    with pytest.raises(ValueError,match="正文总字数须≤12"):
+        gex._fix_chat_with_llm(story,"正文总字数须≤12，当前19",banned_literals=[])
+    assert len(calls)==2

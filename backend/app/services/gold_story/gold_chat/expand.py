@@ -608,6 +608,12 @@ def _fix_chat_with_llm(
                        "available_visual_actions": [action for action in visual_actions
                            if action["line"] < no or (action["line"] == no and action.get("timing", "during") != "after")]}
                       for no in sorted(targets) if 1 <= no <= len(original)]
+        minimums = [int(n) for n in re.findall(r"正文总字数须≥(\d+)", errors)]
+        maximums = [int(n) for n in re.findall(r"正文总字数须≤(\d+)", errors)]
+        character_budget = {"current_chars": sum(len(str(row.get("line") or "").strip()) for row in original),
+                            "min_chars": max(minimums) if minimums else None,
+                            "max_chars": min(maximums) if maximums else None}
+        previous_rejected_fixes: list[Any] = []
         feedback = ""
         for revision_attempt in range(2):
             draft = _chat_json(
@@ -623,6 +629,7 @@ def _fix_chat_with_llm(
                 '仅输出JSON：{"fixes":[{"no":从1开始的行号,"line":"修改后的台词"}]}。',
                 json.dumps({"errors": errors + feedback, "story": prompt_story, "scene_contract": scene_contract,
                             "shape_targets": shape_targets, "visual_actions": visual_actions, "edit_tasks": edit_tasks,
+                            "character_budget": character_budget, "previous_rejected_fixes": previous_rejected_fixes,
                             "banned_literals": banned_literals, "mom_lines_max": mom_lines_max}, ensure_ascii=False),
                 temperature=0.55, model=_source_plan_model(), json_mode=False, max_tokens=4096,
             )
@@ -648,8 +655,14 @@ def _fix_chat_with_llm(
                         slot["intent"] = line.strip()
             if result["dialogue"] == original:
                 invalid.append("未改变任何正文，须真正改正已指出的问题")
+            total = sum(len(str(row.get("line") or "").strip()) for row in result["dialogue"])
+            if minimums and total < max(minimums):
+                invalid.append(f"正文总字数须≥{max(minimums)}，当前{total}，仍差{max(minimums) - total}字")
+            if maximums and total > min(maximums):
+                invalid.append(f"正文总字数须≤{min(maximums)}，当前{total}，仍超{total - min(maximums)}字")
             if not invalid:
                 return result
+            previous_rejected_fixes = copy.deepcopy(fixes)
             feedback = "\n上次修稿未生效：" + "；".join(invalid)
         raise ValueError("来源分句修稿未生效：" + "；".join(invalid))
     user = _FIX_USER.format(
