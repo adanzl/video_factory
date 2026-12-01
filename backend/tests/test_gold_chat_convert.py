@@ -7180,3 +7180,43 @@ def test_model_self_claim_of_literal_source_is_still_not_trusted():
     from app.services.gold_story.scene import mark_seed_source_origins
     seed=[{"speaker":"灿灿","intent":"新编的旁观表态","source_origin":"source"}]
     assert "source_origin" not in mark_seed_source_origins(seed,"不同的原始故事内容")[0]
+
+
+@pytest.mark.parametrize("story_type,mechanism", [("K","M1"),("C","M2"),("I","M1"),("H","M5"),("J","M1")])
+def test_locked_source_finalize_keeps_rows_and_runs_real_acceptance_loop(monkeypatch,story_type,mechanism):
+    from copy import deepcopy
+    from app.services.gold_story.gold_chat import convert as convert
+    chat=_sample_chat();chat["story_type"]=story_type
+    chat["gold_source_line_plan"]=[{"line":i,"speaker":row["speaker"],"role":"content","source_seed_ids":[i]}
+                                   for i,row in enumerate(chat["dialogue"],1)]
+    original=deepcopy(chat);seen=[]
+    def validate(candidate,**kwargs):
+        seen.append("validate")
+        assert candidate["dialogue"]==original["dialogue"]
+    def score(candidate,row):seen.append("score");return candidate
+    def gate(candidate):seen.append("gate");return 80
+    def accept(candidate,row,**kwargs):
+        seen.append("accept")
+        assert candidate["dialogue"]==original["dialogue"]
+        assert candidate["gold_source_line_plan"]==original["gold_source_line_plan"]
+        return candidate
+    monkeypatch.setattr(convert,"validate_gold_chat",validate)
+    monkeypatch.setattr(convert,"_attach_gold_chat_structure_score",score)
+    monkeypatch.setattr(convert,"_gate_gold_chat_structure_score",gate)
+    monkeypatch.setattr(gcf,"run_gold_chat_final_acceptance",accept)
+    monkeypatch.setattr(gcf,"_finalize_k_pre_validate",lambda *a,**k:pytest.fail("locked source cannot receive K template"))
+    monkeypatch.setattr(gcf,"_ensure_gold_chat_min_chars",lambda *a,**k:pytest.fail("locked source cannot receive padding"))
+    row={"structure_type":story_type,"mechanism":mechanism,"payload":{"scene_contract":{"characters":["昭昭","灿灿"],"mom_lines_max":0}}}
+    result,points=gcf.run_gold_chat_finalize(chat,row,sid="fixed-source",norm_notes=[],payload0={},st0=story_type,mech0=mechanism)
+    assert points==80 and result["dialogue"]==original["dialogue"]
+    assert seen==["validate","score","gate","accept"]
+
+
+def test_locked_source_acceptance_does_not_insert_missing_or_adjacent_rows(monkeypatch):
+    from copy import deepcopy
+    chat={"dialogue":[{"speaker":"昭昭","line":"第一句原话。"},{"speaker":"昭昭","line":"第二句原话。"}],
+          "gold_source_line_plan":[{"line":1},{"line":2}]}
+    before=deepcopy(chat)
+    assert gcf._try_terminal_sibling_adjacency_close(chat,validate_chat=lambda c:None) is chat
+    assert gcf._try_local_premise_align(chat,[{"speaker":"妈妈","intent":"缺席内容"}],lambda c:None) is None
+    assert chat==before

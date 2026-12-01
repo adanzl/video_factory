@@ -321,6 +321,8 @@ def _try_terminal_sibling_adjacency_close(
         repair_sibling_adjacency_terminal,
     )
 
+    if chat.get("gold_source_line_plan"):
+        return chat
     repaired, notes = repair_sibling_adjacency_terminal(
         dict(chat),
         beat_chain=beat_chain,
@@ -1524,7 +1526,7 @@ def _try_local_premise_align(
     仍通过硬校验时采用；否则返回 ``None``，保持原候选不动。
     ``only_speakers`` 是终检点名的缺拍说话人，用于把补拍额度锁在真正缺的角色上。
     """
-    if not dialogue_seed:
+    if not dialogue_seed or current.get("gold_source_line_plan"):
         return None
     from app.services.gold_story.gold_chat.convert import patch_seed_premise_align
 
@@ -2319,6 +2321,35 @@ def run_gold_chat_finalize(
         patch_score_propaganda_speakers,
         validate_gold_chat,
     )
+
+    if chat.get("gold_source_line_plan"):
+        # The source plan is already locked. Creative padding, role rebinding and
+        # type-specific endings must not invent rows or overwrite original facts.
+        payload = cast(dict[str, Any], row.get("payload") or {})
+        sc = payload.get("scene_contract")
+        sc = sc if isinstance(sc, dict) else {}
+        from app.services.gold_story.scene import resolve_parent_lines_budget
+
+        mom_max, _dad_max, _parent_max = resolve_parent_lines_budget(sc, mom_lines_max=sc.get("mom_lines_max"))
+        banned = sanitize_banned_literals(payload.get("banned_literals") or sc.get("banned_literals"),
+            scene_contract=sc, beat=payload.get("beat") if isinstance(payload.get("beat"), list) else [])
+        source_type = str(payload.get("source_type") or sc.get("source_type") or "field")
+        seed = payload0.get("dialogue_seed")
+        seed = seed if isinstance(seed, list) else None
+
+        def validate_source(candidate: dict[str, Any]) -> None:
+            validate_gold_chat(candidate, banned_literals=[str(x) for x in banned],
+                source_type=source_type, mom_lines_max=int(mom_max))
+
+        return run_gold_chat_final_acceptance_with_semantic_repair(
+            chat, row, sid=sid,
+            st_final=str(row.get("structure_type") or chat.get("story_type") or st0).upper(),
+            banned=[str(x) for x in banned], mom_max=int(mom_max), source_type=source_type,
+            attach_score=_attach_gold_chat_structure_score, gate_score=_gate_gold_chat_structure_score,
+            normalize_chat=_normalize_chat_speakers, fix_llm=_fix_chat_with_llm,
+            validate_chat=validate_source, dialogue_seed=seed, repair_budget=repair_budget,
+            max_repairs=_GOLD_CHAT_EXPORT_REPAIR_MAX,
+        )
 
     _st0 = st0
     _mech0 = mech0
