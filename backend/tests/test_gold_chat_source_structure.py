@@ -347,3 +347,14 @@ def test_visual_actions_can_follow_exact_seed_refs_when_legacy_event_refs_missin
     row['payload']['dialogue_seed'][0]['source_refs']=[True]
     proof=source_visual_action_evidence(prepare_source_visual_actions(chat,row))
     assert proof and [item['source_fact'] for item in proof['items']]==[3]
+
+
+
+def test_final_review_prompt_actually_includes_cast_mapping_for_source_plan():
+    from app.services.daily_story.review import build_review_prompts
+    _,chat=visual_fixture_data()
+    chat['source_role_mapping']='S1由昭昭饰演；S2是原片爷爷，由爸爸演员饰演，亲属权限不变。'
+    _,user=build_review_prompts('亲情',chat)
+    assert chat['source_role_mapping'] in user
+    assert 'speaker是实际演员标签' in user
+    assert '实际台词称谓、事件主人和物权归属' in user
