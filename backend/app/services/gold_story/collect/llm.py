@@ -1587,8 +1587,21 @@ _SOURCE_ADAPTATION_RULES = (
 )
 
 
+_SINGLE_CHILD_DIALOGUE_RULES = (
+    "【单孩来源拆分规则】来源仅有一个儿童且家长保留成人时，原故事允许单孩与家长；"
+    "生成契约和种子时将原孩子已有的不同对白意图按原顺序分给昭昭、灿灿，source_role_cast保留原孩子的一个主演员映射。"
+    "另一孩共享同一来源儿童的对白身份，不是witness_only，不标synthetic，可承接原孩子的提问、回答或收束，"
+    "无需等待主演员先说同一事实。不得为分台词新增见闻、动机、回应或姐弟争执；原家长发言仍归家长。"
+    "拆分只适用于原有单一儿童，不得把来源中本来对立的两个角色合并；动作、数量、物品归属与亲属权限仍保持原事实。"
+)
+_SOURCE_ADAPTATION_RULES += _SINGLE_CHILD_DIALOGUE_RULES
+
+
 _SOURCE_FACT_RULES = '【固定来源事实模式，优先于逐字发言规则】turns是声画事实单元，不是原句台词。原片未明说是否知道或故意时，不写此前不知、故意诬陷等心理结论，只写可确认的发言与揭晓。已确认来源事实不再另建秘密/把柄角色槽位，本模式契约facts返回空数组；不要把普通答应或确认(admit)等同于承认秘密或过错，来源事实只使用账本编号。source_role_cast必须覆盖required_source_actor_ids，只能使用roles已有S编号，不能因turn.role=unknown返回空映射。fact_actor_ids是事实所属人/涉及人，不是每句话的说话人；允许别人读数、提问、转述，但事实所有人不变。例如孩子读母亲16分，仍是母亲16分，不能变成孩子16分。索取与拒绝两方不能合并，家长权限不能移给孩子。儿童姓名性别可按cast变化，普通转述可迁移；只被提及的人不要求新增其出场和台词。required_source_lines表示不同关键事实，不要求复述每条非关键问话。source_refs可引用有关turn.id辅助溯源，不用为引用数新增或重抽台词；实际意思由独立事实审核核对。所引用的quote是事实描述，应改成简洁自然的对白，不能整条照念叙述。关键条件、接受/拒绝、数字、否定和实际收束必须落实在种子。同一事实可以由多条等义短对白共同引用，不为引用数增加拍数；末条来源单元落实closing_turn_ids。允许witness_only旁观孩子作无新增事实短反应并标source_origin=synthetic；中性表演不是事件新增。intent是素材单元的对白意图或实际动作，不是定稿口播；observed事实可用动作单元落实，不发明角色声称。每个必保的可见状态须在实际种子有动作或对白依据，不可只在契约写。儿童长幼与性别称谓按固定人物关系整体映射，不因哥哥变弟弟而否决；索取/拒绝等事件分工仍保留。后续只对这份固定来源记录与实际输出，不重新识别视频人物或按影视记忆补剧情。'
 
+
+
+_SOURCE_FACT_RULES += _SINGLE_CHILD_DIALOGUE_RULES
 
 
 def _fact_text_model() -> str:
@@ -1768,7 +1781,7 @@ def build_scene_contract(
         DAILY_STORY_RELATION_RULE + "\n你是来源约束的金故事场景契约师。只输出契约JSON。"
         "保留原文关键事实、所有权、否定、问答方向和收束，禁止为套结构或双孩出场补事件。"
         "原文家长承担的实际问答和权限保留家长，不能交给孩子；旁白评论不变成角色。"
-        "依据原文规划真实发声功能；单孩源的第二孩仅允许按改编边界作具体听后反应并标witness_only，不用固定旁观套话补齐。"
+        "依据原文规划真实发声功能；单孩与家长源按单孩来源拆分规则把原孩子已有对白分给两孩，不加旁观套话或新剧情。"
         "角色表、remap_note、beat_chain、facts须一致，源稿称谓和映射后称谓须明确区分。"
         "拍摄角色仅允许昭昭、灿灿、妈妈、爸爸；来源称谓保留在来源及映射说明中，不能直接当作额外拍摄角色。"
         "只有不改变事件机制与亲属权限时才可映射，不得为满足演员表把成人职责交给孩子或虚构家长在场。"
@@ -1800,6 +1813,16 @@ def build_scene_contract(
                     raise
                 planning_feedback = str(exc)
                 continue
+        if source_role_ledger and source_role_ledger.get("source_actor_registry") is True:
+            from .source_record import child_dialogue_aliases
+            split = child_dialogue_aliases(source_role_ledger, data.get("source_role_cast") or {})
+            if split:
+                data["source_child_dialogue_split"] = split
+                for beat in data.get("beat_chain", []):
+                    if isinstance(beat, dict) and beat.get("speaker") in split:
+                        beat.pop("witness_only", None)
+                        if beat.get("source_origin") == "synthetic":
+                            beat.pop("source_origin")
         # 以库内 structure_type 为准，勿被 LLM 默认 C 带偏
         target_st = str(h3.get("structure_type") or "").strip().upper()
         if target_st:
@@ -1897,7 +1920,7 @@ def build_scene_contract(
             )
             if source_grounded and attempt == 0 and source_planning_errors:
                 planning_feedback = (
-                    "; ".join(errors) + "。回到完整来源重新规划；原事件角色保持来源支持，第二孩可以仅承担明确标记witness_only的听后反应，"
+                    "; ".join(errors) + "。回到完整来源重新规划；原事件角色保持来源支持，单孩与家长源将原孩子已有对白意图分给两孩，不能只补无意义旁观反应；其它来源的额外旁观位才标witness_only，"
                     "只合并同一说话人的相邻重复信息，不删不同事实/否定/因果/收束，不插空话或改结局。"
                     "上一版契约：" + json.dumps(data, ensure_ascii=False)
                 )

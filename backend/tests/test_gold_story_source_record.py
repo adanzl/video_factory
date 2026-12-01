@@ -245,19 +245,20 @@ def test_core_transport_failure_does_not_become_format_retry(monkeypatch):
     assert len(calls)==1
 
 
-@pytest.mark.parametrize("model",[None,"","deepseek-other"])
+@pytest.mark.parametrize("model",[None,"","qwen3.8-max"])
 def test_fact_text_route_does_not_silently_fall_back_to_another_model(monkeypatch,model):
     from types import SimpleNamespace
     from app.services.gold_story.collect import llm
-    monkeypatch.setattr(llm,"get_settings",lambda:SimpleNamespace(gold_story_transcript_repair_model=model))
+    monkeypatch.setattr(llm,"get_settings",lambda:SimpleNamespace(deepseek_model=model, gold_story_transcript_repair_model="qwen3.8-max"))
     with pytest.raises(ModelOutputError) as caught:llm._fact_text_model()
     assert caught.value.retryable is False
 
 
 def test_additional_witness_has_explicit_adaptation_identity_without_source_evidence():
-    ledger=source.compile_ledger(record());contract={"source_role_ledger":ledger,"source_role_cast":{"S1":"妈妈","S2":"灿灿"}}
-    result=source.audit_payload({"dialogue_seed":[{"speaker":"灿灿","intent":"确认原有事实"},
-                  {"speaker":"昭昭","intent":"哈哈哈","source_origin":"synthetic"}]},contract)
+    data=record();data["source"]["actors"][1]["kind"]="adult_other"
+    ledger=source.compile_ledger(data);contract={"source_role_ledger":ledger,"source_role_cast":{"S1":"妈妈","S2":"爸爸"}}
+    result=source.audit_payload({"dialogue_seed":[{"speaker":"爸爸","intent":"确认原有事实"},
+                   {"speaker":"昭昭","intent":"哈哈哈","source_origin":"synthetic"}]},contract)
     assert result["candidate"]["dialogue_seed"][1]["actor"]=="W1"
     assert result["adaptation_actors"][0]["source_origin"]=="synthetic"
     assert set(result["source_actors"])=={"S1","S2"}
@@ -319,7 +320,7 @@ def test_unreliable_optional_time_does_not_reextract_or_change_source_facts(tran
     assert source.get_record({}) == result and len(calls) == 1
 
 
-def test_fact_age_review_uses_actual_parent_cast_and_bounded_reasoning(monkeypatch):
+def test_fact_age_review_uses_actual_parent_cast_and_bounded_visible_json(monkeypatch):
     from app.services.gold_story.collect import llm
     ledger = source.compile_ledger(record())
     contract = {"source_grounded": True, "source_role_ledger": ledger,
@@ -341,7 +342,7 @@ def test_fact_age_review_uses_actual_parent_cast_and_bounded_reasoning(monkeypat
         dialogue_seed=[{"speaker": "妈妈", "intent": "我考了16分。"}], beat=[],
         scene_contract=contract, age_only=True)
     assert result["source_age_compatible"] and result["mapped_roles_age_compatible"]
-    assert calls[0][2]["thinking_enabled"] is True and calls[0][2]["max_tokens"] == 4096
+    assert calls[0][2]["thinking_enabled"] is False and calls[0][2]["max_tokens"] == 4096
     assert '父母为成年人' in calls[0][1] and '"S1"' in calls[0][1] and '"妈妈"' in calls[0][1]
 
 
@@ -367,3 +368,33 @@ def test_age_citation_is_optional_but_negative_semantic_decision_still_rejects(m
     assert result["source_age_evidence"] == result["mapped_age_evidence"] == ""
     assert result["age_evidence_diagnostics"]["source_age_evidence"] == {
         "status": "unverified", "reported_index": index, "reported_quote": None}
+
+
+@pytest.mark.parametrize("primary", ["昭昭", "灿灿"])
+def test_single_child_dialogue_split_keeps_source_identity_and_original_facts(primary):
+    ledger=source.compile_ledger(record());before=copy.deepcopy(ledger)
+    contract={"source_role_ledger":ledger,"source_role_cast":{"S1":"妈妈","S2":primary}}
+    result=source.audit_payload({"dialogue_seed":[{"speaker":"昭昭","intent":"妈妈你考了多少分？"},
+        {"speaker":"灿灿","intent":"16分啊。"},{"speaker":"妈妈","intent":"我进房间了。"}]},contract)
+    assert [row["actor"] for row in result["candidate"]["dialogue_seed"]]==["S2","S2","S1"]
+    assert result["adaptation_actors"]==[]
+    assert result["child_dialogue_split"]["actor_aliases"]=={"昭昭":"S2","灿灿":"S2"}
+    assert ledger==before
+    assert result["candidate"]["dialogue_seed"][0]["intent_or_action"]=="妈妈你考了多少分？"
+
+
+def test_two_source_children_keep_distinct_owners_in_audit():
+    data=record();data["source"]["actors"].append({"id":"S3","kind":"child","label":"另一个孩子"})
+    ledger=source.compile_ledger(data);contract={"source_role_ledger":ledger,"source_role_cast":{"S1":"妈妈","S2":"昭昭","S3":"灿灿"}}
+    result=source.audit_payload({"dialogue_seed":[{"speaker":"昭昭","intent":"我先来"},{"speaker":"灿灿","intent":"我拒绝"}]},contract)
+    assert result["child_dialogue_split"]=={}
+    assert [row["actor"] for row in result["candidate"]["dialogue_seed"]]==["S2","S3"]
+
+
+@pytest.mark.parametrize("case", ["no_parent","second_actor_already_cast","legacy"])
+def test_child_dialogue_split_never_merges_another_owner_or_changes_legacy(case):
+    ledger=source.compile_ledger(record());cast={"S1":"妈妈","S2":"昭昭"}
+    if case=="no_parent":ledger["roles"]["S1"]["kind"]="adult_other";cast["S1"]="灿灿"
+    elif case=="second_actor_already_cast":ledger["roles"]["S3"]={"kind":"adult_other"};cast["S3"]="灿灿"
+    else:ledger["source_actor_registry"]=False
+    assert source.child_dialogue_aliases(ledger,cast)=={}

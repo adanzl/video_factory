@@ -223,11 +223,34 @@ def save_reviewed(descriptor: dict[str, Any], original: dict[str, Any], correcte
     return reviewed
 
 
+def child_dialogue_aliases(ledger: dict[str, Any], cast: dict[str, str]) -> dict[str, str]:
+    """A single source child's dialogue can be shared by both product children."""
+    if ledger.get("source_actor_registry") is not True:
+        return {}
+    roles = ledger.get("roles") or {}
+    children = [owner for owner, role in roles.items() if role.get("kind") == "child"]
+    if len(children) != 1:
+        return {}
+    owner = children[0]
+    primary = cast.get(owner)
+    if primary not in {"昭昭", "灿灿"}:
+        return {}
+    other = "灿灿" if primary == "昭昭" else "昭昭"
+    if other in cast.values() or not any(
+        actor in {"妈妈", "爸爸"} and source in roles and roles[source].get("kind") != "child"
+        for source, actor in cast.items()
+    ):
+        return {}
+    return {"昭昭": owner, "灿灿": owner}
+
+
 def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str, Any]:
     """Canonical source IDs make actor ownership directly comparable, without a new inference."""
     ledger = contract["source_role_ledger"]
     source_cast = contract.get("source_role_cast") or {}
     inverse = {actor: owner for owner, actor in source_cast.items()}
+    child_aliases = child_dialogue_aliases(ledger, source_cast)
+    inverse.update(child_aliases)
     adaptation=[]
     for name in ("昭昭","灿灿"):
         rows=[row for row in payload.get("dialogue_seed",[]) if isinstance(row,dict) and row.get("speaker")==name]
@@ -254,6 +277,8 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
                                     "source_grounded", "source_type", "story_type", "banned_literals"}}
         return value
     return {"source_actors": ledger["roles"], "adaptation_actors":adaptation, "actor_aliases":inverse,
+            "child_dialogue_split": {"actor_aliases": child_aliases,
+                "policy": "仅共享原孩子的已有对白意图，不是旁观者；可分担原回答和收束。不得新增事实、姐弟对立、复制物品或把家长行为交给孩子；原有动作、数量与物权仍逐项核对。"} if child_aliases else {},
             "source_facts": [{"id":row["id"], "text":row["quote"],
                               "claim_status":row.get("source_fact_kind") if row.get("source_fact_kind") in {"allegation", "denial"} else "source_event",
                               "actor_ids":row.get("fact_actor_ids", [])} for row in ledger["turns"]],
