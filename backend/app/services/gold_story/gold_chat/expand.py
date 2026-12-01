@@ -2159,10 +2159,28 @@ def _source_plan_skeleton(
             load[int(plan[pair[0]-1]["beat"])],
             abs(2 * pair[0] - len(plan)), pair[0],
         ), default=None)
-        if insertion is None:
+        if insertion is not None:
+            i, kid = insertion
+            plan.insert(i, reaction(int(plan[i - 1]["beat"]), kid))
+            continue
+        # Two children already alternate, so a single inserted child cannot
+        # differ from both neighbours. A pair can: A, [B reacts, A replies], B.
+        # These are still unvoiced reaction slots, not extra source facts;
+        # the normal intent, chronology, repetition and final reviews all run.
+        pairs = [(i, first, second) for i in range(1, len(plan))
+                 for first in kids for second in kids
+                 if first != plan[i - 1]["speaker"] and second != first
+                 and second != plan[i]["speaker"]]
+        pair = min(pairs, key=lambda item: (
+            plan[item[0]-1]["role"] != "content" or plan[item[0]]["role"] != "content",
+            load[int(plan[item[0]-1]["beat"])],
+            abs(2 * item[0] - len(plan)), item[0],
+        ), default=None)
+        if pair is None:
             raise GoldChatContractError("perbeat: 完整素材与交替约束下仍无法排满12句")
-        i, kid = insertion
-        plan.insert(i, reaction(int(plan[i - 1]["beat"]), kid))
+        i, first, second = pair
+        bid = int(plan[i - 1]["beat"])
+        plan[i:i] = [reaction(bid, first), reaction(bid, second)]
     if len(plan) > chat_line_cap(str(scene_contract.get("story_type") or "")):
         raise GoldChatContractError("perbeat: 素材分句后超过类型句数上限")
     return plan

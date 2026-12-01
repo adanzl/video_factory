@@ -7320,3 +7320,35 @@ def test_source_revision_editor_sees_compression_budget_for_global_only_failure(
     tasks=json.loads(prompt.split("【需要改写】",1)[1].split("\n【只读全文上下文】",1)[0])
     assert tasks[0]["compression_target"] is None
     assert tasks[1]["compression_target"] is not None
+
+
+@pytest.mark.parametrize("count", [3, 4, 5, 6, 8, 10, 11])
+def test_two_child_source_plan_can_add_reaction_pairs_without_new_source_facts(count):
+    from copy import deepcopy
+    speakers=["昭昭" if i%2==0 else "灿灿" for i in range(count)]
+    beats=[{"speaker":sp,"intent":f"来源事件{i}的原有发言"} for i,sp in enumerate(speakers,1)]
+    seed=[{**beat,"source_refs":[i],"source_origin":"source"} for i,beat in enumerate(beats,1)]
+    contract={"characters":["昭昭","灿灿"],"story_type":"N","mom_lines_max":0,"dad_lines_max":0,"parent_lines_max":0}
+    before=deepcopy((contract,beats,seed))
+    plan=gex._source_plan_skeleton(contract,beats,seed)
+    assert 12<=len(plan)<=13
+    assert (contract,beats,seed)==before
+    assert all(left["speaker"]!=right["speaker"] for left,right in zip(plan,plan[1:]))
+    content=[row for row in plan if row["role"]=="content"]
+    assert [row["source_seed_ids"] for row in content]==[[i] for i in range(1,count+1)]
+    assert [row["speaker"] for row in content]==speakers
+    assert plan[0]["role"]==plan[-1]["role"]=="content"
+    assert plan[-1]["source_seed_ids"]==[count]
+    assert all(row["source_seed_ids"]==[] for row in plan if row["role"]=="reaction")
+    mapping={str(i):[ref for row in plan if row["beat"]==i for ref in row["source_seed_ids"]] for i in range(1,count+1)}
+    _,errors=gex._validate_source_line_plan({"lines":plan,"beat_sources":mapping},scene_contract=contract,beat_chain=beats,seed=seed,validate_intents=False)
+    assert errors==[]
+
+
+def test_source_reaction_pair_cannot_invent_a_missing_second_child():
+    from app.services.gold_story.gold_chat.repair import GoldChatContractError
+    contract={"characters":["昭昭"],"story_type":"N"}
+    beats=[{"speaker":"昭昭","intent":"原有一条发言"}]
+    seed=[{**beats[0],"source_origin":"source"}]
+    with pytest.raises(GoldChatContractError,match="无法排满12句"):
+        gex._source_plan_skeleton(contract,beats,seed)
