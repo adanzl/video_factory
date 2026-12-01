@@ -507,3 +507,37 @@ def test_binding_note_is_a_projection_of_cast_not_a_second_role_catalog():
     note=source.cast_note(ledger,{"S1":"妈妈","S2":"昭昭"})
     assert "S1" in note and "妈妈（成年演员）" in note and "昭昭（儿童演员）" in note
     assert "不增加新问答" in note
+
+
+def test_source_reviewed_cast_is_read_only_and_invalidated_by_source_hash():
+    data=record();data["review"]={"casting":{"source_record_hash":data["record_hash"],"cast":{"S1":"妈妈","S2":"昭昭"},"notes":"原权限保留"}}
+    assert source.compile_ledger(data)["source_cast_review"]["cast"]=={"S1":"妈妈","S2":"昭昭"}
+    data["review"]["casting"]["source_record_hash"]="different source"
+    assert source.compile_ledger(data)["source_cast_review"]=={}
+
+
+def test_core_payload_marks_optional_reactions_and_actual_closing_separately():
+    data=record();data["source"]["facts"].append({"actor_ids":["S2"],"text":"旁观微笑","kind":"observed","required":False,"evidence_time_sec":5})
+    ledger=source.compile_ledger(data);value=source.audit_payload({"dialogue_seed":[]},
+        {"source_role_ledger":ledger,"source_role_cast":{"S1":"妈妈","S2":"昭昭"}})
+    assert value["source_facts"][-1]["required"] is False and value["source_facts"][-1]["closing"] is False
+    assert value["source_facts"][1]["required"] is True and value["source_facts"][1]["closing"] is True
+
+
+def test_reviewed_cast_never_approves_new_factual_errors(monkeypatch):
+    from app.services.gold_story.collect import llm
+    data=record();cast={"S1":"妈妈","S2":"昭昭"}
+    data["review"]={"casting":{"source_record_hash":data["record_hash"],"cast":cast,"notes":"核定来源年龄分工，候选未审批","source_age_compatible":True}}
+    ledger=source.compile_ledger(data);contract={"source_grounded":True,"material_plan":True,"source_role_ledger":ledger,"source_role_cast":cast}
+    calls=[]
+    def chat(system,user,**kwargs):
+        calls.append(system)
+        if len(calls)==1:
+            return {"pass":True,"sibling_fit":.9,"age_fit":.9,"conflict_usable":.9,"mapping_fit":.9,"reject_reasons":[]}
+        return {"core_event_supported":False,"core_event_reason":"把妈妈16分改成昭昭16分", "repair_scope":"seed", "missing_source_facts":[],
+            "unsupported_output_facts":[{"output_path":"candidate.dialogue_seed[0]","difference":"成绩所有人改变"}]}
+    monkeypatch.setattr(llm,"_chat_json",chat);monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
+    result=llm.audit_story_fit(video_title="成绩",title="成绩",story_raw=source.story_text(data),conflict_core="成绩",
+        mechanism="M1",structure_type="A",speaker_map_note="固定分工",dialogue_seed=[{"speaker":"昭昭","intent":"我考了16分"}],beat=[],scene_contract=contract)
+    assert len(calls)==2 and result["pass"] is False and result["core_event_supported"] is False
+    assert result["age_check_basis"]["kind"]=="source_reviewed_cast" and result["core_event_issues"]

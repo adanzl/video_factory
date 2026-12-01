@@ -200,7 +200,11 @@ def compile_ledger(record: dict[str, Any]) -> dict[str, Any]:
     kinds=[roles[actor]["kind"] for actor in required_actors]
     if len(required_actors)>4 or kinds.count("parent")>2 or kinds.count("child")>2:
         raise SourceRejected("source_cast_capacity_unavailable: 固定四人无法一一承接本事件必需人物；不能合并对立方或把家长交给孩子")
+    approved = (record.get("review") or {}).get("casting") or {}
+    if approved.get("source_record_hash") != record["record_hash"]:
+        approved = {}
     return {"version":VERSION,"source_hash":record["record_hash"],"evidence_hash":record["input_video_sha256"],
+        "source_cast_review": approved,
         "roles":roles,"turns":turns,"required_source_lines":required,"closing_turn_ids":data["closing_fact_indices"],
         "source_actor_registry":True,"required_source_actor_ids":required_actors,
         "source_story":story_text(record),
@@ -220,7 +224,8 @@ def story_text(record: dict[str, Any]) -> str:
 
 
 def save_reviewed(descriptor: dict[str, Any], original: dict[str, Any], corrected: dict[str, Any],
-                  *, observations: list[dict[str, Any]]) -> dict[str, Any]:
+                  *, observations: list[dict[str, Any]], casting: dict[str, str] | None = None,
+                  adaptation_notes: str = "", source_age_compatible: bool = False) -> dict[str, Any]:
     """Correct source data once with original-media observations; retain the model proposal and receipt."""
     media = source_media.prepare(descriptor)
     if original.get("input_video_sha256") != media["original_sha256"] or original.get("record_hash") != _content_hash(original):
@@ -235,6 +240,12 @@ def save_reviewed(descriptor: dict[str, Any], original: dict[str, Any], correcte
         "reviewer": "codex_source_review", "base_record_hash": original["record_hash"],
         "basis": "original_media_observations", "observations": observations}}
     reviewed["record_hash"] = _content_hash(reviewed)
+    if casting is not None:
+        from .source_roles import validate_cast
+        checked = validate_cast(casting, compile_ledger(reviewed))
+        reviewed["review"]["casting"] = {"source_record_hash": reviewed["record_hash"],
+            "cast": checked, "notes": adaptation_notes, "basis": "source_media_and_content_review",
+            "source_age_compatible": source_age_compatible is True}
     _atomic(Path(media["prepared_path"]).parent / (VERSION + ".reviewed.json"), reviewed)
     return reviewed
 
@@ -345,10 +356,12 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
                 "policy": "同一来源儿童可对应两个不同目标演员；同S编号不等于两目标演员是同一身体或在对自己说话，以target_actor/target_addressee判目标人物。只共享已有对白意图，不新增事实、姐弟对立、物品数量或转移家长行为。"} if child_aliases else {},
             "source_facts": [{"id":row["id"], "text":row["quote"],
                               "claim_status":row.get("source_fact_kind") if row.get("source_fact_kind") in {"allegation", "denial"} else "source_event",
-                              "actor_ids":row.get("fact_actor_ids", []), "performer_ids":row.get("performer_ids",row.get("fact_actor_ids", []))} for row in ledger["turns"]],
+                              "actor_ids":row.get("fact_actor_ids", []), "performer_ids":row.get("performer_ids",row.get("fact_actor_ids", [])),
+                              "required":row["source_line"] in ledger["required_source_lines"] or row["id"] in ledger["closing_turn_ids"],
+                              "closing":row["id"] in ledger["closing_turn_ids"]} for row in ledger["turns"]],
             "required_fact_ids":ledger["required_source_lines"], "closing_fact_ids":ledger["closing_turn_ids"],
             "candidate":canonical({key:value for key,value in payload.items() if key not in {"transcript", "story_raw"}}),
-            "actor_cast":effective_cast,
+            "actor_cast":effective_cast, "source_cast_review":ledger.get("source_cast_review") or {},
             "target_profiles": {"昭昭": {"age_group": "child", "age": 7}, "灿灿": {"age_group": "child", "age": 10},
                                 "妈妈": {"age_group": "adult"}, "爸爸": {"age_group": "adult"}},
             "cast_policy": "目标名字为固定演员标签。成年演员可饰来源成人店员/裁判/长辈等角色；标签不新增源中不存在的亲属关系，来源原亲属权限仍保留。"}
