@@ -625,3 +625,30 @@ def test_expand_rebinds_actual_dialogue_after_local_patch_before_each_validation
     assert calls["validate"]==mutate_on
     assert len(review_calls)==2
     assert structure.source_structure_evidence(result)
+
+
+@pytest.mark.parametrize("overflow", [False, True])
+def test_source_semantic_spot_repair_preserves_publication_length_without_length_error(monkeypatch, overflow):
+    import json
+    from app.services.gold_story.gold_chat import expand
+    text="原"*17+"。"
+    story={"story_type":"N","source_raw":"完整原片事实","dialogue":[{"speaker":"昭昭" if i%2 else "灿灿","line":text} for i in range(1,13)],
+        "gold_source_line_plan":[{"line":i,"speaker":"昭昭" if i%2 else "灿灿","role":"content","source_seed_ids":[i]} for i in range(1,13)]}
+    if overflow:
+        story["dialogue"]=[{"speaker":"昭昭" if i%2 else "灿灿","line":text} for i in range(1,21)]
+        story["gold_source_line_plan"]=[{"line":i,"speaker":"昭昭" if i%2 else "灿灿","role":"content","source_seed_ids":[i]} for i in range(1,21)]
+    original=copy.deepcopy(story);calls=[]
+    def respond(system,user,**kwargs):
+        request=json.loads(user);calls.append(request)
+        assert request["character_budget"]["min_chars"]==216
+        assert request["character_budget"]["max_chars"]==370
+        if len(calls)==1:
+            return {"fixes":[{"no":1,"line":"改"*23+"。"},{"no":2,"line":"改"*23+"。"}]} if overflow else {"fixes":[{"no":1,"line":"我把话说清楚。好。"}]}
+        return {"fixes":[{"no":1,"line":"改"*17+"。"}]}
+    monkeypatch.setattr(expand,"_chat_json",respond)
+    result=expand._fix_chat_with_llm(story,"第1句指代须明确",banned_literals=[])
+    assert sum(len(row["line"]) for row in result["dialogue"])>=216
+    assert story==original
+    assert len(calls)==2
+    assert calls[1]["previous_rejected_fixes"]
+    assert ("正文总字数须≤370" if overflow else "正文总字数须≥216") in calls[1]["errors"]

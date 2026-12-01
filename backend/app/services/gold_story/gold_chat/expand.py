@@ -619,6 +619,13 @@ def _fix_chat_with_llm(
                       for no in sorted(targets) if 1 <= no <= len(original)]
         minimums = [int(n) for n in re.findall(r"正文总字数须≥(\d+)", errors)]
         maximums = [int(n) for n in re.findall(r"正文总字数须≤(\d+)", errors)]
+        from app.services.gold_story.gold_chat.validate import gold_chat_effective_min_chars
+        from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN
+        if len(original) >= CHAT_LINE_COUNT_MIN:
+            # A semantic repair must preserve the same publication length
+            # limits even when the latest error mentions only semantics.
+            minimums.append(gold_chat_effective_min_chars(original))
+            maximums.append(DAILY_STORY_BODY_CHARS_MAX)
         character_budget = {"current_chars": sum(len(str(row.get("line") or "").strip()) for row in original),
                             "min_chars": max(minimums) if minimums else None,
                             "max_chars": min(maximums) if maximums else None}
