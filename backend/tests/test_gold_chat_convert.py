@@ -7488,3 +7488,74 @@ def test_rebuilt_source_audit_execution_failure_does_not_become_content_approval
     monkeypatch.setattr(review,"audit_story",fail)
     with pytest.raises(llm.ModelOutputError,match="provider response incomplete"):
         gc._audit_rebuilt_source_mapping(row,h3={},contract=contract,seed=seed,seed_metadata={},source_title="",conflict_core="")
+
+
+
+def _compact_source_review_fixture():
+    story={"dialogue":[{"speaker":"昭昭","line":"我选的就是这个小汽车。"}],
+           "gold_source_line_plan":[{"line":1,"speaker":"昭昭","role":"content","source_seed_ids":[7]}]}
+    raw={"issues":[],"source_audit":[{"line":1,"pass":True,"quote":"我选的就是这个小汽车","reason":"现有选择对象和发言人一致"}],
+         "humor":{"funny_score":12,"best_moment":"我选的就是这个小汽车","humor_type":"natural"}}
+    return story,raw
+
+
+def test_source_audit_binds_omitted_plan_metadata_without_changing_verdict_or_evidence():
+    from copy import deepcopy
+    from app.services.daily_story.review import _validate_source_audit,_source_audit_failures
+    story,raw=_compact_source_review_fixture();before=deepcopy(story);raw["source_audit"][0]["pass"]=False
+    assert _validate_source_audit(raw,story)==""
+    item=raw["source_audit"][0]
+    assert item["role"]=="content" and item["source_seed_ids"]==[7] and item["pass"] is False
+    assert _source_audit_failures(raw)[0]["desc"]==item["reason"]
+    item["source_seed_ids"].append(999)
+    assert story==before
+
+
+@pytest.mark.parametrize("field,value",[("role","reaction"),("role",None),("source_seed_ids",[]),
+    ("source_seed_ids",[True]),("source_seed_ids",["7"]),("line",True),("line",2),
+    ("pass","true"),("quote","另一句原文"),("reason","")])
+def test_compact_source_audit_still_rejects_wrong_identity_or_missing_actual_judgment(field,value):
+    from app.services.daily_story.review import _validate_source_audit
+    story,raw=_compact_source_review_fixture();raw["source_audit"][0][field]=value
+    assert _validate_source_audit(raw,story)
+
+
+@pytest.mark.parametrize("passed",[True,False])
+def test_compact_source_audit_completes_real_review_path_with_one_call(monkeypatch,passed):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from app.services.daily_story.review import run_export_semantic_review
+    from app.services.llm import llm_mgr
+    story,raw=_compact_source_review_fixture();raw["source_audit"][0]["pass"]=passed;calls=[]
+    def respond(system,user,**kwargs):calls.append(user);return deepcopy(raw),None
+    monkeypatch.setattr(llm_mgr,"_get_client",lambda:SimpleNamespace(_chat_json=respond))
+    result=run_export_semantic_review("选择玩具",story)
+    assert result.completed and len(calls)==1
+    assert bool(result.issues) is (not passed)
+    if not passed:assert result.issues[0]["source_audit_failed"] is True
+    assert '{"line":行号,"pass":true或false' in calls[0]
+
+
+
+@pytest.mark.parametrize("outer_seconds",[0,5,120])
+@pytest.mark.parametrize("provider_fails",[False,True])
+def test_export_review_call_caps_existing_deadline_and_always_restores_context(monkeypatch,outer_seconds,provider_fails):
+    from copy import deepcopy
+    from time import monotonic
+    from types import SimpleNamespace
+    from app.services.daily_story.review import run_export_semantic_review
+    from app.services.llm import llm_mgr
+    from app.services.llm.llm_mgr import llm_deadline
+    story,raw=_compact_source_review_fixture();deadline=monotonic()+outer_seconds if outer_seconds else 0.0
+    token=llm_deadline.set(deadline);calls=[]
+    def respond(*args,**kwargs):
+        remaining=llm_deadline.get()-monotonic();calls.append(remaining)
+        assert 0<remaining<=min(outer_seconds or 60,60)
+        if provider_fails:raise RuntimeError("temporary provider connection failure")
+        return deepcopy(raw),None
+    monkeypatch.setattr(llm_mgr,"_get_client",lambda:SimpleNamespace(_chat_json=respond))
+    try:
+        result=run_export_semantic_review("选择玩具",story)
+        assert result.completed is (not provider_fails) and len(calls)==1
+        assert llm_deadline.get()==deadline
+    finally:llm_deadline.reset(token)

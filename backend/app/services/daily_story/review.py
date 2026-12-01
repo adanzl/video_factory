@@ -1574,13 +1574,17 @@ def _validate_source_audit(raw: dict[str, Any], story: dict[str, Any]) -> str:
     for expected, item in zip(plan, audit):
         no = expected.get("line")
         if (not isinstance(item, dict) or type(item.get("line")) is not int
-                or item.get("line") != no or item.get("role") != expected.get("role")
-                or item.get("source_seed_ids") != expected.get("source_seed_ids")):
+                or item.get("line") != no
+                or ("role" in item and item["role"] != expected.get("role"))
+                or ("source_seed_ids" in item and (
+                    not isinstance(item["source_seed_ids"], list)
+                    or any(type(ref) is not int for ref in item["source_seed_ids"])
+                    or item["source_seed_ids"] != expected.get("source_seed_ids")))):
             keys = ("line", "role", "source_seed_ids")
             return ("source_audit 行号、角色类型、素材编号须与来源计划逐项一致；"
                     f"第{no}行期望{json.dumps({k: expected.get(k) for k in keys}, ensure_ascii=False)}，"
                     f"实际{json.dumps({k: item.get(k) for k in keys} if isinstance(item, dict) else item, ensure_ascii=False)}")
-        if not isinstance(no, int) or not 1 <= no <= len(rows):
+        if type(no) is not int or not 1 <= no <= len(rows):
             return "来源计划行号越界"
         line = str(rows[no - 1].get("line") or "")
         quote = str(item.get("quote") or "")
@@ -1590,6 +1594,11 @@ def _validate_source_audit(raw: dict[str, Any], story: dict[str, Any]) -> str:
             return f"source_audit 第{no}行缺少布尔判定 pass"
         if str(rows[no - 1].get("speaker") or "") != expected.get("speaker"):
             return f"第{no}行说话人偏离锁定素材计划"
+    # The plan owns role/source IDs. A line's verdict and actual quote stay
+    # model-owned; optional legacy echoes must still match when supplied.
+    for expected, item in zip(plan, audit):
+        item["role"] = expected.get("role")
+        item["source_seed_ids"] = list(expected.get("source_seed_ids") or [])
     pairs = _source_repeat_pairs(story)
     if pairs:
         repeated = raw.get("source_repeat_audit")
@@ -1672,6 +1681,8 @@ def run_export_semantic_review(
 
     from app.services.llm import llm_mgr
 
+    from app.services.llm.llm_mgr import llm_deadline
+
     client = llm_mgr._get_client()
     chat_json_raw = getattr(client, "_chat_json", None)
     if not callable(chat_json_raw):
@@ -1694,12 +1705,19 @@ def run_export_semantic_review(
     evidence_fix_used = False
     for attempt in range(max_calls):
         try:
-            raw, _ = chat_json(
-                system,
-                review_user,
-                thinking_enabled=False,
-                temperature=0.0,
-            )
+            from time import monotonic
+            outer_deadline = llm_deadline.get()
+            call_deadline = monotonic() + 60.0
+            token = llm_deadline.set(min(outer_deadline, call_deadline) if outer_deadline else call_deadline)
+            try:
+                raw, _ = chat_json(
+                    system,
+                    review_user,
+                    thinking_enabled=False,
+                    temperature=0.0,
+                )
+            finally:
+                llm_deadline.reset(token)
         except Exception as exc:
             err = str(exc) or "LLM 调用失败"
             # _chat_json 内部已经对坏 JSON 做过一次格式重试；若两次都只是
@@ -2288,8 +2306,9 @@ def build_review_prompts(
             "问答即使有共同词也可能答非所问，没有共同词也可能通过代词自然承接。"
             "仍按现有硬伤类别报告问题，不能因有素材编号就认定内容合格。\n"
             "此外必须输出顶层 source_audit 数组，严格按计划每行一个对象："
-            '{"line":行号,"role":"content或reaction","source_seed_ids":[素材编号],'
-            '"pass":true或false,"quote":"该行实际原文引文","reason":"判定依据"}。'
+            '{"line":行号,"pass":true或false,"quote":"该行实际原文引文","reason":"判定依据"}。'
+            "每行的role与source_seed_ids由程序按锁定计划关联，不返回或重分这些标识；"
+            "仍须按计划中content/reaction的各自要求逐行独立判断。"
             "content逐项核对完整素材与人物归属，reaction核对衔接、无新事实、非重复、非空转；"
             "reaction的reason须写明所依据的前文事实，以及评价为何成立，不能只写‘衔接自然、无新事实’等通用结论。"
             "每行均检查问答自然、句子完整、不是舞台旁白。缺项不能通过，问题仍须写入issues。\n"
