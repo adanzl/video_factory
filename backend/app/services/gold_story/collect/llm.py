@@ -1592,10 +1592,12 @@ _SOURCE_FACT_RULES = '【固定来源事实模式，优先于逐字发言规则�
 
 
 def _fact_text_model() -> str:
-    model=str(get_settings().gold_story_transcript_repair_model or "").strip()
-    if not model.lower().startswith("qwen"):
-        error=ModelOutputError("source facts requires configured Qwen text model")
-        error.retryable=False
+    # Source facts are already text. Reuse the primary DeepSeek model through
+    # the configured client; the transcript-repair override is not this route.
+    model = str(get_settings().deepseek_model or "").strip()
+    if not model.lower().startswith("deepseek"):
+        error = ModelOutputError("source facts requires configured DeepSeek text model")
+        error.retryable = False
         raise error
     return model
 
@@ -1634,9 +1636,9 @@ def structurize_story(
     source_model = (_fact_text_model() if source_role_ledger and source_role_ledger.get("source_actor_registry") is True
                     else get_settings().gold_story_transcript_repair_model if source_transcript else None)
     if source_model:
-        # 原片事实模式用一次有限推理辨识结构，兼容文本沿用原有调用策略。
+        # 固定事实用可见JSON输出，避免DS把输出预算耗尽在推理内容上。
         fact_mode=bool(source_role_ledger and source_role_ledger.get("source_actor_registry") is True)
-        data = _chat_json(_H3_SYSTEM, user, thinking_enabled=fact_mode, model=source_model,
+        data = _chat_json(_H3_SYSTEM, user, thinking_enabled=False, model=source_model,
                           **({"max_tokens":4096} if fact_mode else {}))
     else:
         try:
@@ -2623,7 +2625,7 @@ def _audit_story_fit_once(
         user += "\n【改编与事实的边界】\n" + _SOURCE_ADAPTATION_RULES
     age_options: dict[str, Any] = {}
     if (contract.get("source_role_ledger") or {}).get("source_actor_registry") is True:
-        age_options.update(model=_fact_text_model(), thinking_enabled=True, max_tokens=4096)
+        age_options.update(model=_fact_text_model(), thinking_enabled=False, max_tokens=4096)
         from .source_record import audit_payload
         aligned = audit_payload({"dialogue_seed": dialogue_seed}, contract)
         user += "\n【实际演员绑定：父母为成年人，只审对应角色实际承担的行为】\n" + json.dumps(
@@ -2722,7 +2724,7 @@ def _audit_story_fit_once(
                 core_options["model"] = _fact_text_model()
                 core_options["max_tokens"] = 4096
             core_data = _core_chat_json(core_system, json.dumps(core_payload, ensure_ascii=False),
-                                   thinking_enabled=bool((contract.get("source_role_ledger") or {}).get("source_actor_registry") is True), **core_options)
+                                   thinking_enabled=False, **core_options)
         if isinstance(core_data.get("repair_scope"), str) and core_data["repair_scope"] in {"seed", "contract", "structure"}:
             repair_scope = core_data["repair_scope"]
         core_supported = _response_bool(core_data, "core_event_supported", "H4a core event")

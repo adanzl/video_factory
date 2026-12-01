@@ -2165,3 +2165,46 @@ def test_cast_correction_is_owned_once_and_semantic_failure_is_content_rejection
         assert "source_mapping_unavailable" in str(caught.value)
         assert caught.value.diagnostics["source_role_cast"] == cast
     else: assert caught.value.retryable is False
+
+
+@pytest.mark.parametrize("primary", ["deepseek-v4.1-flash", "deepseek-v4-flash"])
+def test_formal_collection_uses_primary_deepseek_not_transcript_repair_override(monkeypatch, primary):
+    from types import SimpleNamespace
+    monkeypatch.setattr(llm_steps, "get_settings", lambda: SimpleNamespace(
+        deepseek_model=primary, gold_story_transcript_repair_model="qwen3.8-max"))
+    calls = []
+    def chat(_system, _user, **options):
+        calls.append(options)
+        return {"clips": [{"start_index": 1, "end_index": 2, "reason": "完整事件"}]}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    llm_steps.select_collection_clips([
+        {"start": 0, "end": 5, "text": "起因"},
+        {"start": 6, "end": 10, "text": "结果"},
+    ], duration_sec=800)
+    assert len(calls) == 1 and calls[0]["model"] == primary
+
+
+@pytest.mark.parametrize("primary", [None, "", "qwen3.8-max"])
+def test_fact_text_route_does_not_silently_fall_back_to_qwen(monkeypatch, primary):
+    from types import SimpleNamespace
+    monkeypatch.setattr(llm_steps, "get_settings", lambda: SimpleNamespace(
+        deepseek_model=primary, gold_story_transcript_repair_model="qwen3.8-max"))
+    with pytest.raises(llm_steps.ModelOutputError, match="configured DeepSeek") as caught:
+        llm_steps._fact_text_model()
+    assert caught.value.retryable is False
+
+
+def test_fixed_fact_structure_uses_primary_ds_visible_json_budget(monkeypatch):
+    from types import SimpleNamespace
+    monkeypatch.setattr(llm_steps, "get_settings", lambda: SimpleNamespace(
+        deepseek_model="deepseek-v4.1-flash", gold_story_transcript_repair_model="qwen3.8-max"))
+    calls = []
+    def chat(_system, _user, **options):
+        calls.append(options)
+        return {"title": "借书", "mechanism": "M4", "structure_type": "G",
+                "beat": ["借课本", "追问旧书", "回应追问", "答应找书"],
+                "structure_confidence": .9}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    llm_steps.structurize_story(title="借书", story_raw="弟弟借课本，姐姐追问后答应找书。",
+        source_transcript="固定原片事实", source_role_ledger={"source_actor_registry": True})
+    assert calls == [{"model": "deepseek-v4.1-flash", "thinking_enabled": False, "max_tokens": 4096}]
