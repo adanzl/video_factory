@@ -590,7 +590,7 @@ def _fix_chat_with_llm(
         shape_targets = [{"no": i, "current_chars": len(str(row.get("line") or "")),
                           "compression_target": 22}
                          for i, row in enumerate(original, 1) if len(str(row.get("line") or "")) > 24]
-        from app.services.gold_story.gold_chat.prompts import _source_growth_targets
+        from app.services.gold_story.gold_chat.prompts import _source_growth_targets, _source_compression_targets
         plan_rows = story.get("gold_source_line_plan") or []
         if len(plan_rows) != len(original):
             raise ValueError("来源计划与正文行数不一致，须重建来源计划后再修稿")
@@ -601,6 +601,15 @@ def _fix_chat_with_llm(
         )
         shape_targets.extend({"no": no, "current_chars": len(str(original[no - 1].get("line") or "")),
                               "suggested_chars": size} for no, size in growth.items())
+        compression = _source_compression_targets(plan_rows,
+            {i: str(row.get("line") or "") for i, row in enumerate(original, 1)}, [(0, "全文", errors)])
+        for no, size in compression.items():
+            target = next((item for item in shape_targets if item["no"] == no), None)
+            if target is None:
+                shape_targets.append({"no": no, "current_chars": len(str(original[no - 1].get("line") or "")),
+                                      "compression_target": size})
+            else:
+                target["compression_target"] = min(int(target.get("compression_target") or size), size)
         targets = {int(no) for group in re.findall(r"第\[?([0-9,，、 ]+)\]?句", errors) for no in re.findall(r"\d+", group)}
         targets.update(item["no"] for item in shape_targets)
         edit_tasks = [{"no": no, "role": plan_rows[no - 1].get("role"),

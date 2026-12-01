@@ -7274,3 +7274,49 @@ def test_verified_legacy_f_stop_closing_is_not_mistaken_for_unearned_soft_tail()
     assert "无破功软收" not in story["quality"]["structure_cons"]
     assert _validate_source_audit({"issues":[]},story)
     assert not punchline_close_exempts_limp_soft(["F来源结构未通过"],profile_code="F")
+
+
+def test_whole_source_compression_targets_reactions_without_editing_original_text():
+    from copy import deepcopy
+    from app.services.gold_story.gold_chat.prompts import _source_compression_targets
+    slots=[{"role":"content"},{"role":"reaction","source_plan":True},{"role":"content"}]
+    filled={1:"甲"*20,2:"乙"*21,3:"丙"*20};before=deepcopy((slots,filled))
+    targets=_source_compression_targets(slots,filled,[(0,"全文","正文总字数须≤60，当前61")])
+    assert set(targets)=={2} and 8<=targets[2]<21
+    assert sum(targets.get(i,len(line)) for i,line in filled.items())<=60
+    assert (slots,filled)==before
+    assert _source_compression_targets(slots,filled,[(0,"全文","正文总字数须≥100")])=={}
+    assert _source_compression_targets(slots,filled,[(0,"全文","正文总字数须≤70")])=={}
+
+
+def test_global_source_compression_gives_editor_a_real_line_when_every_line_fits(monkeypatch):
+    import json
+    story={"source_raw":"孩子请求妈妈先听自己说完。", "dialogue":[
+        {"speaker":"昭昭","line":"妈妈，你能不能先听我说完这些话呀。"},
+        {"speaker":"灿灿","line":"妈妈，这件事情你先听昭昭说完呀。"}],
+        "gold_source_line_plan":[{"line":1,"role":"content"},{"line":2,"role":"reaction"}]}
+    total=sum(len(row["line"]) for row in story["dialogue"]);ceiling=total-1;seen=[]
+    def respond(system,user,**kwargs):
+        request=json.loads(user);seen.append(request)
+        assert request["shape_targets"] and request["edit_tasks"]
+        target=request["shape_targets"][0]
+        assert target["no"]==2 and target["compression_target"]<len(story["dialogue"][1]["line"])
+        return {"fixes":[{"no":2,"line":"妈妈，你先听昭昭说完呀。"}]}
+    monkeypatch.setattr(gex,"_chat_json",respond)
+    result=gex._fix_chat_with_llm(story,f"正文总字数须≤{ceiling}，当前{total}",banned_literals=[])
+    assert len(seen)==1 and result["dialogue"][0]==story["dialogue"][0]
+    assert sum(len(row["line"]) for row in result["dialogue"])<=ceiling
+
+
+def test_source_revision_editor_sees_compression_budget_for_global_only_failure():
+    import json
+    from app.services.gold_story.gold_chat.prompts import format_source_revision_user
+    slots=[{"speaker":"昭昭","source_plan":True,"role":"content","intent":"请求听完"},
+           {"speaker":"灿灿","source_plan":True,"is_filler":True,"role":"reaction","intent":"附和请求"}]
+    filled={1:"妈妈，你先听我说完这些话呀。",2:"妈妈，这件事情你先听昭昭说完呀。"}
+    total=sum(map(len,filled.values()))
+    prompt=format_source_revision_user(scene_contract={},slots=slots,filled=filled,
+        failures=[(0,"全文",f"正文总字数须≤{total-1}")],source_text="先听孩子说完")
+    tasks=json.loads(prompt.split("【需要改写】",1)[1].split("\n【只读全文上下文】",1)[0])
+    assert tasks[0]["compression_target"] is None
+    assert tasks[1]["compression_target"] is not None

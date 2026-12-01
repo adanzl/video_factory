@@ -2139,6 +2139,34 @@ def _source_growth_targets(slots: list[dict], filled: dict[int, str], failures: 
     return {i: size for i, size in targets.items() if size > lengths[i]}
 
 
+def _source_compression_targets(slots: list[dict], filled: dict[int, str], failures: list[tuple[int, str, str]]) -> dict[int, int]:
+    """Suggest bounded edits for a long draft; never truncate or remove a source unit."""
+    import re
+    ceilings = [int(match.group(1)) for _, _, reason in failures
+                if (match := re.search(r"正文总字数须≤(\d+)", reason))]
+    lengths = {i: len(filled.get(i, "")) for i in range(1, len(slots) + 1)}
+    minima = {i: 8 if slot.get("source_plan") or not slot.get("is_filler") else 14
+              for i, slot in enumerate(slots, 1)}
+    total = sum(lengths.values())
+    if not ceilings or total <= min(ceilings):
+        return {}
+    remaining = total - min(ceilings) + 2
+    targets = dict(lengths)
+    reactions = [i for i, slot in enumerate(slots, 1)
+                 if slot.get("is_filler") or slot.get("role") == "reaction"]
+    content = [i for i in lengths if i not in reactions]
+    for group in (reactions, content):
+        while remaining:
+            available = [i for i in group if targets[i] > minima[i]]
+            if not available:
+                break
+            no = max(available, key=lambda i: (targets[i], -i))
+            amount = min(3, remaining, targets[no] - minima[no])
+            targets[no] -= amount
+            remaining -= amount
+    return {i: size for i, size in targets.items() if size < lengths[i]}
+
+
 def format_source_revision_user(
     *, scene_contract: dict, slots: list[dict], filled: dict[int, str],
     failures: list[tuple[int, str, str]], source_text: str,
@@ -2146,6 +2174,7 @@ def format_source_revision_user(
     """只交付失败行的编辑任务；完整候选只提供上下文，不重复整表填词。"""
     global_repair = any(i == 0 for i, _, _ in failures)
     growth_targets = _source_growth_targets(slots, filled, failures)
+    compression_targets = _source_compression_targets(slots, filled, failures)
     reasons: dict[int, str] = {}
     for i, _, why in failures:
         reasons[i] = "；".join(x for x in (reasons.get(i), why) if x)
@@ -2155,7 +2184,8 @@ def format_source_revision_user(
          "suggested_chars": growth_targets.get(i),
          "min_chars": 8 if slot.get("source_plan") else 14 if slot.get("is_filler") else 8, "max_chars": CHAT_MAX_LINE_CHARS,
          "over_limit_chars": max(0, len(filled.get(i, "")) - CHAT_MAX_LINE_CHARS),
-         "compression_target": CHAT_MAX_LINE_CHARS - 2 if len(filled.get(i, "")) > CHAT_MAX_LINE_CHARS else None,
+         "compression_target": min(CHAT_MAX_LINE_CHARS - 2, compression_targets.get(i, CHAT_MAX_LINE_CHARS - 2))
+                               if len(filled.get(i, "")) > CHAT_MAX_LINE_CHARS else compression_targets.get(i),
          "required_word_groups": slot.get("required_word_groups") or [],
          "must_words": slot.get("must_words") or [],
          "required_semantic_terms": slot.get("required_semantic_terms") or [],
@@ -2177,6 +2207,8 @@ def format_source_revision_user(
         "只编辑editable=true的句子；反应不得抢先说后面content的事件或问题，重复时优先改抢话的反应。"
         "不要照抄原句，不添加事实，不重复填词。每句最多24字，按must_fix给出的目标完成。"
         "suggested_chars给出补足全文的逐句建议，优先补清原有对象与指代；未分配增量的反应句保持简洁。"
+        "compression_target也用于全文超长但单句未超长的情况；优先精简被标出的接话，未标出的原有内容保留。"
+        "目标只指导改写，不允许硬截句、丢事实、改变否定或主体。"
         "建议字数不允许新增事件、凭空解释或灌空话。\n"
         f"【全文字数】当前{total_chars}字，上限{DAILY_STORY_BODY_CHARS_MAX}字（含标点）；"
         "修后合并原样保留的句子仍须满足上限。\n"
