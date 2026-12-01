@@ -330,6 +330,23 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
             inverse[name]=actor
             adaptation.append({"id":actor,"name":name,"kind":"child","source_origin":"synthetic",
                 "policy":"witness_only: 可跟随原角色已经完成的问答和收束作无新事实反应，不能首次举证或替代原角色"})
+    # Expose changes in the physical recipient without declaring them wrong:
+    # an ordinary interjection is allowed, taking another child's blame is not.
+    reply_transitions = []
+    seed = payload.get("dialogue_seed") or []
+    for no, (previous, current) in enumerate(zip(seed, seed[1:]), 2):
+        if not isinstance(previous, dict) or not isinstance(current, dict):
+            continue
+        target, speaker = previous.get("addressee"), current.get("speaker")
+        if (isinstance(target, str) and isinstance(speaker, str) and target != speaker
+                and target in child_aliases and speaker in child_aliases
+                and child_aliases[target] == child_aliases[speaker]):
+            reply_transitions.append({"previous_seed_id": no - 1, "reply_seed_id": no,
+                "source_actor_id": child_aliases[speaker],
+                "previous_target_actor": previous.get("speaker"), "previous_target_addressee": target,
+                "previous_intent": previous.get("intent"),
+                "reply_target_actor": speaker, "reply_intent": current.get("intent"),
+                "source_refs": current.get("source_refs") or []})
     # Fixed product identities: Zhaozhao is the younger boy; Cancan the older girl.
     # Canonicalize their kinship addresses too, so the comparator cannot veto allowed surface casting.
     for address, actor in (("姐姐", "灿灿"), ("弟弟", "昭昭")):
@@ -353,6 +370,7 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
             return output
         return value
     return {"source_actors": ledger["roles"], "adaptation_actors":adaptation, "actor_aliases":inverse,
+            "shared_child_reply_transitions":reply_transitions,
             "child_dialogue_split": {"actor_aliases": child_aliases,
                 "policy": "同一来源儿童可对应两个不同目标演员；同S编号不等于两目标演员是同一身体或在对自己说话，以target_actor/target_addressee判目标人物。只共享已有对白意图，不新增事实、姐弟对立、物品数量或转移家长行为。"} if child_aliases else {},
             "source_facts": [{"id":row["id"], "text":row["quote"],
@@ -362,7 +380,8 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
                               "closing":row["id"] in ledger["closing_turn_ids"]} for row in ledger["turns"]],
             "required_fact_ids":ledger["required_source_lines"], "closing_fact_ids":ledger["closing_turn_ids"],
             "candidate":canonical({key:value for key,value in payload.items() if key not in {"transcript", "story_raw"}}),
-            "actor_cast":effective_cast, "source_cast_review":ledger.get("source_cast_review") or {},
+            "actor_cast":effective_cast, "source_primary_cast":dict(source_cast),
+            "source_cast_review":ledger.get("source_cast_review") or {},
             "target_profiles": {"昭昭": {"age_group": "child", "age": 7}, "灿灿": {"age_group": "child", "age": 10},
                                 "妈妈": {"age_group": "adult"}, "爸爸": {"age_group": "adult"}},
             "cast_policy": "目标名字为固定演员标签。成年演员可饰来源成人店员/裁判/长辈等角色；标签不新增源中不存在的亲属关系，来源原亲属权限仍保留。"}

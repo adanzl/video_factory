@@ -572,7 +572,9 @@ def test_formal_source_seed_uses_fact_material_protocol_and_preserves_action_typ
     calls=[]
     def chat(system,user,**kwargs):
         calls.append(system)
-        assert system==llm._FACT_MATERIAL_SEED_SYSTEM
+        assert system==llm._source_seed_system(contract)
+        assert system.startswith(llm._FACT_MATERIAL_SEED_SYSTEM)
+        assert "【既定两孩分工】" in system
         return {"dialogue_seed":copy.deepcopy(rows),"dialogue_confidence":.9}
     monkeypatch.setattr(llm,"_chat_json",chat);monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
     result=llm.build_dialogue_seed(story_raw=source.story_text(record()),h3={},scene_contract=contract)
@@ -701,3 +703,43 @@ def test_shared_child_cast_note_explicitly_names_both_allowed_dialogue_owners():
     data["source"]["facts"][0]["actor_ids"].append("S3")
     ledger=source.compile_ledger(data);note=source.cast_note(ledger,{"S1":"妈妈","S2":"昭昭","S3":"灿灿"})
     assert "双孩对白来源映射" not in note
+
+
+
+def test_shared_child_audit_keeps_primary_body_identity_and_distinct_target_speakers():
+    data=record();ledger=source.compile_ledger(data)
+    cast={"S1":"妈妈","S2":"昭昭"}
+    contract={"source_role_ledger":ledger,"source_role_cast":cast}
+    seed=[{"speaker":"妈妈","addressee":"昭昭","intent":"是不是你先惹我生气？"},
+          {"speaker":"灿灿","addressee":"妈妈","intent":"是我先惹你生气。"},
+          {"speaker":"昭昭","addressee":"妈妈","intent":"妈妈我来回答。"}]
+    payload={"dialogue_seed":seed,"scene_contract":contract};before=copy.deepcopy(payload)
+    aligned=source.audit_payload(payload,contract)
+    assert aligned["source_primary_cast"]==cast
+    assert set(aligned["actor_cast"]["S2"])=={"昭昭","灿灿"}
+    rows=aligned["candidate"]["dialogue_seed"]
+    assert rows[0]["addressee"]==rows[1]["actor"]==rows[2]["actor"]=="S2"
+    assert rows[0]["target_addressee"]=="昭昭" and rows[1]["target_actor"]=="灿灿"
+    assert rows[1]["intent_or_action"]==seed[1]["intent"]
+    assert payload==before and aligned["source_primary_cast"] is not cast
+    transitions=aligned["shared_child_reply_transitions"]
+    assert len(transitions)==1
+    assert transitions[0]=={"previous_seed_id":1,"reply_seed_id":2,"source_actor_id":"S2",
+        "previous_target_actor":"妈妈","previous_target_addressee":"昭昭",
+        "previous_intent":"是不是你先惹我生气？","reply_target_actor":"灿灿",
+        "reply_intent":"是我先惹你生气。","source_refs":[]}
+    assert "conflict" not in transitions[0]  # A boundary is evidence to review, not a verdict.
+
+
+@pytest.mark.parametrize("material_plan,grounded,actual_two_kids,locked",[
+    (False,True,True,True),(True,True,True,False),
+    (False,False,True,False),(False,True,False,False)])
+def test_seed_allocation_lock_only_uses_actual_formal_two_child_beats(material_plan,grounded,actual_two_kids,locked):
+    from app.services.gold_story.collect import llm
+    contract={"source_grounded":grounded,"material_plan":material_plan,
+        "source_role_ledger":{"source_actor_registry":True},
+        "characters":["妈妈","昭昭","灿灿"],
+        "beat_chain":[{"speaker":"昭昭"},{"speaker":"灿灿" if actual_two_kids else "妈妈"}]}
+    before=copy.deepcopy(contract);system=llm._source_seed_system(contract)
+    assert ("【既定两孩分工】" in system)==locked
+    assert contract==before

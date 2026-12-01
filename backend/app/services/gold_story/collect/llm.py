@@ -1593,6 +1593,11 @@ _SINGLE_CHILD_DIALOGUE_RULES = (
     "另一孩共享同一来源儿童的对白身份，不是witness_only，不标synthetic，可承接原孩子的提问、回答或收束，"
     "无需等待主演员先说同一事实。不得为分台词新增见闻、动机、回应或姐弟争执；原家长发言仍归家长。"
     "拆分只适用于原有单一儿童，不得把来源中本来对立的两个角色合并；动作、数量、物品归属与亲属权限仍保持原事实。"
+    "source_role_cast（审核输入中的source_primary_cast）保留原当事人的主要身体身份。"
+    "同一个人的受伤、受罚、责任、第一人称认错、私有经历与物权，以及围绕这些事实的追问和回应，"
+    "须持续归同一目标演员，不能妈妈质问昭昭、灿灿却替昭昭认错，也不能另一孩冒认伤势或私有记忆。"
+    "可共享的是不改变私有归属的原有对白功能，仍须给另一孩分到真实已有的独立发言，不以新增见证、复述或反应凑两孩。"
+
 )
 _SOURCE_ADAPTATION_RULES += _SINGLE_CHILD_DIALOGUE_RULES
 _SOURCE_ADAPTATION_RULES += (
@@ -1600,7 +1605,7 @@ _SOURCE_ADAPTATION_RULES += (
     "其名字为演员标签，可饰来源的成人店员、裁判或长辈；不代表将陌生店主改成亲生父亲，也不新增原片没有的家庭关系。"
     "成年演员保留成人职责，不能因标签叫爸爸/妈妈就判其为儿童、要求额外第五名演员或判成人辅助角色已消失。"
     "来源亲属关系和监护权限仍依原S编号逐项保持。child_dialogue_split非空时，"
-    "一个源儿童可以对应两个目标孩子，其原有对白互分不构成错归属；主映射说明不是排他限定。"
+    "一个源儿童可以对应两个目标孩子，普通对白互分不构成错归属；此许可不包括转移私有事件的实际当事人，身体与责任归属仍以source_primary_cast和target_actor为准。"
     "仍须逐项核对不同源S编号、亲属权限、物权与真实事件，不能借共享绑定转移家长发言或新增剧情。"
 )
 _SOURCE_ADAPTATION_RULES += (
@@ -1657,6 +1662,16 @@ _FACT_MATERIAL_SEED_SYSTEM = (
 def _source_seed_system(contract: dict[str, Any]) -> str:
     ledger = contract.get("source_role_ledger")
     if contract.get("source_grounded") is True and isinstance(ledger, dict) and ledger.get("source_actor_registry") is True:
+        assigned_children = {beat.get("speaker") for beat in contract.get("beat_chain") or []
+                             if isinstance(beat, dict) and beat.get("speaker") in {"昭昭", "灿灿"}}
+        if contract.get("material_plan") is not True and assigned_children == {"昭昭", "灿灿"}:
+            return _FACT_MATERIAL_SEED_SYSTEM + (
+                "【既定两孩分工】本次scene_contract.beat_chain已将来源已有的对白功能分给两孩，"
+                "你只落实这份分工，不再独立重分角色，也不为交替或凑人数更换现有素材的speaker/addressee。"
+                "按source_refs和实际含义对应已有拍，保留对应拍的实际目标演员和受话人；同一来源事实内的不同问答不能混同。"
+                "一拍内可以拆出其原有不同素材单元，动作与发言可分开；来源事实、当事人及顺序不变。"
+                "契约不是事实豁免，若契约与来源冲突，须交来源审核修复，不能静默换演员同时留下另一份不一致的契约。"
+            )
         return _FACT_MATERIAL_SEED_SYSTEM
     return _H3B_SYSTEM
 
@@ -2984,9 +2999,9 @@ def _audit_story_fit_once(
                     "本次只审事件事实，不审核格式、文风或自然度，不能把表达形式问题写进事实差异数组。"
                     "intent_or_action用叙述句、第三人称、括号动作或等义口语描述同一动作均可；笑起来与(笑)都能落实笑的动作，不要求特定动作写法。"
                     "有source_cast_review时，来源功能与演员资格已核准，但任何新生成的动作、事实或实际执行归属仍须本次逐项审核，不得据已核分工自动通过。"
-                    "只比较原S编号的事实承担者与实际候选，不再凭来源adult_other的外观年龄推翻已经合法核准的普通辅导/提问/请求/表情映射；parent的监护权限仍须由成年人保留。"
+                    "分别比较原S编号的来源身份和target_actor的物理目标身份；同S编号的共享别名不等于同一身体、同一记忆或同一责任人。不要凭来源adult_other的外观年龄推翻已合法核准的普通辅导/提问/请求/表情映射；parent监护权限仍须成年人保留。"
                     "source_actors/source_facts是来源，candidate是待审输出。程序只把actor/addressee等结构化人物字段对齐到S/W编号，intent_or_action原文保持不变；台词姓名与亲属称谓按actor_aliases对照。S/W只是程序引用，不是角色说出的名字，不新增人物认知。"
-                    "直接逐项比较S1/S2等实际行为主体。儿童姓名、性别和长幼称谓按actor_cast后的固定关系整体映射；原哥哥改成弟弟后向姐姐索取允许，只要索取方与被索取方仍是同一S编号。不能因表面称谓变化否决，父母/孩子身份与监护权限必须保留。"
+                    "逐项比较S1/S2来源主体及其source_primary_cast主要绑定。儿童姓名、性别和长幼称谓可整体映射，但同一具体事件的受问者、承认责任者、受伤者、持有人不能在不同target_actor之间跳转；普通称谓变化本身不能否决。父母/孩子身份与监护权限须保留。"
                     "先查candidate.dialogue_seed：同一S编号是否仍为原来的索取者、拒绝者、命令者、成绩所有人，"
                     "不能把对立双方的行为合给同一人。actor是该素材单元的发起角色，intent_or_action是对白意图或可见动作，不是定稿口播。observed事实可以用动作单元落实，不当成角色声称或强求额外编一句台词。"
                     "允许别人提问、读数或转述，但事实所有人不能改变；孩子说母亲16分仍是母亲16分。"
@@ -2999,6 +3014,16 @@ def _audit_story_fit_once(
                     "非关键可省不授权改写独立条件、承诺、拒绝、物品归属或结局；所有实际新增仍核对来源边界。"
                     "同义转述、非关键重复压缩和没有新事实的中性旁观表演允许。指控不是证实，答应不是执行。"
                     "target_actor/target_addressee保留物理目标身份；即使两个孩子都对应S1，对不同目标演员说话也不是自言自语。"
+                    "source_primary_cast是原当事人的主要演员绑定，actor_cast列表仅表示允许分配普通对白，不是两目标演员共享同一身体或记忆。"
+                    "shared_child_reply_transitions是程序按实际顺序摘出的受问者与下一回答者不同的边界，不是已判定冲突。"
+                    "先逐项比较这些边界的previous_intent、previous_target_addressee和reply_target_actor："
+                    "普通帮腔可成立；若甲被问是不是自己惹事、乙却第一人称承认自己惹事，就是不同身体冒认责任，必须列unsupported_output_facts。"
+                    "不能因两人都写同S编号就略过边界，也不能因存在边界就一概拒绝普通帮腔。"
+
+                    "核对具体target_actor/target_addressee：命令谁认错、谁第一人称承认、谁被追问、谁道歉，必须是同一个目标当事人。"
+                    "受伤、受罚、责任、物权及私有经历不能靠同S编号的别名对齐掩盖错移；若错在种子记seed，"
+                    "若契约beat或演员关系已经错移则记contract或structure，不要把当前候选错绑说成原故事不能适龄改编。"
+
                     "对原片已发生状态的眼前复述不新增事实，不能只因原角色没有同句台词而判失败；仍不得首发新问题或改变结局。"
                     "从明确事实直接可推出的简单数值错误或同义答应不要求原片再说一句认证；推断原因或动机仍须来源。"
                     "原片没通过考试不能变成没参加考试或否认成绩；有人低分不能变成现场另一张试卷。"
