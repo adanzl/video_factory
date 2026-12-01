@@ -629,3 +629,27 @@ def test_source_seed_protocol_selection_is_shared_by_primary_and_fact_retry():
     assert llm._source_seed_system({"source_grounded":True,"source_role_ledger":{"source_actor_registry":True},"material_plan":False})==llm._FACT_MATERIAL_SEED_SYSTEM
     assert llm._source_seed_system({"source_grounded":False,"source_role_ledger":{"source_actor_registry":True}})==llm._H3B_SYSTEM
     assert llm._source_seed_system({"source_grounded":True,"source_role_ledger":{}})==llm._H3B_SYSTEM
+
+
+
+def test_formal_single_child_unit_can_split_existing_clauses_on_targeted_retry(monkeypatch):
+    from app.services.gold_story.collect import llm
+    ledger=source.compile_ledger(record())
+    contract={"source_grounded":True,"material_plan":False,"source_role_ledger":ledger,
+              "source_role_cast":{"S1":"妈妈","S2":"昭昭"},"characters":["妈妈","昭昭","灿灿"],
+              "mom_lines_max":2,"closing_intent":"妈妈回房间","beat_chain":[]}
+    one=[{"speaker":"昭昭","intent":"妈妈是你考了16分，成绩单上写着呢。","material_kind":"speech","source_refs":[1]},
+         {"speaker":"妈妈","intent":"回房间","material_kind":"action","source_refs":[2]}]
+    split=[{"speaker":"昭昭","intent":"妈妈是你考了16分。","material_kind":"speech","source_refs":[1]},
+           {"speaker":"灿灿","intent":"成绩单上写着呢。","material_kind":"speech","source_refs":[1]},one[1]]
+    calls=[]
+    def chat(system,user,**kwargs):
+        calls.append((system,user))
+        assert "素材模式material_plan=true" in system and "已有的独立分句" in system
+        return {"dialogue_seed":copy.deepcopy(one if len(calls)==1 else split),"dialogue_confidence":.9}
+    monkeypatch.setattr(llm,"_chat_json",chat);monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
+    result=llm.build_dialogue_seed(story_raw=source.story_text(record()),h3={},scene_contract=contract)
+    assert len(calls)==2 and "双孩素材分配返修" in calls[1][1]
+    assert [row["intent"] for row in result["dialogue_seed"]]==[row["intent"] for row in split]
+    assert result["dialogue_seed"][0]["source_refs"]==result["dialogue_seed"][1]["source_refs"]==[1]
+    assert {row["speaker"] for row in result["dialogue_seed"]}>={"昭昭","灿灿"}

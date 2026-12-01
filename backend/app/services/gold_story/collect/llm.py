@@ -1641,7 +1641,9 @@ def _source_transcript_context(source_transcript: str) -> str:
 _FACT_MATERIAL_SEED_SYSTEM = (
     "你只将同一份来源事实与已验证演员绑定落实为素材单元，不写成品对话。"
     "原片一句问题只保留原发起者，不能为对话流畅或让第二个孩子出声新增提问、回答、否认、警告、承诺或新结局。"
-    "原有单孩可保留单孩，家长原有发言仍归家长；动作直接标material_kind=action，不强写口播。"
+    "素材模式material_plan=true时原有单孩可保留单孩；正式模式material_plan不为true时，将已有儿童对白功能自然分给昭昭、灿灿。"
+    "原孩子只有一个素材单元时，可把其中已有的独立分句按原序拆给两孩，source_refs仍指向同一原始事实；不能新造问题或答案。"
+    "家长原有发言仍归家长；动作直接标material_kind=action，不强写口播。"
     "条件、接受/拒绝、数字、物权和实际收束须完整，不为句数/拍数/交替说话补剧情。"
     "speaker_map_note只描述实际source_role_cast，不能一边绑定某演员一边否认该绑定。"
     "只返回JSON：dialogue_seed数组（speaker、intent、addressee、material_kind=speech|action、source_refs整数列表），"
