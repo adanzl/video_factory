@@ -41,7 +41,7 @@
     <el-table ref="tableRef" :data="items" stripe class="w-full gold-chat-table" v-loading="loading" row-class-name="gold-chat-row"
       @selection-change="onSelectionChange" @row-click="onRowClick" @row-dblclick="viewItem">
       <el-table-column type="selection" width="30" />
-      <el-table-column prop="id" label="ID" width="50" />
+      <el-table-column prop="id" label="ID" width="55" />
       <el-table-column label="状态" width="70" align="center">
         <template #default="{ row }">
           <el-tooltip :disabled="!row.collect_error" :content="row.collect_error?.error || ''" placement="top">
