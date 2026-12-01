@@ -743,3 +743,116 @@ def test_seed_allocation_lock_only_uses_actual_formal_two_child_beats(material_p
     before=copy.deepcopy(contract);system=llm._source_seed_system(contract)
     assert ("【既定两孩分工】" in system)==locked
     assert contract==before
+
+
+def test_audit_input_preserves_source_fact_kind_without_treating_speaker_as_owner():
+    data=record();ledger=source.compile_ledger(data)
+    cast={"S1":"妈妈","S2":"昭昭"};contract={"source_role_ledger":ledger,"source_role_cast":cast}
+    payload={"dialogue_seed":[{"speaker":"昭昭","intent":"妈妈得16分","source_refs":[1]},
+                              {"speaker":"灿灿","intent":"妈妈得16分","source_refs":[1]}],"scene_contract":contract}
+    before=copy.deepcopy(payload)
+    aligned=source.audit_payload(payload,contract)
+    assert aligned["source_facts"][0]["source_fact_kind"]==data["source"]["facts"][0]["kind"]
+    assert aligned["source_facts"][0]["text"]==data["source"]["facts"][0]["text"]
+    assert aligned["source_facts"][0]["performer_ids"]==ledger["turns"][0]["performer_ids"]
+    assert aligned["source_primary_cast"]==cast
+    assert set(aligned["actor_cast"]["S2"])=={"昭昭","灿灿"}
+    assert "不直接规定候选每句只能由主演员发话" in aligned["source_actor_usage"]
+    assert aligned["candidate"]["dialogue_seed"][1]["target_actor"]=="灿灿"
+    assert payload==before
+
+
+def test_age_fit_prompt_does_not_append_factual_rejection_rules():
+    from app.services.gold_story.collect import llm
+    assert "谁认错、谁持物、谁实际执行等事实归属差异" in llm._FACT_FIT_SYSTEM
+    assert "后续事实审核仍必须独立裁决" in llm._FACT_FIT_SYSTEM
+    assert "unsupported_output_facts" not in llm._FACT_FIT_SYSTEM
+    assert "target_profiles" in llm._FACT_FIT_SYSTEM
+    assert "成人婚姻孕产" in llm._FACT_FIT_SYSTEM
+
+
+def test_split_actor_units_keep_physical_target_distinct_from_source_alias():
+    data = record()
+    ledger = source.compile_ledger(data)
+    contract = {"source_role_ledger": ledger, "source_role_cast": {"S1": "妈妈", "S2": "昭昭"}}
+    seed = [
+        {"speaker": "昭昭", "intent": "手持手机", "material_kind": "action", "source_refs": [1]},
+        {"speaker": "灿灿", "intent": "先承认自己的错误", "source_refs": [2]},
+        {"speaker": "灿灿", "intent": "移交现金", "material_kind": "action", "source_refs": [3]},
+        {"speaker": "灿灿", "intent": "要求爸爸保住工作", "source_refs": [4]},
+    ]
+    before = copy.deepcopy(seed)
+    result = source.audit_payload({"dialogue_seed": seed}, contract)
+    assert result["split_actor_units"] == [
+        {"seed_id": 2, "source_actor_id": "S2", "source_primary_target": "昭昭",
+         "target_actor": "灿灿", "intent_or_action": "先承认自己的错误", "material_kind": "speech", "source_refs": [2]},
+        {"seed_id": 3, "source_actor_id": "S2", "source_primary_target": "昭昭",
+         "target_actor": "灿灿", "intent_or_action": "移交现金", "material_kind": "action", "source_refs": [3]},
+        {"seed_id": 4, "source_actor_id": "S2", "source_primary_target": "昭昭",
+         "target_actor": "灿灿", "intent_or_action": "要求爸爸保住工作", "material_kind": "speech", "source_refs": [4]},
+    ]
+    assert seed == before
+    assert result["candidate"]["dialogue_seed"][1]["actor"] == "S2"
+    assert result["candidate"]["dialogue_seed"][1]["target_actor"] == "灿灿"
+
+
+def test_single_child_keeps_no_extra_split_actor_units():
+    data = record()
+    contract = {"source_role_ledger": source.compile_ledger(data), "source_role_cast": {"S1": "妈妈", "S2": "昭昭"}}
+    result = source.audit_payload({"dialogue_seed": [{"speaker": "昭昭", "intent": "我知道了", "source_refs": [1]}]}, contract)
+    assert result["split_actor_units"] == []
+
+
+@pytest.mark.parametrize("kind,intent", [("private_claim", "先承认自己的错误"), ("physical_action", "移交全部现金")])
+def test_split_actor_rejection_is_retained_when_overall_boolean_wrong(monkeypatch, kind, intent):
+    from app.services.gold_story.collect import llm
+    unit = {"seed_id": 4, "target_actor": "灿灿", "intent_or_action": intent}
+    answer = {"core_event_supported": True, "core_event_reason": "结论漏看了分项",
+              "missing_source_facts": [], "unsupported_output_facts": [],
+              "split_actor_checks": [{**unit, "kind": kind, "supported": False, "reason": "另一身体冒认原当事人的私有事实"}]}
+    calls = []
+    def chat(system, user, **options):
+        calls.append((system, user, options))
+        return copy.deepcopy(answer)
+    monkeypatch.setattr(llm, "_chat_json", chat)
+    result = llm._core_chat_json("rules", "same source", split_actor_units=[unit], model="deepseek-test")
+    assert result["core_event_supported"] is False
+    assert result["unsupported_output_facts"] == [{"output_path": "candidate.dialogue_seed[3]", "difference": "另一身体冒认原当事人的私有事实"}]
+    assert len(calls) == 1
+    assert calls[0][2] == {"model": "deepseek-test"}
+    assert answer["unsupported_output_facts"] == []
+
+
+def test_public_speech_split_stays_supported_without_extra_call(monkeypatch):
+    from app.services.gold_story.collect import llm
+    unit = {"seed_id": 5, "target_actor": "灿灿", "intent_or_action": "要求爸爸保住工作"}
+    answer = {"core_event_supported": True, "core_event_reason": "原有公开关切可分给另一孩",
+              "missing_source_facts": [], "unsupported_output_facts": [],
+              "split_actor_checks": [{**unit, "kind": "public_speech", "supported": True, "reason": "没有冒认原当事人的责任"}]}
+    calls = []
+    def chat(*args, **options):
+        calls.append(options)
+        return copy.deepcopy(answer)
+    monkeypatch.setattr(llm, "_chat_json", chat)
+    assert llm._core_chat_json("rules", "same source", split_actor_units=[unit]) == answer
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {"seed_id": 3}, {"seed_id": True}, {"target_actor": "昭昭"},
+    {"intent_or_action": "抄来的契约台词"}, {"supported": "false"}, {"kind": "unknown"}, {"reason": ""},
+])
+def test_split_actor_protocol_cannot_substitute_plan_for_current_seed(changes):
+    from app.services.gold_story.collect import llm
+    unit = {"seed_id": 4, "target_actor": "灿灿", "intent_or_action": "承认自己的错误"}
+    check = {**unit, "kind": "private_claim", "supported": False, "reason": "责任主体变化", **changes}
+    with pytest.raises(ModelOutputError):
+        llm._validate_split_actor_checks({"split_actor_checks": [check]}, [unit])
+
+
+@pytest.mark.parametrize("checks", [None, [], [{"seed_id": 4}, {"seed_id": 4}]])
+def test_split_actor_protocol_requires_complete_unique_coverage(checks):
+    from app.services.gold_story.collect import llm
+    with pytest.raises(ModelOutputError):
+        llm._validate_split_actor_checks({"split_actor_checks": checks},
+            [{"seed_id": 4, "target_actor": "灿灿", "intent_or_action": "我错了"}])

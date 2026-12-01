@@ -1276,3 +1276,14 @@ def test_shared_source_child_dialogue_keeps_public_preferences_distinct_from_pri
     assert "谁被告知、谁否认自己被告知" in _SINGLE_CHILD_DIALOGUE_RULES
     assert "第一人称认错" in _SINGLE_CHILD_DIALOGUE_RULES
     assert "同一目标演员" in _SINGLE_CHILD_DIALOGUE_RULES
+
+
+def test_final_review_keeps_public_split_separate_from_private_ownership():
+    from app.services.daily_story.review import build_review_prompts
+    _, chat = visual_fixture_data()
+    chat['source_role_mapping'] = '双孩对白来源映射：昭昭→S1，灿灿→S1。实际身体、责任与物权保持。'
+    system, _ = build_review_prompts('亲情', chat)
+    assert '原有公开评价、对家长的关切或要求、普通知识答案可分给另一孩子' in system
+    assert '原当事人认错、另一孩承接已有的保工作要求' in system
+    assert '私有经历' in system and '不能借拆台词换身体' in system
+    assert '不能拿计划里正确的演员覆盖成稿中的错绑' in system

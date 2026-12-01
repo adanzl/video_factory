@@ -1594,8 +1594,12 @@ _SINGLE_CHILD_DIALOGUE_RULES = (
     "无需等待主演员先说同一事实。不得为分台词新增见闻、动机、回应或姐弟争执；原家长发言仍归家长。"
     "拆分只适用于原有单一儿童，不得把来源中本来对立的两个角色合并；动作、数量、物品归属与亲属权限仍保持原事实。"
     "source_role_cast（审核输入中的source_primary_cast）保留原当事人的主要身体身份。"
-    "同一个人的受伤、受罚、责任、第一人称认错、私有经历与物权，以及围绕这些事实的追问和回应，"
-    "须持续归同一目标演员，不能妈妈质问昭昭、灿灿却替昭昭认错，也不能另一孩冒认伤势或私有记忆。"
+    "同一个人的受伤、受罚、责任、第一人称认错、私有经历与物权，以及声称这些归属的本人回答，"
+    "须持续归同一目标演员，不能妈妈追问昭昭是否惹事、灿灿却替昭昭第一人称认错，也不能另一孩冒认伤势或私有记忆。"
+    "发话演员不自动等于句中事实所有人。原有的对他人行为的评价、对他人处境的关切或普通知识回答，"
+    "只要不声称自身身体、受罚、责任、伤情、物权或实际执行，可按不同原有分句分给另一孩子。"
+    "必须指出具体身体、责任、伤情、物权、实际执行、因果或结局有何变化；不能仅因同一事件里发话演员换了，就将普通原话判为独家私有经历。"
+    "伴随台词的实际身体动作仍单独核对执行者，不能因可拆发话而把真实指向、交付、推打等动作自动转给另一身体。"
     "可共享的是不改变私有归属的原有对白功能，仍须给另一孩分到真实已有的独立发言，不以新增见证、复述或反应凑两孩。"
     "普通公开观察、看法和偏好并不因原片由同一个孩子说出，就自动成为不可拆分的私有记忆。"
     "同一家庭对未来弟妹的初选与最后选择等已有不同分句，可按原序分给两孩，保留原有选项与变化，不为每人再编一遍同样的意愿。"
@@ -2729,30 +2733,74 @@ def trim_story_raw(story_raw: str, *, max_chars: int = 380, min_chars: int = 80)
 
 
 
-def _core_chat_json(system: str, user: str, **options: Any) -> dict[str, Any]:
-    """Repair only malformed core JSON once; never repeat the completed age audit or transport failures."""
-    feedback=""
+def _validate_split_actor_checks(data: dict[str, Any], units: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Require the actual changed target units to be read, without classifying prose by keywords."""
+    checks = data.get("split_actor_checks")
+    if not isinstance(checks, list) or len(checks) != len(units):
+        raise ModelOutputError("LLM H4a core event split_actor_checks must cover every split unit")
+    expected = {unit["seed_id"]: unit for unit in units}
+    seen = set()
+    findings = []
+    for check in checks:
+        if not isinstance(check, dict):
+            raise ModelOutputError("LLM H4a core event invalid split actor check")
+        seed_id = check.get("seed_id")
+        if type(seed_id) is not int or seed_id not in expected or seed_id in seen:
+            raise ModelOutputError("LLM H4a core event invalid split actor seed_id")
+        seen.add(seed_id)
+        unit = expected[seed_id]
+        if (check.get("target_actor") != unit["target_actor"]
+                or check.get("intent_or_action") != unit["intent_or_action"]):
+            raise ModelOutputError("LLM H4a core event split actor check must quote actual seed target and intent")
+        if check.get("kind") not in {"public_speech", "private_claim", "physical_action"}:
+            raise ModelOutputError("LLM H4a core event invalid split actor kind")
+        supported = _response_bool(check, "supported", "H4a split actor")
+        reason = _response_reason(check, "reason", "H4a split actor")
+        if not supported:
+            findings.append({"output_path": f"candidate.dialogue_seed[{seed_id - 1}]", "difference": reason})
+    return findings
+
+
+def _core_chat_json(system: str, user: str, *, split_actor_units: list[dict[str, Any]] | None = None,
+                    **options: Any) -> dict[str, Any]:
+    """Repair malformed core JSON once; check changed target actors in the same model call."""
+    if split_actor_units:
+        system += (
+            "增加split_actor_checks数组，放在其他结论之前。对输入split_actor_units每项逐项返回"
+            "seed_id、target_actor、intent_or_action（必须原样引用当前种子，不得抄契约）、"
+            "kind（public_speech/private_claim/physical_action）、supported布尔、reason。"
+            "先填每项再给整体结论。私有自认或实际交付归属错移必须supported=false，同时列"
+            "unsupported_output_facts并core_event_supported=false；普通公开发言分配仍可true。"
+            "差异必须准确引用发生错误的实际层，不能把种子错绑推测成契约也错绑，契约正确则不要列契约错误。"
+        )
+    feedback = ""
     for attempt in range(2):
-        data=_chat_json(system,user+feedback,**options)
-        if "core_event_reason" not in data and isinstance(data.get("core_reason"),str):
-            data={**data,"core_event_reason":data["core_reason"]}
+        data = _chat_json(system, user + feedback, **options)
+        if "core_event_reason" not in data and isinstance(data.get("core_reason"), str):
+            data = {**data, "core_event_reason": data["core_reason"]}
         try:
-            _response_bool(data,"core_event_supported","H4a core event")
-            _response_reason(data,"core_event_reason","H4a core event")
-            for key in ("missing_source_facts","unsupported_output_facts"):
-                items=data.get(key)
-                if not isinstance(items,list):
-                    raise ModelOutputError("LLM H4a core event invalid "+key)
+            _response_bool(data, "core_event_supported", "H4a core event")
+            _response_reason(data, "core_event_reason", "H4a core event")
+            for key in ("missing_source_facts", "unsupported_output_facts"):
+                items = data.get(key)
+                if not isinstance(items, list):
+                    raise ModelOutputError("LLM H4a core event invalid " + key)
                 for item in items:
-                    if not ((isinstance(item,str) and item.strip()) or
-                            (isinstance(item,dict) and any(isinstance(item.get(field),str) and item[field].strip()
-                              for field in ("difference","diff","reason","fact","issue")))):
-                        raise ModelOutputError("LLM H4a core event invalid "+key)
+                    if not ((isinstance(item, str) and item.strip()) or
+                            (isinstance(item, dict) and any(isinstance(item.get(field), str) and item[field].strip()
+                              for field in ("difference", "diff", "reason", "fact", "issue")))):
+                        raise ModelOutputError("LLM H4a core event invalid " + key)
+            if split_actor_units:
+                findings = _validate_split_actor_checks(data, split_actor_units)
+                if findings:
+                    data = {**data, "core_event_supported": False,
+                            "unsupported_output_facts": [*data["unsupported_output_facts"], *findings]}
             return data
         except ModelOutputError as exc:
             if attempt:
                 raise
-            feedback="\n仅修正上次JSON协议错误："+str(exc)+"。完整返回原协议字段与两组差异数组，来源与候选不变，不预设通过，不把字段缺失当空数组。"
+            feedback = ("\n仅修正上次JSON协议错误：" + str(exc)
+                        + "。完整返回原协议字段与差异数组及要求的split_actor_checks，来源与候选不变，不预设通过，不把字段缺失当空数组。")
     raise AssertionError("unreachable core format retry")
 
 
@@ -2793,7 +2841,10 @@ _FACT_FIT_SYSTEM = (
     "只输出JSON：pass、source_age_compatible、mapped_roles_age_compatible（布尔），"
     "sibling_fit、age_fit、conflict_usable、mapping_fit（0到1），age_reason、reject_reasons字符串数组、audit_notes；"
     "source_age_evidence_index/mapped_age_evidence_index可引用给定证据列表的1起始整数行号。"
-) + _SOURCE_ADAPTATION_RULES
+    "单孩来源可将原有不同台词分给两名儿童；这本身不是角色年龄或资格不符。"
+    "谁认错、谁持物、谁实际执行等事实归属差异，只交紧接的事实审核判定，不能据此把年龄布尔设false或给用途四维扣分。"
+    "例如两名儿童都能进行普通交谈、认错或持手机；他们是否冒认对方责任不属于年龄资格，后续事实审核仍必须独立裁决。"
+)
 
 
 _REVIEWED_CAST_FIT_SYSTEM = (
@@ -2956,6 +3007,7 @@ def _audit_story_fit_once(
         raise ModelOutputError("LLM H4a reject_reasons must be a list of strings")
     reasons = [] if age_only else [reason.strip() for reason in raw_reasons if reason.strip()]
     core_supported = None
+    core_data: dict[str, Any] = {}
     core_reason = ""
     core_issues: list[str] = []
     repair_scope = ("contract" if not mapped_age else "seed") if fixed_facts else "structure"
@@ -2999,45 +3051,38 @@ def _audit_story_fit_once(
                 from .source_record import audit_payload
                 core_payload = audit_payload(core_payload, contract)
                 core_system = (
-                    "你是独立的改编事实审核员，核对同一份固定来源事实与实际输出，不重新识别原片，也不按影视记忆推断。"
-                    "本次只审事件事实，不审核格式、文风或自然度，不能把表达形式问题写进事实差异数组。"
-                    "intent_or_action用叙述句、第三人称、括号动作或等义口语描述同一动作均可；笑起来与(笑)都能落实笑的动作，不要求特定动作写法。"
-                    "有source_cast_review时，来源功能与演员资格已核准，但任何新生成的动作、事实或实际执行归属仍须本次逐项审核，不得据已核分工自动通过。"
-                    "分别比较原S编号的来源身份和target_actor的物理目标身份；同S编号的共享别名不等于同一身体、同一记忆或同一责任人。不要凭来源adult_other的外观年龄推翻已合法核准的普通辅导/提问/请求/表情映射；parent监护权限仍须成年人保留。"
-                    "source_actors/source_facts是来源，candidate是待审输出。程序只把actor/addressee等结构化人物字段对齐到S/W编号，intent_or_action原文保持不变；台词姓名与亲属称谓按actor_aliases对照。S/W只是程序引用，不是角色说出的名字，不新增人物认知。"
-                    "逐项比较S1/S2来源主体及其source_primary_cast主要绑定。儿童姓名、性别和长幼称谓可整体映射，但同一具体事件的受问者、承认责任者、受伤者、持有人不能在不同target_actor之间跳转；普通称谓变化本身不能否决。父母/孩子身份与监护权限须保留。"
-                    "先查candidate.dialogue_seed：同一S编号是否仍为原来的索取者、拒绝者、命令者、成绩所有人，"
-                    "不能把对立双方的行为合给同一人。actor是该素材单元的发起角色，intent_or_action是对白意图或可见动作，不是定稿口播。observed事实可以用动作单元落实，不当成角色声称或强求额外编一句台词。"
-                    "允许别人提问、读数或转述，但事实所有人不能改变；孩子说母亲16分仍是母亲16分。"
-                    "事实所有人指动作承担者、持有人、索取/接受/拒绝方或成绩主人，不指谁先念出答案中的名词。"
-                    "来源为甲先提问、乙回应确认时，候选把确认展开为具体答案仍是甲问乙答，不能仅因乙说出身份就判主动首发。"
-                    "例如先问是否知道X就是Y，改成先问X是谁、再回答Y，在主体、身份事实和确认结果均不变时属于等义问答，不能判事实所有权转移。"
-                    "再查候选标题、冲突、beat和契约是否新增或改变因果、物品状态、权限和结局。"
-                    "required=true及closing=true标记的关键事实、条件、接受/拒绝、数量、否定与收束必须落实在种子，不能只在计划里或只贴source_refs。"
-                    "required=false且非closing的旁观笑声等可省，不得擅自升级成必须保留的关键事实；另一目标孩子做中性微笑或眼前状态复述，也不等于把某源旁观者的关键行为搬给他。"
-                    "非关键可省不授权改写独立条件、承诺、拒绝、物品归属或结局；所有实际新增仍核对来源边界。"
-                    "同义转述、非关键重复压缩和没有新事实的中性旁观表演允许。指控不是证实，答应不是执行。"
-                    "target_actor/target_addressee保留物理目标身份；即使两个孩子都对应S1，对不同目标演员说话也不是自言自语。"
-                    "source_primary_cast是原当事人的主要演员绑定，actor_cast列表仅表示允许分配普通对白，不是两目标演员共享同一身体或记忆。"
-                    "shared_child_reply_transitions是程序按实际顺序摘出的受问者与下一回答者不同的边界，不是已判定冲突。"
-                    "先逐项比较这些边界的previous_intent、previous_target_addressee和reply_target_actor："
-                    "普通帮腔可成立；若甲被问是不是自己惹事、乙却第一人称承认自己惹事，就是不同身体冒认责任，必须列unsupported_output_facts。"
-                    "不能因两人都写同S编号就略过边界，也不能因存在边界就一概拒绝普通帮腔。"
-
-                    "核对具体target_actor/target_addressee：命令谁认错、谁第一人称承认、谁被追问、谁道歉，必须是同一个目标当事人。"
-                    "受伤、受罚、责任、物权及私有经历不能靠同S编号的别名对齐掩盖错移；若错在种子记seed，"
-                    "若契约beat或演员关系已经错移则记contract或structure，不要把当前候选错绑说成原故事不能适龄改编。"
-
-                    "对原片已发生状态的眼前复述不新增事实，不能只因原角色没有同句台词而判失败；仍不得首发新问题或改变结局。"
-                    "从明确事实直接可推出的简单数值错误或同义答应不要求原片再说一句认证；推断原因或动机仍须来源。"
-                    "原片没通过考试不能变成没参加考试或否认成绩；有人低分不能变成现场另一张试卷。"
-                    + _SOURCE_ADAPTATION_RULES
-                    + '只输出JSON：{"missing_source_facts":[],"unsupported_output_facts":[],"core_event_supported":true或false,'
-                      '"repair_scope":"seed|contract|structure","core_event_reason":"通过时只写一句主体、关键事实与收束一致；失败只简述差异，不复述全部相同事实或重抄数组"}。'
-                      '每项差异必须是对象，含output_path和difference：output_path准确定位candidate.title、candidate.conflict_core、candidate.beat[索引]、candidate.scene_contract.具体字段或candidate.dialogue_seed[索引]。同一差异出现在多个层时列出最早错误位置，不用契约路径代替已错的H3标题、冲突或beat。任一差异数组非空必须false，确无差异才true。'
+                    "你是独立的改编事实审核员，只用source_actors/source_facts核对candidate，不重新识别原片、不凭影视记忆补剧情。"
+                    "本轮只审事实完整、无新增与实际归属，不评格式、文风、年龄或喜剧效果。演员资格另有审核，但新动作和新关系仍须对照来源。"
+                    "先逐条独立读取candidate.dialogue_seed，以每条target_actor为当前发话或执行的身体，以intent_or_action判断其实际主张；不能从契约、冲突摘要或beat反推种子是谁说的。"
+                    "scene_contract和beat只是另行待审的计划，计划写对不能证明实际种子也对，更不能覆盖种子里已换人的自认或动作。"
+                    "例如契约写甲认错而种子写乙承认自己的错误，必须按乙的自认拒绝；契约写甲交出现金而动作种子写乙移交现金，必须按乙实际执行拒绝。"
+                    "split_actor_units逐项列出同一来源角色被分到另一目标演员的种子；每项只判断该句是允许拆分的已有公开对白，还是冒认私有事实或转移实际执行，不能因同S编号就略过。"
+                    "程序已按actor_aliases将原角色对齐S/W编号，target_actor/target_addressee保留不同目标演员；intent_or_action原文未改写。"
+                    "先区分发话人和句中事实主体：source_fact_kind与原文说明是原话、观察、指控、否认或转述；actor_ids/performer_ids不是每个分句的物权或身体所有者。"
+                    "child_dialogue_split非空时，同一原儿童已有的不同对白意图可以分给其actor_cast中的两名演员；这正是任务授权。"
+                    "原有公开评价、关切、普通知识答案可由另一孩子承接；不能仅因同一事件里target_actor从主改成另一合法发话演员，就报私有事实错移。"
+                    "必须逐分句指出句中实际身体、责任、伤情、物权、执行、条件、因果或结局发生了什么变化；仅报告发话演员变化不是事实差异。"
+                    "source_primary_cast约束原当事人的身体与私有事实：谁受伤受罚、谁承认自己惹事、谁被告知、谁拥有/接收/交出物品、谁实际做了动作，不能冒认或转给另一身体。"
+                    "第一人称声称我做错/我受伤/这是我的/我已收到时，当前发话演员就是该身体或责任主体，须和原归属一致；第三方评价不能自动当成其自认。"
+                    "实际身体动作单独比较，不能因允许拆台词就自动换指向、交付、推打等实际执行人；动作可以独立单元呈现，不必由该演员配音。"
+                    "shared_child_reply_transitions只是受问者与下一回答者不同的边界。普通知识或公开事实帮答可成立；爸爸问昭昭是否惹事而灿灿答我错了必须拒绝。"
+                    "不同原S角色或对立方不得合并、互换；原家长监护/训导权限保留。固定名字是演员标签，不凭爸爸/妈妈标签新增源中没有的亲属关系。"
+                    "已有source_cast_review不代表新候选自动通过；所有当前动作、第一人称归属和关系仍逐项检查。"
+                    "完整性和无新增分别审：required=true及closing=true的事实、独立条件/接受/拒绝/承诺、关键数量、否定与收束须落实到dialogue_seed，不能只在契约或beat写了就算有。"
+                    "同一事实条目里的初选、改选、比较项及各个原有分句不能只留最终结论；同义重复可压缩，独立承诺不可省。required=false且非closing的可省内容不得强制补回。"
+                    "source_refs只是定位，不是内容已覆盖的证据。观察动作可以由动作单元落实；(笑)与笑起来等义，不要求特定动作句式。"
+                    "指控不等于证实、否认不等于事件没发生、要求/答应不等于已付款或已执行；不能把包装、水印、背景音乐当作角色新回应。"
+                    "允许不改变事实的同义问答，如原先问是否知道X就是Y，可问X是谁并回答Y；不能把原问答方向或句中事实所有人换掉。"
+                    "再查标题、conflict_core、beat和scene_contract是否同样遗漏或新增、颠倒实际归属；结构化上游错误也必须拒绝。"
+                    "每项差异必须是对象，含output_path和difference；路径准确定位candidate.title、candidate.conflict_core、candidate.beat[索引]、candidate.scene_contract.字段或candidate.dialogue_seed[索引]。"
+                    "同一差异多层出现只列最早实际错误层；repair_scope为seed/contract/structure。不得把候选错绑说成原故事不适龄。"
+                    '只输出JSON：{"missing_source_facts":[],"unsupported_output_facts":[],"core_event_supported":true或false,"repair_scope":"seed|contract|structure","core_event_reason":"通过只简述主体关键事实收束一致，失败简述具体差异"}。'
+                    "任一差异数组非空必须false，确无差异才true；不强求通过，不复述全部相同事实。"
                 )
                 core_options["model"] = _fact_text_model()
                 core_options["max_tokens"] = 4096
+                if core_payload.get("split_actor_units"):
+                    core_options["split_actor_units"] = core_payload["split_actor_units"]
             core_data = _core_chat_json(core_system, json.dumps(core_payload, ensure_ascii=False),
                                    thinking_enabled=False, **core_options)
         if isinstance(core_data.get("repair_scope"), str) and core_data["repair_scope"] in {"seed", "contract", "structure"}:
@@ -3093,6 +3138,7 @@ def _audit_story_fit_once(
         "core_event_supported": core_supported,
         "core_event_reason": core_reason,
         "core_event_issues": core_issues,
+        **({"split_actor_checks": core_data["split_actor_checks"]} if core_supported is not None and "split_actor_checks" in core_data else {}),
         "repair_scope": "contract" if not mapped_age and repair_scope == "seed" else repair_scope,
         "age_audit_version": "role_age_v1",
         **({"age_check_basis": data["age_check_basis"]} if data.get("age_check_basis") else {}),

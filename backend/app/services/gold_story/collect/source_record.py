@@ -369,11 +369,27 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
                 output["target_addressee"] = value["addressee"]
             return output
         return value
+    split_actor_units = []
+    for no, unit in enumerate(seed, 1):
+        if not isinstance(unit, dict):
+            continue
+        target = unit.get("speaker")
+        owner = child_aliases.get(target) if isinstance(target, str) else None
+        primary = source_cast.get(owner) if owner else None
+        if owner and primary and target != primary:
+            split_actor_units.append({"seed_id": no, "source_actor_id": owner,
+                "source_primary_target": primary, "target_actor": target,
+                "intent_or_action": unit.get("intent") or unit.get("text") or "",
+                "material_kind": unit.get("material_kind") or "speech",
+                "source_refs": unit.get("source_refs") or []})
     return {"source_actors": ledger["roles"], "adaptation_actors":adaptation, "actor_aliases":inverse,
+            "split_actor_units":split_actor_units,
             "shared_child_reply_transitions":reply_transitions,
             "child_dialogue_split": {"actor_aliases": child_aliases,
                 "policy": "同一来源儿童可对应两个不同目标演员；同S编号不等于两目标演员是同一身体或在对自己说话，以target_actor/target_addressee判目标人物。只共享已有对白意图，不新增事实、姐弟对立、物品数量或转移家长行为。"} if child_aliases else {},
+            "source_actor_usage": "actor_ids/performer_ids保留来源角色与参与者标号，不直接规定候选每句只能由主演员发话。逐分句区分发话人、句中身体/责任/伤情/物权/实际执行主体；原话原文及source_primary_cast均未改写。",
             "source_facts": [{"id":row["id"], "text":row["quote"],
+                              "source_fact_kind":row.get("source_fact_kind"),
                               "claim_status":row.get("source_fact_kind") if row.get("source_fact_kind") in {"allegation", "denial"} else "source_event",
                               "actor_ids":row.get("fact_actor_ids", []), "performer_ids":row.get("performer_ids",row.get("fact_actor_ids", [])),
                               "required":row["source_line"] in ledger["required_source_lines"] or row["id"] in ledger["closing_turn_ids"],
