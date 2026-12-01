@@ -1913,7 +1913,16 @@ def _validate_line_plan(
             if 0 < beat_no <= len(beats):
                 beat_intent = str(beats[beat_no - 1].get("intent") or "").strip()
             settled = bool(beat_intent and _line_plan_static_beat(intent))
-            if not settled:
+            stage_direction = True
+            if row.get("source_plan"):
+                # Source reaction intents are already proposed spoken lines.
+                # "你看妈妈的脸" is an ordinary request, not a direction to
+                # the actor merely because it contains "看妈妈". Use the same
+                # narration check as source filling; full source_audit still
+                # checks factual support, continuity and repetition afterwards.
+                from app.services.gold_story.scene import looks_like_narration_line
+                stage_direction = looks_like_narration_line(intent)
+            if not settled and stage_direction:
                 errors.append(f"第{idx}句 intent 写了动作/神态")
     mom = counts.get("妈妈", 0)
     dad = counts.get("爸爸", 0)

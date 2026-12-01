@@ -868,3 +868,34 @@ def test_parent_recipient_does_not_become_reported_speech(line):
 def test_actual_parent_report_and_exposition_are_still_detected(line):
     from app.services.gold_story.scene import collect_voice_errors
     assert any("像转述/论述" in error for error in collect_voice_errors([{"speaker":"昭昭","line":line}]))
+
+
+
+@pytest.mark.parametrize("line",[
+    "昭昭，你看妈妈的脸，是不是绷得紧紧的？",
+    "姐姐，你别学妈妈皱眉，我有点怕。",
+    "你别皱眉，你先听我说。",
+])
+@pytest.mark.parametrize("source_plan",[True,False])
+def test_spoken_source_reaction_uses_dialogue_check_not_stage_word_membership(line,source_plan):
+    from app.services.gold_story.gold_chat import expand
+    speakers=["昭昭","灿灿","昭昭"]
+    beats=[{"speaker":sp,"intent":f"第{i}个原有发言"} for i,sp in enumerate(speakers,1)]
+    plan=[{"beat":i,"speaker":sp,"intent":line if i==2 else beat["intent"],
+           "from_beat":i!=2,"source_plan":source_plan}
+          for i,(sp,beat) in enumerate(zip(speakers,beats),1)]
+    sc={"story_type":"N","characters":speakers,"mom_lines_max":0,"parent_lines_max":0}
+    errors=expand._validate_line_plan(plan,scene_contract=sc,beat_chain=beats,target_lines=3)
+    assert any("intent 写了动作/神态" in error for error in errors) is (not source_plan)
+
+
+def test_actual_narration_in_source_reaction_still_fails_before_filling():
+    from app.services.gold_story.gold_chat import expand
+    speakers=["昭昭","灿灿","昭昭"]
+    beats=[{"speaker":sp,"intent":f"第{i}个原有发言"} for i,sp in enumerate(speakers,1)]
+    plan=[{"beat":i,"speaker":sp,"intent":"叹气，转头看着妈妈" if i==2 else beat["intent"],
+           "from_beat":i!=2,"source_plan":True}
+          for i,(sp,beat) in enumerate(zip(speakers,beats),1)]
+    sc={"story_type":"N","characters":speakers,"mom_lines_max":0,"parent_lines_max":0}
+    errors=expand._validate_line_plan(plan,scene_contract=sc,beat_chain=beats,target_lines=3)
+    assert any("intent 写了动作/神态" in error for error in errors)
