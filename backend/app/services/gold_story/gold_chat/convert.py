@@ -1829,6 +1829,9 @@ def _failed_contract_source_conflicts(row: dict[str, Any], source: str) -> list[
 
 def _validate_source_seed_binding(contract: Any, seed: Any) -> None:
     ledger = contract.get("source_role_ledger") if isinstance(contract, dict) else None
+    if isinstance(contract, dict):
+        from app.services.gold_story.collect.source_record import validate_execution_plan
+        validate_execution_plan(contract, seed if isinstance(seed, list) else [])
     if isinstance(ledger, dict):
         from app.services.gold_story.collect.source_roles import RoleBindingError, binding_errors
         rows = seed if isinstance(seed, list) else []
@@ -1848,6 +1851,8 @@ def _audit_rebuilt_source_mapping(
     payload = row.get("payload") or {}
     record = payload.get("source_fact_record")
     if not isinstance(record, dict) or record.get("version") != source_record.VERSION:
+        if contract.get("source_execution_plan_version"):
+            raise llm.ModelOutputError("source execution plan requires canonical source record")
         return None  # Legacy text-only sources have no canonical record to bind.
     if record.get("record_hash") != source_record._content_hash(record):
         raise llm.ModelOutputError("重建来源计划的规范事实记录校验失败")
@@ -2065,6 +2070,20 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
                     row.get("id"),
                     "；".join(premise_notes[:3]),
                 )
+            if not isinstance(existing_contract, dict):
+                raise ValueError("来源执行计划缺少有效契约")
+            from app.services.gold_story.collect.source_record import align_execution_plan
+            existing_contract, execution_diagnostic = align_execution_plan(existing_contract, existing_seed or [])
+            if execution_diagnostic:
+                # Reuse of a new execution plan is a real mapping change: audit before any DB write.
+                execution_audit = _audit_rebuilt_source_mapping(
+                    row, h3=h3, contract=existing_contract, seed=existing_seed or [],
+                    seed_metadata={"dialogue_seed": existing_seed}, source_title=source_title,
+                    conflict_core=str(existing_contract.get("conflict") or conflict_for_h3),
+                )
+                if execution_audit is not None:
+                    payload["gold_chat_rebuilt_source_audit"] = execution_audit
+                payload["source_execution_plan_alignment"] = execution_diagnostic
             _validate_source_seed_binding(existing_contract, existing_seed)
             if existing_seed:
                 payload["dialogue_seed"] = existing_seed
@@ -2081,6 +2100,9 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
                         {
                             "scene_contract": existing_contract,
                             "dialogue_seed": existing_seed,
+                            **({"gold_chat_rebuilt_source_audit": payload["gold_chat_rebuilt_source_audit"],
+                                "source_execution_plan_alignment": execution_diagnostic}
+                               if execution_diagnostic and payload.get("gold_chat_rebuilt_source_audit") else {}),
                         },
                     )
                 except Exception as exc:
@@ -2186,6 +2208,8 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
         conflict_core=remapped_core,
     )
     patch: dict[str, Any] = {
+        **({"source_execution_plan_alignment": h3b["source_execution_plan_alignment"]}
+           if h3b.get("source_execution_plan_alignment") else {}),
         "scene_contract": h3a,
         "contract_confidence": h3a.get("contract_confidence"),
         "dialogue_seed": seed_list,

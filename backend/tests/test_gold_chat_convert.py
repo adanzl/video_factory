@@ -7559,3 +7559,49 @@ def test_export_review_call_caps_existing_deadline_and_always_restores_context(m
         assert result.completed is (not provider_fails) and len(calls)==1
         assert llm_deadline.get()==deadline
     finally:llm_deadline.reset(token)
+
+
+@pytest.mark.parametrize('accepted', [True, False])
+def test_reused_canonical_outline_is_projected_and_audited_before_persist(monkeypatch, accepted):
+    from copy import deepcopy
+    from app.services.gold_story import scene
+    from app.services.gold_story.collect import review, llm, source_record
+    row, _, seed = _canonical_rebuild_audit_fixture()
+    row['id'] = 77
+    row['payload']['scene_contract']['source_grounded'] = True
+    before = deepcopy(row)
+    events = []
+    monkeypatch.setattr(gc, '_failed_contract_source_conflicts', lambda *a: [])
+    monkeypatch.setattr(scene, 'normalize_payload_tokens', lambda p: (deepcopy(p), []))
+    monkeypatch.setattr(scene, 'scene_contract_reuse_issues', lambda c: [])
+    monkeypatch.setattr(scene, 'validate_scene', lambda c: [])
+    monkeypatch.setattr(gc, 'complete_request_premises', lambda c, units, **k: (c, units, []))
+    monkeypatch.setattr(llm, 'build_scene_contract', lambda **k: pytest.fail('reuse must not regenerate outline'))
+    def audit(**kwargs):
+        events.append('audit')
+        source_record.validate_execution_plan(kwargs['h3a'], kwargs['h3b']['dialogue_seed'])
+        assert 'previous_beat_chain' not in str(kwargs['h3a'])
+        return {'pass': accepted, 'reject_reasons': [] if accepted else ['wrong physical owner']}
+    monkeypatch.setattr(review, 'audit_story', audit)
+    writes = []
+    def persist(gid, patch):
+        events.append('persist')
+        writes.append(deepcopy(patch))
+    monkeypatch.setattr(gc.repo_gold_story, 'patch_story_payload', persist)
+    if not accepted:
+        with pytest.raises(llm.SourceRejected, match='wrong physical owner'):
+            gc._rebuild_h3a_h3b_on_convert(row)
+        assert events == ['audit'] and writes == []
+    else:
+        value = gc._rebuild_h3a_h3b_on_convert(row)
+        assert events == ['audit', 'persist']
+        assert writes[0]['dialogue_seed'] == seed
+        proof = writes[0]['gold_chat_rebuilt_source_audit']
+        assert proof['contract_hash'] == source_record._hash(writes[0]['scene_contract'])
+        assert proof['seed_hash'] == source_record._hash(seed)
+        assert value['payload']['source_execution_plan_alignment']['diagnostic_only'] is True
+        # An already projected and reviewed contract is reused without another H4 call.
+        events.clear()
+        gc._rebuild_h3a_h3b_on_convert(value)
+        assert events == ['persist']
+    assert row == before

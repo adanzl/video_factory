@@ -4282,6 +4282,11 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
     if not isinstance(contract, dict):
         return ["scene_contract_missing"]
     material_plan = contract.get("material_plan") is True and (contract.get("source_role_ledger") or {}).get("source_actor_registry") is True
+    # Atomic source units include silent actions and may be combined into spoken lines.
+    # Their count is not the final dialogue length; the unchanged final validator checks that.
+    execution_plan = (contract.get("source_execution_plan_version") == "seed_execution_v1"
+                      and contract.get("source_grounded") is True
+                      and (contract.get("source_role_ledger") or {}).get("source_actor_registry") is True)
     chars = contract.get("characters") or []
     if not isinstance(chars, list) or not chars:
         errors.append("scene_contract_characters_empty")
@@ -4295,7 +4300,7 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
 
     if isinstance(chain, list):
         errors.extend(collect_character_address_errors(chain))
-    if not isinstance(chain, list) or len(chain) < (1 if material_plan else BEAT_CHAIN_MIN):
+    if not isinstance(chain, list) or len(chain) < (1 if material_plan or execution_plan else BEAT_CHAIN_MIN):
         errors.append(
             f"beat_chain_too_short:"
             f"{len(chain) if isinstance(chain, list) else 0}"
@@ -4318,7 +4323,7 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
                 else:
                     declared_turns.append(turn)
         # 归一化后每拍都带 min_turns；此时校验契约能否撑起正文最少句数。
-        if not material_plan and len(declared_turns) == len(chain):
+        if not material_plan and not execution_plan and len(declared_turns) == len(chain):
             total_turns = sum(declared_turns)
             if total_turns < DIALOGUE_TURNS_MIN:
                 errors.append(

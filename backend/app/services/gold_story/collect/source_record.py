@@ -27,6 +27,8 @@ _PROMPT = (
     "source_story与facts都用S编号指代人物，保留各自亲属/功能关系；不要依影视剧记忆猜名字。"
     "事实写事件含义和可核实的角色分工，不凭语式推断主动揭示、试探或此前不知等心理结论；提问后回应或确认可归纳为同一问答确认事实，不把可改写的句式变成新的硬事实。事实的actor_ids表示事情涉及或属于谁，不等于每个字是谁念的。孩子报母亲分数不等于孩子得该分数；"
     "普通转述可归纳为事实，不能混淆请求者与拒绝者、提问者与被问者、物主与索取者。"
+    "物件实际检查可能证实此前看似错误的回答；必须按真实揭示分别记录猜测、检查结果及随后状态变化，不凭物品用途或常识改写成预期内容。"
+    "同一事实中不同阶段或先否后认不能合并成单一结论；不同答案与实际收束不能因为听起来不合理而省略。"
     "数字、否定、条件、接受/拒绝与最后回应是关键事实。含混短语须结合前后状态归纳完整语义，不只抄字串让后续再猜：没考过可能指没通过，不等于没参加或否认成绩；有人低分不等于现场出现另一张卷子。只有口头要求/答应不能写成已执行。"
     "区分原声、可见动作、明确报告剧情的说明字幕。说明字幕说已购买，可记录其所报告的购买剧情，"
     "不要求另有付款镜头；不能增加价款或付款方式。剪辑内心戏、吐槽、歌词、水印、引流不能当事实或角色原话。"
@@ -369,7 +371,9 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
                 output["target_addressee"] = value["addressee"]
             return output
         return value
+    from copy import deepcopy
     split_actor_units = []
+    turns_by_id = {turn["id"]: turn for turn in ledger["turns"]}
     for no, unit in enumerate(seed, 1):
         if not isinstance(unit, dict):
             continue
@@ -381,7 +385,11 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
                 "source_primary_target": primary, "target_actor": target,
                 "intent_or_action": unit.get("intent") or unit.get("text") or "",
                 "material_kind": unit.get("material_kind") or "speech",
-                "source_refs": unit.get("source_refs") or []})
+                "source_refs": unit.get("source_refs") or [],
+                "preceding_unit": deepcopy(seed[no - 2]) if no > 1 else None,
+                "referenced_source_facts": [{"id": ref, "text": turns_by_id[ref]["quote"],
+                    "source_fact_kind": turns_by_id[ref].get("source_fact_kind")}
+                    for ref in (unit.get("source_refs") or []) if type(ref) is int and ref in turns_by_id]})
     return {"source_actors": ledger["roles"], "adaptation_actors":adaptation, "actor_aliases":inverse,
             "split_actor_units":split_actor_units,
             "shared_child_reply_transitions":reply_transitions,
@@ -425,3 +433,57 @@ def without_legacy_attribution(value: Any) -> Any:
     if isinstance(value, list):
         return [without_legacy_attribution(item) for item in value]
     return value
+
+
+EXECUTION_PLAN_VERSION = "seed_execution_v1"
+
+
+def _execution_beats(seed: list[Any]) -> list[dict[str, Any]]:
+    from copy import deepcopy
+    from .llm import ModelOutputError
+    if not seed:
+        raise ModelOutputError("source execution plan requires nonempty seed")
+    beats = []
+    for no, unit in enumerate(seed, 1):
+        if (not isinstance(unit, dict) or not isinstance(unit.get("speaker"), str)
+                or not str(unit.get("intent") or "").strip()
+                or unit.get("material_kind", "speech") not in {"speech", "action"}):
+            raise ModelOutputError("source execution plan invalid seed unit")
+        beat = {"beat": no, "speaker": unit["speaker"], "intent": unit["intent"],
+                "min_turns": 1, "material_kind": unit.get("material_kind", "speech")}
+        for key in ("addressee", "source_refs", "source_origin", "witness_only"):
+            if key in unit:
+                beat[key] = deepcopy(unit[key])
+        beats.append(beat)
+    return beats
+
+
+def align_execution_plan(contract: dict[str, Any], seed: list[Any]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Project the final units once; the canonical source audit must still approve the result."""
+    from copy import deepcopy
+    ledger = contract.get("source_role_ledger")
+    if (contract.get("source_grounded") is not True or contract.get("material_plan") is True
+            or not isinstance(ledger, dict) or ledger.get("source_actor_registry") is not True):
+        return contract, None
+    beats = _execution_beats(seed)
+    aligned = {**contract, "beat_chain": beats, "source_execution_plan_version": EXECUTION_PLAN_VERSION,
+               "source_execution_seed_hash": _hash(seed)}
+    if aligned == contract:
+        return contract, None
+    # Diagnostic outline is returned separately; it must never become another normative plan.
+    diagnostic = {"version": EXECUTION_PLAN_VERSION, "diagnostic_only": True,
+                  "previous_beat_chain": deepcopy(contract.get("beat_chain") or []), "seed_count": len(seed)}
+    return aligned, diagnostic
+
+
+def validate_execution_plan(contract: dict[str, Any], seed: list[Any]) -> None:
+    from .llm import ModelOutputError
+    if "source_execution_plan_version" not in contract:
+        return  # Existing unprojected legacy plans retain their independent source audit.
+    ledger = contract.get("source_role_ledger")
+    if (contract.get("source_execution_plan_version") != EXECUTION_PLAN_VERSION
+            or contract.get("source_grounded") is not True or contract.get("material_plan") is True
+            or not isinstance(ledger, dict) or ledger.get("source_actor_registry") is not True
+            or contract.get("source_execution_seed_hash") != _hash(seed)
+            or contract.get("beat_chain") != _execution_beats(seed)):
+        raise ModelOutputError("source execution plan differs from actual seed")

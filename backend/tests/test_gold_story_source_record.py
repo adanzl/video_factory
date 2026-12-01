@@ -783,7 +783,8 @@ def test_split_actor_units_keep_physical_target_distinct_from_source_alias():
     ]
     before = copy.deepcopy(seed)
     result = source.audit_payload({"dialogue_seed": seed}, contract)
-    assert result["split_actor_units"] == [
+    assert [{k: v for k, v in unit.items() if k not in {"preceding_unit", "referenced_source_facts"}}
+            for unit in result["split_actor_units"]] == [
         {"seed_id": 2, "source_actor_id": "S2", "source_primary_target": "昭昭",
          "target_actor": "灿灿", "intent_or_action": "先承认自己的错误", "material_kind": "speech", "source_refs": [2]},
         {"seed_id": 3, "source_actor_id": "S2", "source_primary_target": "昭昭",
@@ -791,6 +792,8 @@ def test_split_actor_units_keep_physical_target_distinct_from_source_alias():
         {"seed_id": 4, "source_actor_id": "S2", "source_primary_target": "昭昭",
          "target_actor": "灿灿", "intent_or_action": "要求爸爸保住工作", "material_kind": "speech", "source_refs": [4]},
     ]
+    assert result["split_actor_units"][0]["preceding_unit"] == seed[0]
+    assert result["split_actor_units"][0]["referenced_source_facts"][0]["text"] == ledger["turns"][1]["quote"]
     assert seed == before
     assert result["candidate"]["dialogue_seed"][1]["actor"] == "S2"
     assert result["candidate"]["dialogue_seed"][1]["target_actor"] == "灿灿"
@@ -856,3 +859,121 @@ def test_split_actor_protocol_requires_complete_unique_coverage(checks):
     with pytest.raises(ModelOutputError):
         llm._validate_split_actor_checks({"split_actor_checks": checks},
             [{"seed_id": 4, "target_actor": "灿灿", "intent_or_action": "我错了"}])
+
+
+def execution_fixture():
+    data = record()
+    contract = {"source_grounded": True, "material_plan": False,
+        "source_role_ledger": source.compile_ledger(data), "source_role_cast": {"S1": "妈妈", "S2": "昭昭"},
+        "mom_lines_max": 4, "closing_intent": "妈妈离开", "conflict": "原有冲突",
+        "beat_chain": [{"beat": 1, "speaker": "昭昭", "intent": "旧的合并发言计划", "min_turns": 2}]}
+    seed = [{"speaker": "昭昭", "intent": "我做错了", "source_refs": [1], "addressee": "妈妈"},
+            {"speaker": "灿灿", "intent": "妈妈得了16分", "source_refs": [1], "addressee": "妈妈"},
+            {"speaker": "妈妈", "intent": "走进房间", "material_kind": "action", "source_refs": [2]}]
+    return contract, seed
+
+
+def test_execution_plan_uses_actual_units_without_rewriting_source_or_private_owner():
+    contract, seed = execution_fixture()
+    before_contract, before_seed = copy.deepcopy(contract), copy.deepcopy(seed)
+    aligned, diagnostic = source.align_execution_plan(contract, seed)
+    assert contract == before_contract and seed == before_seed
+    assert diagnostic['diagnostic_only'] is True
+    assert diagnostic['previous_beat_chain'] == before_contract['beat_chain']
+    assert 'previous_beat_chain' not in json.dumps(aligned)
+    assert [{k: b[k] for k in ('speaker', 'intent')} for b in aligned['beat_chain']] == [
+        {k: u[k] for k in ('speaker', 'intent')} for u in seed]
+    assert [b['material_kind'] for b in aligned['beat_chain']] == ['speech', 'speech', 'action']
+    assert [b['beat'] for b in aligned['beat_chain']] == [1, 2, 3]
+    assert all(b['min_turns'] == 1 for b in aligned['beat_chain'])
+    for key in ['source_role_cast', 'source_role_ledger', 'mom_lines_max', 'closing_intent', 'conflict']:
+        assert aligned[key] == contract[key]
+    source.validate_execution_plan(aligned, seed)
+    again, diagnostic2 = source.align_execution_plan(aligned, seed)
+    assert again == aligned and diagnostic2 is None
+
+
+@pytest.mark.parametrize('field,value', [('speaker', '灿灿'), ('intent', '我已经收到钱了'),
+    ('addressee', '爸爸'), ('material_kind', 'action'), ('source_refs', [2])])
+def test_execution_derivation_check_rejects_tampered_unit_even_with_matching_seed_hash(field, value):
+    contract, seed = execution_fixture()
+    aligned, _ = source.align_execution_plan(contract, seed)
+    aligned['beat_chain'][0][field] = value
+    assert aligned['source_execution_seed_hash'] == source._hash(seed)
+    with pytest.raises(ModelOutputError, match='differs from actual seed'):
+        source.validate_execution_plan(aligned, seed)
+
+
+def test_execution_plan_cannot_reorder_or_hide_closing_action():
+    contract, seed = execution_fixture()
+    aligned, _ = source.align_execution_plan(contract, seed)
+    aligned['beat_chain'].pop()
+    with pytest.raises(ModelOutputError): source.validate_execution_plan(aligned, seed)
+    aligned, _ = source.align_execution_plan(contract, seed)
+    aligned['beat_chain'].reverse()
+    with pytest.raises(ModelOutputError): source.validate_execution_plan(aligned, seed)
+
+
+@pytest.mark.parametrize('changes', [{'material_plan': True}, {'source_grounded': False}, {'source_role_ledger': {}}])
+def test_execution_projection_never_changes_collection_material_or_legacy_plans(changes):
+    contract, seed = execution_fixture()
+    contract.update(changes)
+    before = copy.deepcopy(contract)
+    aligned, diagnostic = source.align_execution_plan(contract, seed)
+    assert aligned == before and diagnostic is None
+
+
+def test_execution_plan_tag_cannot_bypass_canonical_source_record():
+    from app.services.gold_story.gold_chat.convert import _audit_rebuilt_source_mapping
+    contract, seed = execution_fixture()
+    aligned, _ = source.align_execution_plan(contract, seed)
+    with pytest.raises(ModelOutputError, match='requires canonical source record'):
+        _audit_rebuilt_source_mapping({'payload': {}}, h3={}, contract=aligned, seed=seed,
+            seed_metadata={}, source_title='source', conflict_core='')
+
+
+def test_stale_execution_plan_is_rejected_before_any_model_audit(monkeypatch):
+    from app.services.gold_story.collect import llm
+    contract, seed = execution_fixture()
+    aligned, _ = source.align_execution_plan(contract, seed)
+    changed = copy.deepcopy(seed)
+    changed[0]['speaker'] = '灿灿'
+    monkeypatch.setattr(llm, '_chat_json', lambda *a, **k: pytest.fail('stale execution must not call model'))
+    with pytest.raises(ModelOutputError, match='differs from actual seed'):
+        llm.audit_story_fit(video_title='source', title='source', story_raw='原片完整内容', conflict_core='',
+            mechanism='M1', structure_type='G', speaker_map_note='', dialogue_seed=changed, beat=[], scene_contract=aligned)
+
+
+def test_projected_units_are_not_final_dialogue_line_count():
+    from app.services.gold_story.scene import validate_scene
+    from app.services.gold_story.gold_chat.validate import validate_chat_hard
+    contract, seed = execution_fixture()
+    contract.update(characters=['昭昭', '灿灿', '妈妈'], story_type='G', source_type='field')
+    aligned, _ = source.align_execution_plan(contract, seed)
+    source.validate_execution_plan(aligned, seed)
+    assert not any('beat_chain_too_short' in error or 'turns_insufficient' in error for error in validate_scene(aligned))
+    # The same three source units do not grant a three-line final dialogue a pass.
+    story = {'story_type': 'G', 'dialogue': [
+        {'speaker': '昭昭', 'line': '妈妈，我刚才做错了呀。'},
+        {'speaker': '灿灿', 'line': '妈妈的成绩是十六分。'},
+        {'speaker': '妈妈', 'line': '这件事我都知道了呀。'}]}
+    assert validate_chat_hard(story)
+    legacy = copy.deepcopy(aligned)
+    legacy.pop('source_execution_plan_version')
+    legacy.pop('source_execution_seed_hash')
+    assert any('beat_chain_too_short' in error or 'turns_insufficient' in error for error in validate_scene(legacy))
+
+
+def test_new_canonical_seed_updates_execution_contract_before_h4(monkeypatch):
+    from app.services.gold_story.collect import llm
+    contract, seed = execution_fixture()
+    contract.update(characters=['昭昭', '灿灿', '妈妈'], location='客厅', mom_lines_max=4)
+    old_outline = copy.deepcopy(contract['beat_chain'])
+    monkeypatch.setattr(llm, '_fact_text_model', lambda: 'deepseek-test')
+    monkeypatch.setattr(llm, '_chat_json', lambda *a, **k: {'dialogue_seed': copy.deepcopy(seed),
+        'dialogue_confidence': .9, 'closing_intent': '妈妈离开', 'speaker_map_note': '原角色绑定', 'setting': '客厅'})
+    result = llm.build_dialogue_seed(story_raw='孩子报出妈妈的十六分，妈妈知道成绩以后进了房间。',
+        h3={}, scene_contract=contract)
+    source.validate_execution_plan(contract, result['dialogue_seed'])
+    assert result['source_execution_plan_alignment']['previous_beat_chain'] == old_outline
+    assert 'previous_beat_chain' not in json.dumps(contract)

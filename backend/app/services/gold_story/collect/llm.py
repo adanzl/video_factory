@@ -2385,6 +2385,12 @@ def build_dialogue_seed(
         from .source_record import cast_note
         data["speaker_map_note"] = cast_note(role_ledger, contract.get("source_role_cast") or {})
         data["source_cast_note_normalized"] = True
+        from .source_record import align_execution_plan, validate_execution_plan
+        execution, diagnostic = align_execution_plan(contract, seed)
+        contract.update(execution)
+        validate_execution_plan(contract, seed)
+        if diagnostic:
+            data["source_execution_plan_alignment"] = diagnostic
     return data
 
 
@@ -2769,6 +2775,9 @@ def _core_chat_json(system: str, user: str, *, split_actor_units: list[dict[str,
             "增加split_actor_checks数组，放在其他结论之前。对输入split_actor_units每项逐项返回"
             "seed_id、target_actor、intent_or_action（必须原样引用当前种子，不得抄契约）、"
             "kind（public_speech/private_claim/physical_action）、supported布尔、reason。"
+            "先结合每项preceding_unit的真实问题、受话人及referenced_source_facts判断回答的完整命题；不能把嗯/是等短回答当成没有事实主体的独立公开发言。"
+            "若问题询问某人自己的日常行为、持物习惯、经历、伤情或责任，肯定回答即确认被问者该私有主张；另一孩子不能借拆对白来代其确认。"
+            "普通共同处境、知识答案或公开评价仍可帮答，不得把所有问答都判成私有。"
             "先填每项再给整体结论。私有自认或实际交付归属错移必须supported=false，同时列"
             "unsupported_output_facts并core_event_supported=false；普通公开发言分配仍可true。"
             "差异必须准确引用发生错误的实际层，不能把种子错绑推测成契约也错绑，契约正确则不要列契约错误。"
@@ -2923,6 +2932,8 @@ def _audit_story_fit_once(
 ) -> dict[str, Any]:
     """H4a LLM 机审。"""
     contract = scene_contract or {}
+    from .source_record import validate_execution_plan
+    validate_execution_plan(contract, dialogue_seed)
     role_actions = []
     for rows in (dialogue_seed,):
         for row in rows:
