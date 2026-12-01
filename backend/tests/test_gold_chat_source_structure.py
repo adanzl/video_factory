@@ -462,6 +462,8 @@ def test_verified_source_visual_context_also_reaches_system_premise_rules(monkey
     assert "during动作可与该行对白同时成立" in system
     assert "after动作不能当作该行对白" in system
     assert "不能证明未列出的动作" in system
+    assert "台词未标情绪或语气，不能据此认定角色平静、不哭或没有害怕" in system
+    assert "只有对白明确否认画面状态、颠倒时序或破坏事实前提" in system
     monkeypatch.setattr(source_structure,"source_visual_action_evidence",lambda chat:None)
     system,_=review.build_review_prompts("普通创作",story)
     assert "本篇实际成稿的画面与对白依据" not in system
@@ -1163,3 +1165,114 @@ def test_silent_seed_does_not_cover_same_actor_spoken_seed(monkeypatch):
     monkeypatch.setattr(source_structure,"source_visual_action_evidence",lambda chat:{"items":[dict(action)]})
     assert finalize._missing_seed_voice_rows(chat,row,seed)==[("爸爸","我答应帮你。")]
     assert finalize._missing_seed_voice_rows(chat,row,seed[:1])==[("爸爸","带妈妈去做家务。")]
+
+
+def _reaction_pruning_fixture():
+    rows=[{"speaker":"昭昭" if i%2==0 else "灿灿","line":"这是原本已有的完整对白内容，请先把话听清楚。"} for i in range(13)]
+    rows[11]["speaker"]="妈妈"
+    plan=[{"line":i,"speaker":row["speaker"],"role":"reaction" if i==11 else "content",
+           "source_seed_ids":[] if i==11 else [i]} for i,row in enumerate(rows,1)]
+    chat={"dialogue":rows,"gold_source_line_plan":plan,"gold_source_grounded":True,"source_raw":"原始固定来源。"}
+    issue={"lines":[11],"kind":"接不上","desc":"无来源的新断言。","source_audit_failed":True,
+           "evidence":[{"line":11,"quote":rows[10]["line"]}]}
+    return chat,issue
+
+
+def test_optional_rejected_reaction_can_be_removed_without_source_loss():
+    from app.services.gold_story.gold_chat.finalize import _drop_rejected_source_reaction
+    chat,issue=_reaction_pruning_fixture()
+    pruned=_drop_rejected_source_reaction(chat,[issue])
+    assert pruned is not None and len(pruned["dialogue"])==12
+    assert len(chat["dialogue"])==13
+    assert [x["line"] for x in pruned["gold_source_line_plan"]]==list(range(1,13))
+    assert [x["source_seed_ids"] for x in pruned["gold_source_line_plan"]]==[
+        x["source_seed_ids"] for x in chat["gold_source_line_plan"] if x["role"]=="content"]
+    assert pruned["gold_source_pruned_reactions"][0]["original_line"]==11
+
+
+def test_optional_reaction_pruning_preserves_all_hard_boundaries(monkeypatch):
+    from copy import deepcopy
+    from app.services.gold_story.gold_chat import finalize,source_structure
+    chat,issue=_reaction_pruning_fixture()
+    for mutation in ["content","source_ref","stale_quote","unreviewed","too_few","too_short","only_second_child","not_source","break_alternation"]:
+        candidate=deepcopy(chat);problem=deepcopy(issue)
+        if mutation=="content":candidate["gold_source_line_plan"][10]["role"]="content"
+        if mutation=="source_ref":candidate["gold_source_line_plan"][10]["source_seed_ids"]=[3]
+        if mutation=="stale_quote":problem["evidence"][0]["quote"]="另一份稿子里的话。"
+        if mutation=="unreviewed":problem.pop("source_audit_failed")
+        if mutation=="too_few":candidate["dialogue"].pop();candidate["gold_source_line_plan"].pop()
+        if mutation=="too_short":
+            for row in candidate["dialogue"]:row["line"]="原有对白。"
+            problem["evidence"][0]["quote"]=candidate["dialogue"][10]["line"]
+        if mutation=="only_second_child":
+            for i,row in enumerate(candidate["dialogue"]):row["speaker"]="灿灿" if i==10 else "昭昭"
+            for slot,row in zip(candidate["gold_source_line_plan"],candidate["dialogue"]):slot["speaker"]=row["speaker"]
+        if mutation=="not_source":candidate["gold_source_grounded"]=False
+        if mutation=="break_alternation":
+            candidate["dialogue"][11]["speaker"]="灿灿"
+            candidate["gold_source_line_plan"][11]["speaker"]="灿灿"
+        assert finalize._drop_rejected_source_reaction(candidate,[problem]) is None,mutation
+    monkeypatch.setattr(source_structure,"source_visual_action_evidence",lambda chat:{"items":[{"line":11}]})
+    assert finalize._drop_rejected_source_reaction(chat,[issue]) is None
+
+
+def test_pruned_reaction_must_pass_full_acceptance_again(monkeypatch):
+    from app.services.gold_story.gold_chat import finalize,source_structure
+    chat,issue=_reaction_pruning_fixture();audits=[];prepared=[]
+    def accept(candidate,row,*,sid):
+        audits.append(len(candidate["dialogue"]))
+        if len(audits)==1:raise finalize.GoldChatSemanticBlocked("无来源的新断言。",issues=[issue])
+        assert len(candidate["dialogue"])==12
+        return candidate
+    monkeypatch.setattr(finalize,"run_gold_chat_final_acceptance",accept)
+    monkeypatch.setattr(source_structure,"prepare_source_structure_review",lambda candidate,row:prepared.append(len(candidate["dialogue"])) or candidate)
+    def no_text_rewrite(*args,**kwargs):raise AssertionError("unnecessary text repair")
+    result,score=finalize.run_gold_chat_final_acceptance_with_semantic_repair(
+        chat,{},sid="test",st_final="G",banned=[],mom_max=0,source_type="field",
+        attach_score=lambda candidate,row:candidate,gate_score=lambda candidate:80,
+        normalize_chat=lambda candidate:candidate,fix_llm=no_text_rewrite,
+        validate_chat=lambda candidate:None,dialogue_seed=[],max_repairs=0)
+    assert len(result["dialogue"])==12 and score==80
+    assert audits==[13,12] and prepared==[12]
+
+
+def test_failed_acceptance_retains_body_after_optional_reaction_pruning(monkeypatch):
+    import pytest
+    from app.services.gold_story.gold_chat import finalize,source_structure
+    chat,issue=_reaction_pruning_fixture();calls=[]
+    def accept(candidate,row,*,sid):
+        calls.append(len(candidate["dialogue"]))
+        if len(calls)==1:raise finalize.GoldChatSemanticBlocked("无来源的新断言。",issues=[issue])
+        raise finalize.GoldChatAcceptanceBlocked("仍有另一处真实问题。")
+    monkeypatch.setattr(finalize,"run_gold_chat_final_acceptance",accept)
+    monkeypatch.setattr(source_structure,"prepare_source_structure_review",lambda candidate,row:candidate)
+    with pytest.raises(finalize.GoldChatAcceptanceBlocked) as caught:
+        finalize.run_gold_chat_final_acceptance_with_semantic_repair(
+            chat,{},sid="test",st_final="G",banned=[],mom_max=0,source_type="field",
+            attach_score=lambda candidate,row:candidate,gate_score=lambda candidate:80,
+            normalize_chat=lambda candidate:candidate,fix_llm=lambda *a,**kw:None,
+            validate_chat=lambda candidate:None,dialogue_seed=[],max_repairs=0)
+    assert calls==[13,12]
+    assert len(caught.value.candidate["dialogue"])==12
+    assert len(chat["dialogue"])==13
+
+
+def test_reaction_pruning_uses_existing_native_source_length_floor():
+    from app.services.gold_story.gold_chat.finalize import _drop_rejected_source_reaction
+    from app.services.gold_story.gold_chat.validate import gold_chat_effective_min_chars
+    from app.services.daily_story.prompts import dialogue_total_chars
+    chat,issue=_reaction_pruning_fixture()
+    for row in chat["dialogue"]:row["line"]="这是原有来源事实里的完整对白内容必须保留。"[:18]+"。"
+    issue["evidence"][0]["quote"]=chat["dialogue"][10]["line"]
+    pruned=_drop_rejected_source_reaction(chat,[issue])
+    assert pruned is not None
+    assert gold_chat_effective_min_chars(pruned["dialogue"])<=dialogue_total_chars(pruned)<240
+
+
+def test_shared_source_child_dialogue_keeps_public_preferences_distinct_from_private_history():
+    from app.services.gold_story.collect.llm import _SINGLE_CHILD_DIALOGUE_RULES
+    assert "普通公开观察、看法和偏好" in _SINGLE_CHILD_DIALOGUE_RULES
+    assert "初选与最后选择" in _SINGLE_CHILD_DIALOGUE_RULES
+    assert "谁被告知、谁否认自己被告知" in _SINGLE_CHILD_DIALOGUE_RULES
+    assert "第一人称认错" in _SINGLE_CHILD_DIALOGUE_RULES
+    assert "同一目标演员" in _SINGLE_CHILD_DIALOGUE_RULES

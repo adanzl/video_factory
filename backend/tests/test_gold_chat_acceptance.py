@@ -4648,3 +4648,37 @@ def test_source_question_clause_can_be_followed_by_spoken_statement():
     plan=[{"line":i,"role":"content","speaker":r["speaker"],"source_seed_ids":[i],"intent":r["line"]} for i,r in enumerate(rows,1)]
     story={"source_raw":"".join(texts),"gold_source_grounded":True,"dialogue":rows,"gold_source_line_plan":plan}
     assert source_question_chain_stages(story)==(1,3,4,6)
+
+
+@pytest.mark.parametrize("speaker,line", [
+    ("灿灿","我希望新宝宝是妹妹，我比较喜欢妹妹。"),
+    ("昭昭","我也想要妹妹，以后我会让着小宝宝。"),
+    ("昭昭","我要当哥哥了，我会让着小宝宝。"),
+    ("妈妈","恭喜昭昭要当哥哥了，这份礼物送给你。"),
+    ("灿灿","弟弟，你把这个玩具拿好。"),
+    ("昭昭","隔壁妹妹也想来玩这个玩具。"),
+])
+def test_reference_aware_kinship_checks_agree(speaker,line):
+    from app.services.gold_story.scene import collect_voice_errors
+    story=_story([{"speaker":speaker,"line":line}])
+    assert collect_sibling_address_issues(story)==[]
+    assert collect_voice_errors(story["dialogue"])==[]
+
+
+@pytest.mark.parametrize("speaker,line", [
+    ("灿灿","我希望新宝宝是妹妹，妹妹你别抢昭昭的玩具。"),
+    ("昭昭","我也想要妹妹，灿灿妹妹你过来。"),
+    ("灿灿","哥哥，你把这个玩具拿好。"),
+    ("妈妈","恭喜昭昭要当姐姐了，这份礼物送给你。"),
+    ("灿灿","我要当弟弟了，我来帮你。"),
+])
+def test_future_baby_does_not_exempt_actual_wrong_kinship(speaker,line):
+    from app.services.gold_story.scene import collect_voice_errors
+    assert collect_voice_errors([{"speaker":speaker,"line":line}])
+
+
+@pytest.mark.parametrize("line", ["妹妹更乖一些。", "我希望是妹妹，可以陪她玩。", "还是妹妹更乖一些。"])
+def test_unbound_sibling_noun_is_left_to_full_semantic_review(line):
+    # An unsupported assertion may still fail semantic/source review; this
+    # local gate cannot claim that it physically addresses the existing child.
+    assert collect_sibling_address_issues(_story([{"speaker":"灿灿","line":line}]))==[]

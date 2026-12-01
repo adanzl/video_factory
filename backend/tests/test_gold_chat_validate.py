@@ -2898,3 +2898,33 @@ def test_parent_request_to_learn_and_teaching_inability_are_not_preaching():
     for line in ["你来教我吧，我再教你。", "我教不了，你应该先看书。",
                  "我不会教，你记住不要再犯。", "我教你怎么做，你来跟着学。"]:
         assert parent_line_looks_preachy(line), line
+
+
+def test_source_kinship_normalization_preserves_real_relative_reference():
+    from app.services.gold_story.gold_chat.expand import _normalize_chat_speakers
+    from app.services.gold_story.gold_chat.patch import patch_remap_sibling_terms
+    dialogue=[{"speaker":"妈妈","line":"恭喜昭昭要当哥哥了，这份礼物送给你。"},
+              {"speaker":"灿灿","line":"我希望新宝宝是妹妹，也可能是弟弟。"}]
+    source={"gold_source_grounded":True,"dialogue":dialogue}
+    assert patch_remap_sibling_terms(source)==(source,False)
+    assert _normalize_chat_speakers(source)["dialogue"]==dialogue
+    from app.services.gold_story.gold_chat.patch import apply_kinship_label_patch
+    assert apply_kinship_label_patch(source)==(source,[])
+    from app.services.gold_story.gold_chat.patch import remap_chat_kinship_metadata
+    assert remap_chat_kinship_metadata(source,theme="昭昭要当哥哥了")==(
+        source,"昭昭要当哥哥了",[])
+    legacy,changed=patch_remap_sibling_terms({"dialogue":[{"speaker":"昭昭","line":"哥哥，你来帮帮我。"}]})
+    assert changed and legacy["dialogue"][0]["line"]=="姐姐，你来帮帮我。"
+
+
+def test_valid_younger_brother_cannot_become_global_banned_word():
+    from app.services.gold_story.scene import sanitize_banned_literals
+    assert "弟弟" not in sanitize_banned_literals(["弟弟"])
+
+
+def test_parent_information_origin_question_is_not_preaching():
+    from app.services.gold_story.scene import parent_line_looks_preachy
+    for line in ["昭昭，你怎么知道的？是谁告诉你的？", "有人告诉你这件事吗？", "是谁刚才告诉昭昭的？", "昭昭，你猜得真准，是谁提前告诉你的吗？"]:
+        assert not parent_line_looks_preachy(line),line
+    for line in ["我告诉你，下次不要再这样。", "谁告诉你的？你应该先写作业。", "有人告诉你了，你记住不要再犯。"]:
+        assert parent_line_looks_preachy(line),line

@@ -1544,6 +1544,76 @@ def _try_local_premise_align(
     return patched
 
 
+def _drop_rejected_source_reaction(
+    chat: dict[str, Any], issues: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Remove one independently rejected filler, preserving every source unit."""
+    from app.services.daily_story.prompts import DAILY_STORY_BODY_CHARS_MAX
+    from app.services.gold_story.gold_chat.validate import gold_chat_effective_min_chars
+    from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN
+    from app.services.daily_story.quality import _has_consecutive_sibling
+    from app.services.gold_story.gold_chat.source_structure import (
+        is_source_grounded_dialogue, source_visual_action_evidence,
+    )
+
+    if not is_source_grounded_dialogue(chat):
+        return None
+    rows = chat.get("dialogue") or []
+    plan = chat["gold_source_line_plan"]
+    if len(rows) != len(plan) or len(rows) <= CHAT_LINE_COUNT_MIN:
+        return None
+    visual = source_visual_action_evidence(chat)
+    if chat.get("gold_source_visual_actions") and visual is None:
+        return None
+    anchored = {item["line"] for item in (visual or {}).get("items", [])}
+    rejected: dict[int, str] = {}
+    for issue in issues:
+        lines = issue.get("lines")
+        if (issue.get("source_audit_failed") is not True or not isinstance(lines, list)
+                or len(lines) != 1 or type(lines[0]) is not int):
+            continue
+        no = lines[0]
+        if not 1 <= no <= len(rows) or no in anchored:
+            continue
+        slot = plan[no - 1]
+        if (slot.get("role") != "reaction" or slot.get("source_seed_ids")
+                or slot.get("line") != no or slot.get("speaker") != rows[no - 1].get("speaker")):
+            continue
+        text = str(rows[no - 1].get("line") or "")
+        if not any(
+            ev.get("line") == no and isinstance(ev.get("quote"), str)
+            and len(ev["quote"]) >= 2 and ev["quote"] in text
+            for ev in issue.get("evidence") or [] if isinstance(ev, dict)
+        ):
+            continue
+        rejected[no] = str(issue.get("desc") or "")
+    before_kids = {item.get("speaker") for item in rows} & {"昭昭", "灿灿"}
+    for no in sorted(rejected, reverse=True):
+        kept = [item for index, item in enumerate(rows, 1) if index != no]
+        if not gold_chat_effective_min_chars(kept) <= dialogue_total_chars({"dialogue": kept}) <= DAILY_STORY_BODY_CHARS_MAX:
+            continue
+        if ({item.get("speaker") for item in kept} & {"昭昭", "灿灿"}) != before_kids:
+            continue
+        if _has_consecutive_sibling(kept, story_type=str(chat.get("story_type") or "")):
+            continue
+        out = deepcopy(chat)
+        out["dialogue"] = deepcopy(kept)
+        out["gold_source_line_plan"] = [
+            {**slot, "line": index}
+            for index, slot in enumerate((item for i, item in enumerate(plan, 1) if i != no), 1)
+        ]
+        # The body changed. Rebuild actions from the same reviewed cache and
+        # run the bound structure review again before final acceptance.
+        for key in ("gold_source_visual_actions", "gold_source_structure_review",
+                    "gold_f_source_structure", "gold_g_source_structure"):
+            out.pop(key, None)
+        out["gold_source_pruned_reactions"] = [*out.get("gold_source_pruned_reactions", []),
+            {"original_line": no, "speaker": rows[no - 1].get("speaker"),
+             "text": rows[no - 1].get("line"), "reason": rejected[no]}]
+        return out
+    return None
+
+
 def _missing_seed_voice_rows(
     chat: dict[str, Any], row: dict[str, Any], dialogue_seed: list[Any] | None,
 ) -> list[tuple[str, str]]:
@@ -1612,6 +1682,7 @@ def run_gold_chat_final_acceptance_with_semantic_repair(
     last_err: str | None = None
     attempt = 0
     duplicate_rescue_used = 0
+    reaction_prune_used = False
     # 结构闸门那一刻的评分快照：失败落库必须用它，不能用 current 里上一次的旧
     # quality（#138：库里候选写着结构 80，报错却是 65，人工确认会被误导）。
     gate_scored: dict[str, Any] | None = None
@@ -1695,6 +1766,18 @@ def run_gold_chat_final_acceptance_with_semantic_repair(
         except GoldChatAcceptanceIncomplete:
             raise
         except BaseException as exc:
+            # If an internal bounded repair changed the body, retain that
+            # actual failing version instead of the caller's original draft.
+            if isinstance(exc, Exception) and getattr(exc, "candidate", None) is None:
+                setattr(exc, "candidate", deepcopy(current))
+            if not reaction_prune_used and isinstance(exc, GoldChatSemanticBlocked):
+                pruned = _drop_rejected_source_reaction(current, exc.issues)
+                if pruned is not None:
+                    reaction_prune_used = True
+                    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
+                    current = prepare_source_structure_review(pruned, row)
+                    logger.info("gold_chat rejected optional reaction removed; rerun full acceptance")
+                    continue
             if not _is_export_repairable(exc):
                 raise
             # 逐拍填词模式：稿子是按拍写出来的，说话人与拍序由骨架锁死；

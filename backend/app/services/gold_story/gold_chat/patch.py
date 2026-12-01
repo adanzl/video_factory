@@ -515,6 +515,9 @@ def remap_chat_kinship_metadata(
     返回 ``(story, theme, notes)``；notes 非空表示确实改写过（调用方记日志）。
     对白正文不在这里改（已有称谓 patch 按 banned_literals 处理），避免误伤第三方。
     """
+    if story.get("gold_source_grounded") is True or story.get("gold_source_line_plan"):
+        return story, theme, []
+
     import copy
 
     out = copy.deepcopy(story)
@@ -535,6 +538,11 @@ def remap_chat_kinship_metadata(
 
 def patch_remap_sibling_terms(story: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     import copy
+
+    # Source contracts have already fixed the actual speakers and relations.
+    # A blanket replacement would turn 昭昭 becoming 哥哥 into becoming 姐姐.
+    if story.get("gold_source_grounded") is True or story.get("gold_source_line_plan"):
+        return story, False
 
     rows = _dialogue_rows(story)
     if not rows:
@@ -5402,6 +5410,8 @@ def apply_kinship_label_patch(story: dict[str, Any]) -> tuple[dict[str, Any], li
     只换称谓词，不动句子其余部分；「姐姐」站内允许，不在替换范围内。
     """
     if not isinstance(story, dict):
+        return story, []
+    if story.get("gold_source_grounded") is True or story.get("gold_source_line_plan"):
         return story, []
     dialogue = story.get("dialogue")
     if not isinstance(dialogue, list):

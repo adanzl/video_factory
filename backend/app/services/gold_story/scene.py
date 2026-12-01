@@ -43,6 +43,10 @@ def parent_line_looks_preachy(line: str) -> bool:
     # Asking someone to report what happened is ordinary interaction, not
     # instruction. Keep other preaching markers and actual 教 usages intact.
     speech = re.sub(r"告诉(?:我(?:们)?|妈妈|爸爸|大家)", "", text)
+    speech = re.sub(
+        r"(?:谁|有人|没有人|没人)[^，,。！？?!：:]{0,6}告诉(?:你(?:们)?|他(?:们)?|她(?:们)?|昭昭|灿灿)",
+        "", speech,
+    )
     if any(word in speech for word in MOM_BANNED_IN_LINE):
         return True
     # A parent asking how the other person will teach the parent is the
@@ -99,7 +103,6 @@ _RELAY_SPEECH = re.compile(
     r"你上次说的呀|一位(?:妈妈|爸爸)|经验分享|第[一二三四1-4]招"
 )
 _RELAY_PARENT_PREFIX = re.compile(r"^(?:妈妈|爸爸)(?:说了|说过|说)[，,:： ]+")
-_REMAP_SIBLING_TERMS = re.compile(r"哥哥|弟弟")
 
 CHAT_LINE_COUNT_MIN = 12
 CHAT_LINE_COUNT_MAX = 24
@@ -4783,7 +4786,7 @@ def collect_narration_dialogue_errors(dialogue: list[Any]) -> list[str]:
 
 
 def collect_voice_errors(dialogue: list[Any]) -> list[str]:
-    from app.services.daily_story.speaker import collect_character_address_errors
+    from app.services.daily_story.speaker import collect_character_address_errors, sibling_address_violations
 
     errors = collect_character_address_errors(dialogue)
     for i, item in enumerate(dialogue or []):
@@ -4796,10 +4799,9 @@ def collect_voice_errors(dialogue: list[Any]) -> list[str]:
             errors.append(f"dialogue[{i}] 含括号说明，须改为当场对白")
         elif _RELAY_SPEECH.search(line):
             errors.append(f"dialogue[{i}] 像转述/论述，须改为第一人称现场对白")
-        elif _REMAP_SIBLING_TERMS.search(line):
-            errors.append(
-                f"dialogue[{i}] 含站外称谓哥哥/弟弟，须改姐姐/昭昭/灿灿"
-            )
+        else:
+            for issue in sibling_address_violations(str(item.get("speaker") or ""), line):
+                errors.append(f"dialogue[{i}] 称谓与人物不符：{issue}")
     return errors
 
 
@@ -4844,7 +4846,7 @@ _BANNED_LITERAL_NEVER: frozenset[str] = frozenset(
 # （见 gold_chat/prompts.py「昭昭口中禁止直呼灿灿，一律称姐姐」）。
 # 这类称呼是目标用语而非源稿称谓，不得因 H3 误列而进禁词表——否则
 # 「昭昭：姐姐…」会被自己的禁词表拦下，甚至被反向改写成直呼其名。
-_IN_PRODUCT_KINSHIP_ALLOWED: frozenset[str] = frozenset({"姐姐"})
+_IN_PRODUCT_KINSHIP_ALLOWED: frozenset[str] = frozenset({"姐姐", "弟弟"})
 
 _SURNAME_HINT = re.compile(r"[贾赵李王张刘陈杨黄周吴徐孙马朱胡郭何高林罗郑梁]")
 

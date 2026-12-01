@@ -17,6 +17,134 @@ DAILY_STORY_RELATION_RULE = (
 )
 
 
+_RE_QUOTED_SEGMENT = re.compile(r"[「『]([^」』]*)[」』]")
+_RE_RELAY_AFTER = re.compile(r"(?:说|讲|问|答|念叨|复述)[：:]")
+# 灿灿把昭昭当哥哥叫：仅直接称呼，单字「哥」不泛拦
+_RE_CANCAN_DIRECT_GE = re.compile(
+    r"(?:^|[，。！？…])(?:昭昭[，,])?(?:你)?哥[，,！？吧呢啊]|^哥[，,！？]",
+)
+_RE_TP_SIBLING_PREFIX = re.compile(
+    r"(?:隔壁|同学|别家|邻家|对面|楼上|楼下|人家|别的|其他|小朋友)(?:的)?$",
+)
+def _relay_or_quote_ranges(line: str) -> list[tuple[int, int]]:
+    """转述/引用片段：其中的哥哥妹妹不当作说话人对姐弟的称呼。"""
+    ranges: list[tuple[int, int]] = [m.span() for m in _RE_QUOTED_SEGMENT.finditer(line)]
+    for m in _RE_RELAY_AFTER.finditer(line):
+        start = m.end()
+        end = len(line)
+        for j in range(start, len(line)):
+            if line[j] in "。！？":
+                end = j
+                break
+        ranges.append((start, end))
+    return ranges
+
+
+def _pos_in_ranges(pos: int, ranges: list[tuple[int, int]]) -> bool:
+    return any(a <= pos < b for a, b in ranges)
+
+
+def _third_party_sibling_token(line: str, start: int, token: str) -> bool:
+    """仅当该处哥哥/妹妹紧挨第三人指代前缀，或属「哥哥的/妹妹的」物主用法。"""
+    prefix = line[max(0, start - 8) : start]
+    if _RE_TP_SIBLING_PREFIX.search(prefix):
+        return True
+    after = line[start + len(token) : start + len(token) + 1]
+    if token in ("哥哥", "妹妹") and after in ("的", "地"):
+        if re.search(r"(你|昭昭|灿灿|姐姐|弟弟)$", prefix):
+            return False
+        return True
+    return False
+
+
+def _ge_positions_inside_gege(line: str) -> frozenset[int]:
+    """「哥哥」占用的字位，单字扫描时整段跳过。"""
+    occupied: set[int] = set()
+    for m in re.finditer("哥哥", line):
+        occupied.add(m.start())
+        occupied.add(m.start() + 1)
+    return frozenset(occupied)
+
+
+def _cancan_direct_ge_to_zhao(line: str, start: int) -> bool:
+    """灿灿单字「哥」高置信直呼弟弟（不含哥哥 内字位、表哥等）。"""
+    if start in _ge_positions_inside_gege(line):
+        return False
+    if start > 0 and line[start - 1] in "表堂舅老":
+        return False
+    if re.match(r"(?:昭昭[，,])?(?:你)?哥[，,！？吧呢啊]", line[start:]):
+        return True
+    if start == 0 and len(line) > start + 1 and line[start + 1] in "，,！？":
+        return True
+    window = line[max(0, start - 2) : start + 3]
+    return bool(re.search(r"叫你?哥", window))
+
+
+def _bound_sibling_reference(line: str, start: int, token: str) -> bool:
+    """Only a direct address or explicit bound identity proves a local conflict."""
+    head = re.split(r"[，,。！？!?；;]", line[:start])[-1].strip()
+    tail = line[start + len(token):]
+    if not head and re.match(r"[，,！!？?]|你|别|快|把|还给", tail):
+        return True
+    if re.search(r"(?:昭昭|灿灿|你)(?:你|这个|这位|是|就是|的)*$", head):
+        return True
+    if re.search(r"(?:叫|喊|称|称呼)(?:我|你|昭昭|灿灿)(?:为|作|做)?$", head):
+        return True
+    return False
+
+
+def sibling_address_violations(speaker: str, line: str) -> list[str]:
+    """按片段识别称谓对象，避免整句第三人豁免。"""
+    relay = _relay_or_quote_ranges(line)
+    msgs: list[str] = []
+
+    def in_relay(start: int) -> bool:
+        return _pos_in_ranges(start, relay)
+
+    if speaker == "昭昭":
+        for m in re.finditer(r"哥哥|妹妹", line):
+            token = m.group(0)
+            if in_relay(m.start()):
+                continue
+            if _third_party_sibling_token(line, m.start(), token):
+                continue
+            if not _bound_sibling_reference(line, m.start(), token):
+                continue
+            if token == "哥哥":
+                msgs.append("昭昭应称姐姐，勿称哥哥")
+            else:
+                msgs.append("昭昭不应把灿灿叫妹妹")
+            break
+    elif speaker == "灿灿":
+        for m in re.finditer(r"哥哥|妹妹", line):
+            token = m.group(0)
+            if in_relay(m.start()):
+                continue
+            if _third_party_sibling_token(line, m.start(), token):
+                continue
+            if not _bound_sibling_reference(line, m.start(), token):
+                continue
+            if token == "哥哥":
+                msgs.append("灿灿不应把昭昭叫哥哥")
+            else:
+                msgs.append("灿灿应称弟弟，勿称妹妹")
+            break
+        if not msgs:
+            gege_pos = _ge_positions_inside_gege(line)
+            for m in re.finditer(r"哥", line):
+                if m.start() in gege_pos:
+                    continue
+                if in_relay(m.start()):
+                    continue
+                ctx = line[max(0, m.start() - 1) : m.end() + 2]
+                if re.search(r"哥们|大哥|小哥", ctx):
+                    continue
+                if _cancan_direct_ge_to_zhao(line, m.start()):
+                    msgs.append("灿灿把弟弟叫成哥")
+                    break
+    return msgs
+
+
 def collect_character_address_errors(rows: list[Any]) -> list[str]:
     """只判已绑定站内人物的称谓冲突，不把合法亲属词全局禁掉。"""
     invalid = {"昭昭": ("姐姐", "妹妹", "哥哥"), "灿灿": ("哥哥", "弟弟", "妹妹")}
@@ -34,7 +162,12 @@ def collect_character_address_errors(rows: list[Any]) -> list[str]:
                     row.get("addressee") == name
                     and re.match(rf"^{term}[，,！!？?]", direct.strip())
                 )
-                if named or addressed:
+                wrong_role_terms = {"昭昭": {"姐姐", "妹妹"}, "灿灿": {"哥哥", "弟弟"}}
+                role_subject = rf"(?:{name}|我)" if row.get("speaker") == name else name
+                wrong_self_role = term in wrong_role_terms[name] and re.search(
+                    rf"{role_subject}(?:以后|将来|快要|就要|要|也|就)*(?:当|做|成为){term}", direct,
+                )
+                if named or addressed or wrong_self_role:
                     errors.append(f"第{i + 1}行称谓与人物不符：{name}不能称为{term}")
                     break
     return errors

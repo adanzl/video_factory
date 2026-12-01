@@ -377,15 +377,6 @@ def collect_local_issues(story: dict) -> list[dict[str, Any]]:
     return issues
 
 
-_RE_QUOTED_SEGMENT = re.compile(r"[「『]([^」』]*)[」』]")
-_RE_RELAY_AFTER = re.compile(r"(?:说|讲|问|答|念叨|复述)[：:]")
-# 灿灿把昭昭当哥哥叫：仅直接称呼，单字「哥」不泛拦
-_RE_CANCAN_DIRECT_GE = re.compile(
-    r"(?:^|[，。！？…])(?:昭昭[，,])?(?:你)?哥[，,！？吧呢啊]|^哥[，,！？]",
-)
-_RE_TP_SIBLING_PREFIX = re.compile(
-    r"(?:隔壁|同学|别家|邻家|对面|楼上|楼下|人家|别的|其他|小朋友)(?:的)?$",
-)
 _ESCALATION_CHATTER_PHRASES: tuple[str, ...] = (
     "谁怕谁",
     "不让步",
@@ -433,106 +424,7 @@ _DESC_KEYWORDS_IGNORED: frozenset[str] = frozenset({
 _RE_DESC_KEYWORD = re.compile(r"[\u4e00-\u9fff]{2,}")
 
 
-def _relay_or_quote_ranges(line: str) -> list[tuple[int, int]]:
-    """转述/引用片段：其中的哥哥妹妹不当作说话人对姐弟的称呼。"""
-    ranges: list[tuple[int, int]] = [m.span() for m in _RE_QUOTED_SEGMENT.finditer(line)]
-    for m in _RE_RELAY_AFTER.finditer(line):
-        start = m.end()
-        end = len(line)
-        for j in range(start, len(line)):
-            if line[j] in "。！？":
-                end = j
-                break
-        ranges.append((start, end))
-    return ranges
-
-
-def _pos_in_ranges(pos: int, ranges: list[tuple[int, int]]) -> bool:
-    return any(a <= pos < b for a, b in ranges)
-
-
-def _third_party_sibling_token(line: str, start: int, token: str) -> bool:
-    """仅当该处哥哥/妹妹紧挨第三人指代前缀，或属「哥哥的/妹妹的」物主用法。"""
-    prefix = line[max(0, start - 8) : start]
-    if _RE_TP_SIBLING_PREFIX.search(prefix):
-        return True
-    after = line[start + len(token) : start + len(token) + 1]
-    if token in ("哥哥", "妹妹") and after in ("的", "地"):
-        if re.search(r"(你|昭昭|灿灿|姐姐|弟弟)$", prefix):
-            return False
-        return True
-    return False
-
-
-def _ge_positions_inside_gege(line: str) -> frozenset[int]:
-    """「哥哥」占用的字位，单字扫描时整段跳过。"""
-    occupied: set[int] = set()
-    for m in re.finditer("哥哥", line):
-        occupied.add(m.start())
-        occupied.add(m.start() + 1)
-    return frozenset(occupied)
-
-
-def _cancan_direct_ge_to_zhao(line: str, start: int) -> bool:
-    """灿灿单字「哥」高置信直呼弟弟（不含哥哥 内字位、表哥等）。"""
-    if start in _ge_positions_inside_gege(line):
-        return False
-    if start > 0 and line[start - 1] in "表堂舅老":
-        return False
-    if re.match(r"(?:昭昭[，,])?(?:你)?哥[，,！？吧呢啊]", line[start:]):
-        return True
-    if start == 0 and len(line) > start + 1 and line[start + 1] in "，,！？":
-        return True
-    window = line[max(0, start - 2) : start + 3]
-    return bool(re.search(r"叫你?哥", window))
-
-
-def _sibling_address_violations(speaker: str, line: str) -> list[str]:
-    """按片段识别称谓对象，避免整句第三人豁免。"""
-    relay = _relay_or_quote_ranges(line)
-    msgs: list[str] = []
-
-    def in_relay(start: int) -> bool:
-        return _pos_in_ranges(start, relay)
-
-    if speaker == "昭昭":
-        for m in re.finditer(r"哥哥|妹妹", line):
-            token = m.group(0)
-            if in_relay(m.start()):
-                continue
-            if _third_party_sibling_token(line, m.start(), token):
-                continue
-            if token == "哥哥":
-                msgs.append("昭昭应称姐姐，勿称哥哥")
-            else:
-                msgs.append("昭昭不应把灿灿叫妹妹")
-            break
-    elif speaker == "灿灿":
-        for m in re.finditer(r"哥哥|妹妹", line):
-            token = m.group(0)
-            if in_relay(m.start()):
-                continue
-            if _third_party_sibling_token(line, m.start(), token):
-                continue
-            if token == "哥哥":
-                msgs.append("灿灿不应把昭昭叫哥哥")
-            else:
-                msgs.append("灿灿应称弟弟，勿称妹妹")
-            break
-        if not msgs:
-            gege_pos = _ge_positions_inside_gege(line)
-            for m in re.finditer(r"哥", line):
-                if m.start() in gege_pos:
-                    continue
-                if in_relay(m.start()):
-                    continue
-                ctx = line[max(0, m.start() - 1) : m.end() + 2]
-                if re.search(r"哥们|大哥|小哥", ctx):
-                    continue
-                if _cancan_direct_ge_to_zhao(line, m.start()):
-                    msgs.append("灿灿把弟弟叫成哥")
-                    break
-    return msgs
+from app.services.daily_story.speaker import sibling_address_violations as _sibling_address_violations
 
 
 def collect_sibling_address_issues(story: dict) -> list[dict[str, Any]]:
@@ -2394,6 +2286,8 @@ def build_review_prompts(
     if visual_actions is not None:
         system += (
             "\n【本篇实际成稿的画面与对白依据】本次审核的实际成稿包含已绑定的原片画面动作和配音对白。"
+            "画面表演可与提问或回答同时发生；台词未标情绪或语气，不能据此认定角色平静、不哭或没有害怕。"
+            "不要求角色念出正在哭、躲藏或表演的操作说明；只有对白明确否认画面状态、颠倒时序或破坏事实前提时，才据具体矛盾判冲突。"
             "下面source_visual_actions是程序验证过演员、原片事实及具体行时点的画面指令。"
             "前述事件前提、状态、位置的核验须同时依据这些画面与对白，不能限定为必须先有另一句台词交代。"
             "before动作在该行对白前成立，during动作可与该行对白同时成立，after动作不能当作该行对白已经听到或看到的前提。"
