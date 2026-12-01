@@ -182,6 +182,8 @@ def prepare_source_structure_review(chat: dict[str, Any], row: dict[str, Any] | 
     mapping = verified_source_role_mapping(row)
     if mapping is not None:
         chat = {**chat, "source_role_mapping": mapping}
+        from app.services.gold_story.gold_chat.source_actions import ensure_source_action_projection
+        ensure_source_action_projection(row)
     chat = prepare_source_visual_actions(chat, row)
     return ensure_source_structure_review(chat, record)
 
@@ -242,6 +244,20 @@ def source_visual_actions_for_plan(plan: list[dict[str, Any]], row: dict[str, An
             "after" if any(fact_id in (beat.get("source_visual_after_refs") or []) for beat in chain) else "during")
         items.append({"line": min(anchors), "source_fact": fact_id, "text": fact["text"], "timing": timing,
                       "source_actor_ids": list(owners), "actors": [cast[owner] for owner in owners]})
+    from app.services.gold_story.gold_chat.source_actions import cached_source_action_projection
+    for action in cached_source_action_projection(row):
+        anchors = [slot["line"] for slot in plan if slot.get("role") == "content"
+                   and type(slot.get("line")) is int and slot["line"] > 0
+                   and isinstance(slot.get("source_seed_ids"), list)
+                   and action["seed_id"] in slot["source_seed_ids"]]
+        if not anchors:
+            continue
+        no = min(anchors)
+        # Keep the existing (line, fact) evidence identity unambiguous.
+        if any(item["line"] == no and item["source_fact"] == action["source_fact"] for item in items):
+            continue
+        items.append({key: action[key] for key in ("source_fact", "text", "source_actor_ids", "actors")}
+                     | {"line": no, "timing": "during"})
     if not items:
         return None
     return {"version": VISUAL_VERSION, "source_record_hash": record["record_hash"],

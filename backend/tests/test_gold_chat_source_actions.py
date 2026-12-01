@@ -1,0 +1,117 @@
+"""Mixed-fact action excerpts keep original provenance and require independent review."""
+import copy
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from app.services.gold_story.collect import llm, source_record
+from app.services.gold_story.gold_chat import source_actions as actions
+
+
+def fixture_data(monkeypatch, tmp_path):
+    record={"version":source_record.VERSION,"model":"qwen3.8-omni-flash","input_video_sha256":"a"*64,"event_window":None,
+        "source":{"has_complete_event":True,"confidence":.9,"source_type":"field","critical_uncertainties":[],"reason":"完整事件",
+            "source_story":"孩子越靠界线，被另一个孩子阻止。",
+            "actors":[{"id":"S1","kind":"child","label":"左边孩子"},{"id":"S2","kind":"child","label":"右边孩子"}],
+            "facts":[{"actor_ids":["S1","S2"],"performer_ids":["S1","S2"],"kind":"spoken","required":True,"evidence_time_sec":1,
+                      "text":"S1让S2离界线远一点；S2把手伸向界线，S1再次阻止。"}],"closing_fact_indices":[1]}}
+    record["record_hash"]=source_record._content_hash(record)
+    row={"payload":{"audit":{"pass":True},"source_fact_record":record,"scene_contract":{
+        "source_grounded":True,"source_role_ledger":source_record.compile_ledger(record),"source_role_cast":{"S1":"昭昭","S2":"灿灿"}},
+        "dialogue_seed":[{"speaker":"昭昭","intent":"离界线远一点","material_kind":"speech","source_refs":[1]},
+                         {"speaker":"灿灿","intent":"把手伸向界线","material_kind":"action","source_refs":[1]},
+                         {"speaker":"昭昭","intent":"再次阻止","material_kind":"speech","source_refs":[1]}]}}
+    proposal={"actions":[{"seed_id":2,"source_fact":1,"quote":"S2把手伸向界线","performer_ids":["S2"],"reason":"提取者看法"}]}
+    review={"reviews":[{"seed_id":2,"source_fact":1,"pass":True,"reason":"全文表明本场已伸手，执行者和单元顺序一致"}]}
+    monkeypatch.setattr(actions,"get_settings",lambda:SimpleNamespace(gold_story_media_workspace=tmp_path,deepseek_model="deepseek-test"))
+    monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
+    return row,proposal,review
+
+
+def test_two_pass_cache_binds_source_seed_cast_and_never_mutates_original(monkeypatch,tmp_path):
+    row,proposal,review=fixture_data(monkeypatch,tmp_path);before=copy.deepcopy(row);calls=[]
+    def respond(system,user,**kwargs):
+        request=json.loads(user);calls.append(request)
+        assert kwargs["model"]=="deepseek-test"
+        assert request["fact_catalog"][0]["source_fact"]==1
+        if len(calls)==1:return copy.deepcopy(proposal)
+        assert "reason" not in request["actions"][0]
+        assert "提取者看法" not in user
+        return copy.deepcopy(review)
+    monkeypatch.setattr(llm,"_chat_json",respond)
+    assert actions.cached_source_action_projection(row)==[] and calls==[]
+    actions.ensure_source_action_projection(row)
+    expected=[{"seed_id":2,"source_fact":1,"text":"S2把手伸向界线","source_actor_ids":["S2"],"actors":["灿灿"]}]
+    assert actions.cached_source_action_projection(row)==expected
+    actions.ensure_source_action_projection(row)
+    assert len(calls)==2 and row==before
+    changed=copy.deepcopy(row);changed["payload"]["dialogue_seed"][1]["intent"]="改为另一个时间的动作"
+    assert actions.cached_source_action_projection(changed)==[] and len(calls)==2
+    changed=copy.deepcopy(row);changed["payload"]["scene_contract"]["source_role_cast"]={"S1":"灿灿","S2":"昭昭"}
+    assert actions.cached_source_action_projection(changed)==[] and len(calls)==2
+
+
+@pytest.mark.parametrize("mutation",["quote","seed_bool","fact_zero","fact_bool","wrong_performer","unhashable_performer","review_bool","review_identity","missing_review","duplicate_action"])
+def test_unbound_excerpt_or_invalid_independent_review_never_becomes_visual_proof(monkeypatch,tmp_path,mutation):
+    row,p,r=fixture_data(monkeypatch,tmp_path);context=actions._context(row)
+    if mutation=="quote":p["actions"][0]["quote"]="S2已经越过界线"
+    elif mutation=="seed_bool":p["actions"][0]["seed_id"]=True
+    elif mutation=="fact_zero":p["actions"][0]["source_fact"]=0
+    elif mutation=="fact_bool":p["actions"][0]["source_fact"]=True
+    elif mutation=="wrong_performer":p["actions"][0]["performer_ids"]=["S1"]
+    elif mutation=="unhashable_performer":p["actions"][0]["performer_ids"]=[{}]
+    elif mutation=="review_bool":r["reviews"][0]["pass"]="true"
+    elif mutation=="review_identity":r["reviews"][0]["seed_id"]=1
+    elif mutation=="missing_review":r["reviews"]=[]
+    elif mutation=="duplicate_action":p["actions"]*=2;r["reviews"]*=2
+    with pytest.raises(llm.ModelOutputError):actions._approved(context,p,r)
+
+
+def test_independent_negative_verdict_is_retained_without_action_credit(monkeypatch,tmp_path):
+    row,p,r=fixture_data(monkeypatch,tmp_path);r["reviews"][0].update({"pass":False,"reason":"该动作只能确认被要求，不能确认本场已执行"})
+    replies=iter([p,r]);monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:copy.deepcopy(next(replies)))
+    actions.ensure_source_action_projection(row)
+    assert actions.cached_source_action_projection(row)==[]
+    files=list(tmp_path.rglob("*.json"));assert len(files)==1
+    assert json.loads(files[0].read_text())["review"]["reviews"][0]["pass"] is False
+
+
+@pytest.mark.parametrize("mutation",["unreviewed","source_changed","ledger_stale","no_action","reported","invalid_refs"])
+def test_unverified_or_ineligible_source_does_not_call_model_or_write_cache(monkeypatch,tmp_path,mutation):
+    row,_,_=fixture_data(monkeypatch,tmp_path);p=row["payload"]
+    if mutation=="unreviewed":p["audit"]["pass"]=False
+    elif mutation=="source_changed":p["source_fact_record"]["source"]["facts"][0]["text"]="另一段原文"
+    elif mutation=="ledger_stale":p["scene_contract"]["source_role_ledger"]["source_hash"]="stale"
+    elif mutation=="no_action":p["dialogue_seed"][1]["material_kind"]="speech"
+    elif mutation=="reported":
+        record=p["source_fact_record"];record["source"]["facts"][0]["kind"]="reported_narration";record["record_hash"]=source_record._content_hash(record);p["scene_contract"]["source_role_ledger"]=source_record.compile_ledger(record)
+    elif mutation=="invalid_refs":p["dialogue_seed"][1]["source_refs"]=[False]
+    monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:pytest.fail("ineligible input must not invoke model"))
+    actions.ensure_source_action_projection(row);assert actions.cached_source_action_projection(row)==[]
+    assert list(tmp_path.iterdir())==[]
+
+
+def test_provider_failure_does_not_cache_fake_empty_success(monkeypatch,tmp_path):
+    row,_,_=fixture_data(monkeypatch,tmp_path)
+    monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:(_ for _ in ()).throw(RuntimeError("connection failed")))
+    with pytest.raises(RuntimeError,match="connection failed"):actions.ensure_source_action_projection(row)
+    assert list(tmp_path.rglob("*.json"))==[]
+
+
+
+def test_mixed_fact_action_reaches_actual_seed_line_and_invalidates_with_changed_body(monkeypatch,tmp_path):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    row,p,r=fixture_data(monkeypatch,tmp_path);replies=iter([p,r]);calls=[]
+    def respond(*args,**kwargs):calls.append(1);return copy.deepcopy(next(replies))
+    monkeypatch.setattr(llm,"_chat_json",respond)
+    actions.ensure_source_action_projection(row)
+    chat={"gold_source_grounded":True,"source_raw":row["payload"]["source_fact_record"]["source"]["source_story"],
+        "source_role_mapping":"S1→昭昭，S2→灿灿。","dialogue":[{"speaker":"昭昭","line":"姐姐，别靠近我这边。"},{"speaker":"灿灿","line":"你管得也太宽了吧。"},{"speaker":"昭昭","line":"刚说好一人一边的呀。"}],
+        "gold_source_line_plan":[{"line":i,"speaker":sp,"beat":i,"role":"content","source_seed_ids":[i]} for i,sp in enumerate(["昭昭","灿灿","昭昭"],1)]}
+    before=copy.deepcopy((row,chat))
+    bound=structure.prepare_source_visual_actions(chat,row);proof=structure.source_visual_action_evidence(bound)
+    assert proof and proof["items"]==[{"source_fact":1,"text":"S2把手伸向界线","source_actor_ids":["S2"],"actors":["灿灿"],"line":2,"timing":"during"}]
+    assert len(calls)==2 and (row,chat)==before
+    bound["dialogue"][1]["line"]="改过的话。"
+    assert structure.source_visual_action_evidence(bound) is None

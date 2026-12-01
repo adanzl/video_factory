@@ -5889,6 +5889,9 @@ def _generate_perbeat_candidate(
     from app.services.daily_story.story_types.n.validate import source_rhetorical_contract
     n_expression = source_rhetorical_contract(source_plan) if structure_type == "N" else None
     from app.services.gold_story.gold_chat.source_structure import source_visual_actions_for_plan, verified_source_role_mapping
+    if source_plan and scene_contract.get("source_grounded") is True:
+        from app.services.gold_story.gold_chat.source_actions import ensure_source_action_projection
+        ensure_source_action_projection(row)
     source_visual = source_visual_actions_for_plan(source_plan, row) if scene_contract.get("source_grounded") is True else None
     source_mapping = verified_source_role_mapping(row) if source_plan and scene_contract.get("source_grounded") is True else None
     fill_contract = {**scene_contract, "gold_source_line_plan": source_plan,
