@@ -7254,3 +7254,23 @@ def test_source_fix_does_not_accept_changed_but_still_over_budget_draft(monkeypa
     with pytest.raises(ValueError,match="正文总字数须≤12"):
         gex._fix_chat_with_llm(story,"正文总字数须≤12，当前19",banned_literals=[])
     assert len(calls)==2
+
+
+def test_verified_legacy_f_stop_closing_is_not_mistaken_for_unearned_soft_tail():
+    from app.services.daily_story.quality import attach_daily_story_quality
+    from app.services.daily_story.story_types.f.validate import source_f_binding, source_f_structure_valid
+    from app.services.daily_story.review import _validate_source_audit
+    from app.services.daily_story.story_types.quality import punchline_close_exempts_limp_soft
+    story=_source_f_structure_fixture()
+    ending="那好吧，今天先到这里，明天再谈。"
+    story["dialogue"][-1]["line"]=ending
+    story["source_raw"]="原片争论："+"".join(row["line"] for row in story["dialogue"])
+    evidence=story["gold_f_source_structure"]
+    evidence["items"][-1].update(quote=ending[:8],source_quote=ending)
+    evidence["binding"]=source_f_binding(story)
+    assert source_f_structure_valid(story)
+    assert not story.get("gold_source_structure_review")
+    attach_daily_story_quality(story,theme="原片争执",finalize=True,skip_relevancy=True)
+    assert "无破功软收" not in story["quality"]["structure_cons"]
+    assert _validate_source_audit({"issues":[]},story)
+    assert not punchline_close_exempts_limp_soft(["F来源结构未通过"],profile_code="F")

@@ -275,6 +275,7 @@ _PUNCH_LIMP_EXEMPT_MARKERS = (
     "闭环",
     "破功",
     "点题",
+    "有来源证据的僵持与中止收束",
 )
 _PUNCH_LIMP_EXEMPT_BLOCK = ("缺", "未落位", "偏弱", "含A式", "含反噬")
 
