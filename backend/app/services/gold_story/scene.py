@@ -34,7 +34,8 @@ TUTORIAL_RESIDUE = (
 )
 MOM_BANNED_IN_LINE = ("应该", "告诉", "记住")
 # 「教」只在家长**说教**时算违规；追问出处（谁教你的/哪学的）是机制拍，不算说教
-MOM_PREACH_JIAO_RE = re.compile(r"(?<![谁哪])教")
+# 教棍 names an object; the 教 verb in adjacent clauses still counts.
+MOM_PREACH_JIAO_RE = re.compile(r"(?<![谁哪])教(?!棍)")
 
 
 def parent_line_looks_preachy(line: str) -> bool:

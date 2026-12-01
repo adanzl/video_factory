@@ -2928,3 +2928,13 @@ def test_parent_information_origin_question_is_not_preaching():
         assert not parent_line_looks_preachy(line),line
     for line in ["我告诉你，下次不要再这样。", "谁告诉你的？你应该先写作业。", "有人告诉你了，你记住不要再犯。"]:
         assert parent_line_looks_preachy(line),line
+
+
+def test_parent_preaching_marker_distinguishes_object_from_teaching_verb():
+    from app.services.gold_story.scene import parent_line_looks_preachy
+    assert not parent_line_looks_preachy("糖和教棍都不对，笔袋里是铅笔，灿灿写铅笔。")
+    assert not parent_line_looks_preachy("这根教棍是谁拿来的？")
+    assert parent_line_looks_preachy("我来教你，教棍不能随便拿。")
+    assert parent_line_looks_preachy("记住，教棍别拿走。")
+    assert parent_line_looks_preachy("你应该把教棍放下。")
+    assert parent_line_looks_preachy("我教你写铅笔这两个字。")
