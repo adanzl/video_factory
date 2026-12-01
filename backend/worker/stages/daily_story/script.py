@@ -121,6 +121,13 @@ class DailyScriptStage(StageExecutor):
         if story_content.get('gold_source_grounded') is True and story_content.get('source_raw'):
             script['source_raw'] = str(story_content['source_raw'])
             script['source_role_mapping'] = str(story_content.get('source_role_mapping') or '')
+            from app.services.gold_story.gold_chat.source_structure import source_visual_actions_for_segments
+            try:
+                actions = source_visual_actions_for_segments(story_content, segments)
+            except ValueError as exc:
+                raise JobStageFailureError(str(exc)) from exc
+            if actions:
+                script['source_visual_actions'] = actions
         closeup_count = sum(1 for s in segments if s.get('shot_type') == '特写')
         _persist_daily_script(
             job_id,

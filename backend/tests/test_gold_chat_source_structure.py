@@ -147,3 +147,146 @@ def test_candidate_review_prepares_bound_semantic_evidence_before_first_validati
         convert.review_gold_chat_candidate(row,'same')
     assert calls==['semantic_structure','first_validation']
     assert chat==original
+
+
+
+def visual_fixture_data():
+    record,chat,_=fixture_data()
+    record['source']={'has_complete_event':True,'confidence':.9,'reason':'原片事实完整','critical_uncertainties':[],
+        'actors':[{'id':'S1','kind':'child','label':'孩子'},{'id':'S2','kind':'parent','label':'妈妈'}],
+        'facts':[{'actor_ids':['S1'],'performer_ids':['S1'],'text':'S1给鞋底涂抹胶水。','kind':'observed','required':True,'evidence_time_sec':1},
+                 {'actor_ids':['S2'],'text':'S2要求S1道歉。','kind':'spoken','required':True,'evidence_time_sec':2},
+                 {'actor_ids':['S1','S2'],'text':'S1和S2实际拥抱。','kind':'observed','required':True,'evidence_time_sec':3}],
+        'closing_fact_indices':[3]}
+    record['record_hash']=source_record._content_hash(record)
+    chat['source_raw']=source_record.story_text(record)
+    chat['dialogue']=[{'speaker':'昭昭','line':'妈妈别再生气了，好不好？'},
+                      {'speaker':'妈妈','line':'那就先跟我说对不起呀。'},
+                      {'speaker':'昭昭','line':'妈妈别再生气了，好不好？'}]
+    chat['gold_source_line_plan']=[{'line':i,'beat':i,'speaker':r['speaker'],'role':'content','source_seed_ids':[i]}
+                                   for i,r in enumerate(chat['dialogue'],1)]
+    row={'payload':{'audit':{'pass':True},'source_fact_record':record,'scene_contract':{
+        'source_grounded':True,'source_role_ledger':source_record.compile_ledger(record),
+        'source_role_cast':{'S1':'昭昭','S2':'妈妈'},
+        'beat_chain':[{'speaker':r['speaker'],'source_refs':[i]} for i,r in enumerate(chat['dialogue'],1)]}}}
+    return row,chat
+
+
+def test_source_visual_actions_are_exact_observations_with_original_actor_and_anchor():
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_visual_actions,source_visual_action_evidence
+    row,chat=visual_fixture_data();before=copy.deepcopy(chat)
+    value=prepare_source_visual_actions(chat,row);proof=source_visual_action_evidence(value)
+    assert chat==before and proof
+    assert [(x['line'],x['source_fact'],x['text'],x['actors']) for x in proof['items']]==[
+        (1,1,'S1给鞋底涂抹胶水。',['昭昭']),(3,3,'S1和S2实际拥抱。',['昭昭','妈妈'])]
+    assert prepare_source_visual_actions(value,row)==value
+
+
+@pytest.mark.parametrize('field', ['dialogue','source_raw','source_role_mapping','gold_source_line_plan','action'])
+def test_changed_body_plan_or_visual_fact_invalidates_visual_binding(field):
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_visual_actions,source_visual_action_evidence
+    row,chat=visual_fixture_data();value=prepare_source_visual_actions(chat,row)
+    if field=='dialogue':value[field][0]['line']='改过的台词。'
+    elif field=='gold_source_line_plan':value[field][0]['beat']=2
+    elif field=='action':value['gold_source_visual_actions']['items'][0]['text']='新增无源动作。'
+    else:value[field]='另一份来源或角色映射'
+    assert source_visual_action_evidence(value) is None
+
+
+def test_unreviewed_or_changed_canonical_record_cannot_supply_visual_facts():
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_visual_actions
+    row,chat=visual_fixture_data();value=prepare_source_visual_actions(chat,row)
+    row['payload']['audit']['pass']=False
+    assert 'gold_source_visual_actions' not in prepare_source_visual_actions(value,row)
+    row['payload']['audit']['pass']=True
+    row['payload']['source_fact_record']['source']['facts'][0]['text']='事后改过的无源动作。'
+    assert 'gold_source_visual_actions' not in prepare_source_visual_actions(value,row)
+
+
+def test_visual_actions_bind_repeated_source_utterances_to_correct_segments():
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_visual_actions,source_visual_actions_for_segments
+    row,chat=visual_fixture_data();value=prepare_source_visual_actions(chat,row)
+    segments=[{'segment_index':1,'text':chat['dialogue'][0]['line']+chat['dialogue'][1]['line']},
+              {'segment_index':2,'text':chat['dialogue'][2]['line']}]
+    mapped=source_visual_actions_for_segments(value,segments)
+    assert [(x['line'],x['segment_index']) for x in mapped]==[(1,1),(3,2)]
+    segments[1]['text']='更改了对白'
+    with pytest.raises(ValueError,match='不一致'):source_visual_actions_for_segments(value,segments)
+    value['dialogue'][0]['line']='改过的台词'
+    with pytest.raises(ValueError,match='失效'):source_visual_actions_for_segments(value,segments)
+
+
+def test_visual_instructions_are_part_of_review_content_hash():
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_visual_actions
+    from app.services.daily_story.quality import story_review_content_hash
+    row,chat=visual_fixture_data();value=prepare_source_visual_actions(chat,row)
+    assert story_review_content_hash(value)!=story_review_content_hash(chat)
+    before=story_review_content_hash(value)
+    value['gold_source_visual_actions']['items'][0]['actors']=['灿灿']
+    assert story_review_content_hash(value)!=before
+
+
+def test_source_semantic_review_receives_visual_facts_and_keeps_same_body(monkeypatch):
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
+    row,chat=visual_fixture_data();before=copy.deepcopy(chat)
+    def review(system,user,**kwargs):
+        import json
+        value=json.loads(user)
+        assert [x['source_fact'] for x in value['candidate']['source_visual_actions']]==[1,3]
+        assert value['candidate']['dialogue']==chat['dialogue']
+        assert '不是配音' in system
+        return {'progression_complete':True,'closing_complete':True,
+                'progression_evidence':[{'line':1,'quote':'别再生气'},{'line':2,'quote':'说对不起'}],
+                'closing_evidence':[{'line':3,'quote':'好不好'}],'reason':'结合指定行画面和对白核验原片推进收束'}
+    monkeypatch.setattr(llm,'_chat_json',review);monkeypatch.setattr(llm,'_fact_text_model',lambda:'deepseek-test')
+    result=prepare_source_structure_review(chat,row)
+    assert source_structure_evidence(result) and chat==before
+
+
+
+def test_stale_source_event_contract_cannot_relocate_new_visual_facts():
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_visual_actions
+    row,chat=visual_fixture_data()
+    row['payload']['scene_contract']['source_role_ledger']['source_hash']='old-record'
+    assert 'gold_source_visual_actions' not in prepare_source_visual_actions(chat,row)
+
+
+
+def test_structure_evidence_can_select_actual_visual_closing_without_faking_spoken_quote(monkeypatch):
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
+    row,chat=visual_fixture_data()
+    response={'progression_complete':True,'closing_complete':True,
+              'progression_evidence':[{'line':1,'channel':'visual','source_fact':1},{'line':2,'channel':'dialogue'}],
+              'closing_evidence':[{'line':3,'channel':'visual','source_fact':3}],
+              'reason':'实际动作与对白共同完成推进和拥抱收束'}
+    monkeypatch.setattr(llm,'_chat_json',lambda *a,**k:copy.deepcopy(response))
+    monkeypatch.setattr(llm,'_fact_text_model',lambda:'deepseek-test')
+    result=prepare_source_structure_review(chat,row);proof=source_structure_evidence(result)
+    assert proof and proof['closing_evidence'][0]['quote']=='S1和S2实际拥抱。'
+    assert proof['progression_evidence'][1]['quote']==chat['dialogue'][1]['line']
+    assert proof['closing_evidence'][0]['channel']=='visual'
+    assert chat['dialogue'][2]['line']!='S1和S2实际拥抱。'
+    for change in [lambda x:x.update(line=1),lambda x:x.update(source_fact=2),lambda x:x.update(channel='dialogue'),
+                   lambda x:x.update(source_fact=True),lambda x:x.update(quote='改写过的拥抱')]:
+        altered=copy.deepcopy(result);change(altered['gold_source_structure_review']['closing_evidence'][0])
+        assert source_structure_evidence(altered) is None
+
+
+
+def test_visual_source_repair_gets_exact_actions_without_prior_review_verdicts(monkeypatch):
+    import json
+    from app.services.gold_story.gold_chat import expand
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_visual_actions
+    row,chat=visual_fixture_data();value=prepare_source_visual_actions(chat,row)
+    value.update(quality={'pass':True},gold_source_structure_review={'progression_complete':True},
+                 gold_f_source_structure={'pass':True},gold_g_source_structure={'pass':True})
+    def respond(system,user,**kwargs):
+        data=json.loads(user)
+        assert all(key not in data['story'] for key in ['quality','gold_source_structure_review','gold_f_source_structure','gold_g_source_structure','gold_source_visual_actions'])
+        assert [x['source_fact'] for x in data['visual_actions']]==[1,3]
+        assert '动作由画面落实' in system
+        return {'fixes':[{'no':1,'line':'妈妈，鞋底现在有点黏呀。'}]}
+    monkeypatch.setattr(expand,'_chat_json',respond)
+    result=expand._fix_chat_with_llm(value,'第1句别念抹胶步骤',banned_literals=[])
+    assert result['dialogue'][0]['line']=='妈妈，鞋底现在有点黏呀。'
+    assert result['dialogue'][1:]==chat['dialogue'][1:]

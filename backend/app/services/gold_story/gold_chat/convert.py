@@ -2457,7 +2457,11 @@ def review_gold_chat_candidate(
             if (fresh.get("payload") or {}).get("gold_chat_json") != paths["json"]:
                 discard_gold_chat_version(paths)
         # 保存送审正文，不用中间修改过的半成品替换用户看到的候选。
-        setattr(exc, "candidate", deepcopy(recovery["candidate"]))
+        # Preserve the exact submitted body and its current bound diagnostics.
+        # Dropping prepared visual facts here makes subsequent repairs repeat
+        # instructions to speak the very actions that the video will show.
+        failed_candidate = candidate if candidate.get("dialogue") == original_dialogue else recovery["candidate"]
+        setattr(exc, "candidate", deepcopy(failed_candidate))
         # 若来源已变化，保留旧候选绑定，绝不把旧正文伪装成按新契约生成的候选。
         fresh_recovery = gold_chat_recovery(repo_gold_story.get_story(gid))
         if fresh_recovery and fresh_recovery.get("revision") == revision:

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 # ── JSON 样例 ─────────────────────────────────────────────────────
 
 _VISUAL_BRIEF_JSON_EXAMPLE_FULL = """{
@@ -2497,6 +2499,12 @@ def build_visual_brief_prompts(
             "人物按角色映射理解，不能将行动者、受影响者或亲属职责互换。\n"
             + str(script["source_raw"])
             + "\n【来源角色映射】" + str(script.get("source_role_mapping") or "")
+        )
+    if profile_style == CONTENT_STYLE_DAILY_STORY and script.get("source_visual_actions"):
+        source_visual_context += (
+            "\n【逐镜原片动作】以下按segment_index仅在对应分镜发生，不得提前演后续事件；"
+            "text是原片画面事实，不得混入对白、字幕或TTS。保持演员、动作方向与结果。\n"
+            + json.dumps(script["source_visual_actions"], ensure_ascii=False)
         )
     partial = segment_indices is not None
     coverage = (

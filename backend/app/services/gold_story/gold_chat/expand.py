@@ -581,7 +581,12 @@ def _fix_chat_with_llm(
 ) -> dict[str, Any]:
     if story.get("gold_source_line_plan"):
         original = story.get("dialogue") or []
-        prompt_story = {k: v for k, v in story.items() if k != "quality"}
+        prompt_story = {k: v for k, v in story.items() if k not in {
+            "quality", "gold_source_visual_actions", "gold_source_structure_review",
+            "gold_f_source_structure", "gold_g_source_structure",
+        }}
+        from app.services.gold_story.gold_chat.source_structure import source_visual_action_evidence
+        visual_actions = (source_visual_action_evidence(story) or {}).get("items", [])
         shape_targets = [{"no": i, "current_chars": len(str(row.get("line") or "")),
                           "compression_target": 22}
                          for i, row in enumerate(original, 1) if len(str(row.get("line") or "")) > 24]
@@ -603,9 +608,11 @@ def _fix_chat_with_llm(
                 "不改变来源事实、问答方向和收束。不补新经历或动作；保留未涉及的台词。"
                 "每句8–24字，须是完整的当场对白，不含括号旁白。超长句按compression_target压缩留余量，"
                 "不能返回原句冒充已修好。旧素材计划是派生安排，原文source_raw才是事实依据。"
+                "visual_actions是程序已绑定到对应行的原片画面动作，动作由画面落实，不能再让台词念操作步骤。"
+                "这些行可写该时点对现场人的自然评价、请求或回应；不新增事件、伤势、承诺和前情，原有发言语义仍保留。"
                 '仅输出JSON：{"fixes":[{"no":从1开始的行号,"line":"修改后的台词"}]}。',
                 json.dumps({"errors": errors + feedback, "story": prompt_story, "scene_contract": scene_contract,
-                            "shape_targets": shape_targets,
+                            "shape_targets": shape_targets, "visual_actions": visual_actions,
                             "banned_literals": banned_literals, "mom_lines_max": mom_lines_max}, ensure_ascii=False),
                 temperature=0.55, model=_source_plan_model(), json_mode=False, max_tokens=4096,
             )
@@ -5811,7 +5818,10 @@ def _generate_perbeat_candidate(
     ]
     from app.services.daily_story.story_types.n.validate import source_rhetorical_contract
     n_expression = source_rhetorical_contract(source_plan) if structure_type == "N" else None
+    from app.services.gold_story.gold_chat.source_structure import source_visual_actions_for_plan
+    source_visual = source_visual_actions_for_plan(source_plan, row) if scene_contract.get("source_grounded") is True else None
     fill_contract = {**scene_contract, "gold_source_line_plan": source_plan,
+                     "source_visual_actions": (source_visual or {}).get("items", []),
                      "gold_n_expression_contract": n_expression}
     lines, failures = _perbeat_fill_slots(
         slots,

@@ -15,6 +15,9 @@ def is_source_grounded_dialogue(chat: dict[str, Any]) -> bool:
 def _fingerprint(chat: dict[str, Any], source_hash: str) -> str:
     body = {k: chat.get(k) for k in ("story_type", "dialogue", "source_raw", "source_role_mapping")}
     body["source_record_hash"] = source_hash
+    actions = source_visual_action_evidence(chat)
+    if actions is not None:
+        body["source_visual_actions"] = actions["items"]
     return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 def source_structure_evidence(chat: dict[str, Any]) -> dict[str, Any] | None:
@@ -38,8 +41,17 @@ def source_structure_evidence(chat: dict[str, Any]) -> dict[str, Any] | None:
                 return None
             index, quote = item.get("line"), item.get("quote")
             if (type(index) is not int or not 1 <= index <= len(lines)
-                    or not isinstance(quote, str) or not quote.strip()
-                    or quote not in str(lines[index - 1].get("line") or "")):
+                    or not isinstance(quote, str) or not quote.strip()):
+                return None
+            channel = item.get("channel", "dialogue")
+            if channel == "visual":
+                actions = source_visual_action_evidence(chat)
+                fact = item.get("source_fact")
+                matched = next((action for action in (actions or {}).get("items", [])
+                                if action["line"] == index and action["source_fact"] == fact), None)
+                if type(fact) is not int or matched is None or quote not in matched["text"]:
+                    return None
+            elif channel != "dialogue" or quote not in str(lines[index - 1].get("line") or ""):
                 return None
         if evidence[flag]:
             if flag == "progression_complete" and len({x["line"] for x in quotes}) < 2:
@@ -47,6 +59,33 @@ def source_structure_evidence(chat: dict[str, Any]) -> dict[str, Any] | None:
             if flag == "closing_complete" and not any(x["line"] > max(0, len(lines) - 3) for x in quotes):
                 return None
     return evidence
+
+def _resolve_structure_evidence(result: dict[str, Any], chat: dict[str, Any]) -> dict[str, Any]:
+    """Resolve model-selected exact script positions, without changing its verdict."""
+    from copy import deepcopy
+
+    result = deepcopy(result)
+    rows = chat.get("dialogue") or []
+    actions = (source_visual_action_evidence(chat) or {}).get("items", [])
+    for key in ("progression_evidence", "closing_evidence"):
+        items = result.get(key)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or "quote" in item:
+                continue
+            no = item.get("line")
+            if type(no) is not int or not 1 <= no <= len(rows):
+                continue
+            if item.get("channel", "dialogue") == "dialogue":
+                item["quote"] = str(rows[no - 1].get("line") or "")
+            elif item.get("channel") == "visual" and type(item.get("source_fact")) is int:
+                matched = next((action for action in actions
+                                if action["line"] == no and action["source_fact"] == item["source_fact"]), None)
+                if matched is not None:
+                    item["quote"] = matched["text"]
+    return result
+
 
 def ensure_source_structure_review(chat: dict[str, Any], record: dict[str, Any]) -> dict[str, Any]:
     from app.services.gold_story.collect import llm, source_record
@@ -62,17 +101,26 @@ def ensure_source_structure_review(chat: dict[str, Any], record: dict[str, Any])
         "progression_complete：实际正文已有目标或缘由、冲突/不同回应及其发展，顺序可理解，不是只宣布设定或一直同义重复。"
         "不要求固定四层、不要求某个类型公式或特定词。不同说法、原片不同节奏的真实推进均可。"
         "closing_complete：正文末三句确已落实所选原片的实际收束；不要求额外编赢家、对方语塞、回旋镖或愣住。"
-        "不能用契约中有、正文没说的剧情替正文通过；情绪或行动仅在正文已有可理解表达时认可。"
-        "每个true必须引用实际candidate对白的1起始行号和其中原样连续文字。推进引用至少两条不同句，收束引用末三句。"
+        "不能用契约中有、成稿没落实的剧情替正文通过。candidate.source_visual_actions是程序从已审核原片观察事实提取、绑定具体对白行的画面动作，属于实际成稿画面指令，不是配音。"
+        "这些动作可在对应行通过画面落实，不要求角色朗读操作步骤；仍核对人物、顺序、因果及动作结果。复合事实中的原有发言不能用动作替代。"
+        "每个true必须选择evidence_catalog中的实际成稿证据：对白写line与channel=dialogue；画面动作写line、channel=visual、source_fact。"
+        "不必抄写quote，程序按明确编号取回实际文本；若给quote则必须逐字匹配，不能把画面动作冒充口播。"
+        "推进引用至少两条不同对白行时点，收束引用末三句时点；可以引用该时点已绑定的画面动作。"
         "不确定或缺失就false，不得预设通过。返回JSON：progression_complete布尔、closing_complete布尔、"
         "progression_evidence/closing_evidence数组（line整数、quote原样引文）、reason字符串。"
     )
     feedback = ""
     for attempt in range(2):
-        result = llm._chat_json(system, json.dumps({"source": record["source"],
+        catalog = [{"line": i, "channel": "dialogue", "text": row.get("line")}
+                   for i, row in enumerate(chat.get("dialogue") or [], 1)]
+        catalog.extend({"line": action["line"], "channel": "visual", "source_fact": action["source_fact"], "text": action["text"]}
+                       for action in (source_visual_action_evidence(chat) or {}).get("items", []))
+        result = llm._chat_json(system, json.dumps({"source": record["source"], "evidence_catalog": catalog,
             "candidate": {"story_type": chat.get("story_type"), "dialogue": chat.get("dialogue"),
-                          "source_role_mapping": chat.get("source_role_mapping")}}, ensure_ascii=False) + feedback,
+                          "source_role_mapping": chat.get("source_role_mapping"),
+                          "source_visual_actions": (source_visual_action_evidence(chat) or {}).get("items", [])}}, ensure_ascii=False) + feedback,
             model=llm._fact_text_model(), max_tokens=1600)
+        result = _resolve_structure_evidence(result, chat)
         candidate = {**chat, "gold_source_structure_review": {**result, "version": VERSION,
             "source_record_hash": record["record_hash"], "content_hash": _fingerprint(chat, record["record_hash"])}}
         if source_structure_evidence(candidate) is not None and isinstance(result.get("reason"), str) and result["reason"].strip():
@@ -85,6 +133,7 @@ def ensure_source_structure_review(chat: dict[str, Any], record: dict[str, Any])
 
 def prepare_source_structure_review(chat: dict[str, Any], row: dict[str, Any] | None) -> dict[str, Any]:
     """Run the same bound review before lexical checks; later scoring reuses it."""
+    chat = prepare_source_visual_actions(chat, row)
     payload = (row or {}).get("payload") or {}
     if not isinstance(payload, dict) or not is_source_grounded_dialogue(chat):
         return chat
@@ -93,3 +142,117 @@ def prepare_source_structure_review(chat: dict[str, Any], row: dict[str, Any] | 
     if not isinstance(record, dict) or not isinstance(audit, dict) or audit.get("pass") is not True:
         return chat
     return ensure_source_structure_review(chat, record)
+
+
+VISUAL_VERSION = "source_visual_actions_v1"
+
+
+def source_visual_actions_for_plan(plan: list[dict[str, Any]], row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Extract exact observed facts and event anchors, never invent or infer an action."""
+    from app.services.gold_story.collect import source_record, source_roles
+
+    payload = (row or {}).get("payload") or {}
+    record = payload.get("source_fact_record")
+    contract = payload.get("scene_contract") or {}
+    if (not isinstance(record, dict) or not isinstance(contract, dict)
+            or (payload.get("audit") or {}).get("pass") is not True
+            or record.get("version") != source_record.VERSION):
+        return None
+    if record.get("record_hash") != source_record._content_hash(record):
+        return None
+    existing_ledger = contract.get("source_role_ledger")
+    if (not isinstance(existing_ledger, dict) or existing_ledger.get("source_actor_registry") is not True
+            or existing_ledger.get("source_hash") != record["record_hash"]):
+        return None
+    facts = record.get("source", {}).get("facts")
+    cast = contract.get("source_role_cast")
+    if not isinstance(facts, list) or not isinstance(cast, dict) or not cast or not plan:
+        return None
+    ledger = source_record.compile_ledger(record)
+    cast = source_roles.validate_cast(cast, ledger)
+    items = []
+    chain = contract.get("beat_chain") or []
+    for fact_id, fact in enumerate(facts, 1):
+        if fact.get("kind") != "observed":
+            continue
+        beats = {index for index, beat in enumerate(chain, 1)
+                 if isinstance(beat, dict) and fact_id in (beat.get("source_refs") or [])}
+        anchors = [slot["line"] for slot in plan
+                   if slot.get("beat") in beats and type(slot.get("line")) is int and slot["line"] > 0]
+        owners = fact.get("performer_ids", fact.get("actor_ids"))
+        if not anchors or not isinstance(owners, list) or not owners or any(owner not in cast for owner in owners):
+            continue
+        items.append({"line": min(anchors), "source_fact": fact_id, "text": fact["text"],
+                      "source_actor_ids": list(owners), "actors": [cast[owner] for owner in owners]})
+    if not items:
+        return None
+    return {"version": VISUAL_VERSION, "source_record_hash": record["record_hash"],
+            "items": sorted(items, key=lambda item: (item["line"], item["source_fact"]))}
+
+
+def _visual_action_binding(chat: dict[str, Any], evidence: dict[str, Any]) -> str:
+    data = {key: chat.get(key) for key in ("dialogue", "source_raw", "source_role_mapping", "gold_source_line_plan")}
+    data["visual"] = {key: evidence.get(key) for key in ("version", "source_record_hash", "items")}
+    return hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def source_visual_action_evidence(chat: dict[str, Any]) -> dict[str, Any] | None:
+    evidence = chat.get("gold_source_visual_actions")
+    if not isinstance(evidence, dict) or not is_source_grounded_dialogue(chat):
+        return None
+    items = evidence.get("items")
+    if (evidence.get("version") != VISUAL_VERSION or not isinstance(items, list) or not items
+            or not isinstance(evidence.get("source_record_hash"), str) or len(evidence["source_record_hash"]) != 64
+            or evidence.get("binding") != _visual_action_binding(chat, evidence)):
+        return None
+    rows = chat.get("dialogue") or []
+    for item in items:
+        if (not isinstance(item, dict) or type(item.get("line")) is not int or not 1 <= item["line"] <= len(rows)
+                or type(item.get("source_fact")) is not int or item["source_fact"] <= 0
+                or not isinstance(item.get("text"), str) or not item["text"].strip()
+                or not isinstance(item.get("actors"), list) or not item["actors"]
+                or any(actor not in {"昭昭", "灿灿", "妈妈", "爸爸"} for actor in item["actors"])):
+            return None
+    return evidence
+
+
+def prepare_source_visual_actions(chat: dict[str, Any], row: dict[str, Any] | None) -> dict[str, Any]:
+    out = {key: value for key, value in chat.items() if key != "gold_source_visual_actions"}
+    if not is_source_grounded_dialogue(out):
+        return out
+    evidence = source_visual_actions_for_plan(out["gold_source_line_plan"], row)
+    if evidence is not None:
+        evidence["binding"] = _visual_action_binding(out, evidence)
+        out["gold_source_visual_actions"] = evidence
+    return out
+
+
+def source_visual_actions_for_segments(chat: dict[str, Any], segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Map original line positions to storyboard segments, including repeated utterances."""
+    import re
+
+    evidence = source_visual_action_evidence(chat)
+    if evidence is None:
+        if chat.get("gold_source_visual_actions"):
+            raise ValueError("来源动作证据已失效，请重新审核对话稿")
+        return []
+    def normalized(text: str) -> str:
+        return re.sub(r"\W+", "", text)
+    lines = [normalized(str(row.get("line") or "")) for row in chat["dialogue"]]
+    parts = [normalized(str(segment.get("text") or "")) for segment in segments]
+    if "".join(lines) != "".join(parts):
+        raise ValueError("来源动作无法绑定分镜：分镜对白与已审核正文不一致")
+    starts = []; offset = 0
+    for part in parts:
+        starts.append((offset, offset + len(part))); offset += len(part)
+    line_starts = []; offset = 0
+    for line in lines:
+        line_starts.append(offset); offset += len(line)
+    result = []
+    for item in evidence["items"]:
+        anchor = line_starts[item["line"] - 1]
+        index = next((i for i, (start, end) in enumerate(starts) if start <= anchor < end), None)
+        if index is None:
+            raise ValueError("来源动作对应对白为空，无法绑定分镜")
+        result.append({**item, "segment_index": segments[index]["segment_index"]})
+    return result

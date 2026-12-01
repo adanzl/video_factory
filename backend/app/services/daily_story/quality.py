@@ -246,6 +246,8 @@ def story_review_content_hash(
         payload["source_adaptation"] = _stable_review_value(story["source_adaptation"])
     if story.get("gold_source_structure_review"):
         payload["source_structure_review"] = _stable_review_value(story["gold_source_structure_review"])
+    if story.get("gold_source_visual_actions"):
+        payload["source_visual_actions"] = _stable_review_value(story["gold_source_visual_actions"])
     raw = json.dumps(
         payload,
         ensure_ascii=False,

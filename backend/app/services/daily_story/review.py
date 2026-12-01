@@ -2321,6 +2321,20 @@ def build_review_prompts(
             + "\n【原始素材原文，source_quote只能逐字取自这里】\n" + str(story.get("source_raw") or "")
             + "\n角色映射只用于理解，source_quote不得改称谓、同义替换或补字；不是引用当前成稿。\n"
         )
+    from app.services.gold_story.gold_chat.source_structure import source_visual_action_evidence
+    visual_actions = source_visual_action_evidence(story)
+    if visual_actions is not None:
+        source_block += (
+            "\n【成稿已绑定原片画面动作，不是配音】"
+            + json.dumps(visual_actions["items"], ensure_ascii=False)
+            + "。动作来自审核通过的规范原片观察事实，line表示对应对白发生时的画面，演员已固定。"
+            "逐行source_audit可据对应画面动作核验该动作已落实，不要求角色朗读蹲下、抹胶、追跑或拥抱等操作步骤。"
+            "对应台词仍须自然交际、符合当时上下文，不能机械念动作或新增问答；"
+            "当场请求、邀请、征求同意或提出帮助可以自然提及动作，例如‘对不起，抱一下吧’是交际行为，不能只因提到拥抱就判旁白；"
+            "‘我走到你跟前，然后抱住你’这种自述操作过程仍是旁白。否认之后在原片调解语境中道歉、改口，并非客观事实自相矛盾。"
+            "原片发言及复合事实中的发言仍须保留，不能用画面动作替代。"
+            "必须核对全部原片事实、行动者、顺序和结果；未列出的动作不能凭计划意图声称已实现。"
+        )
     repeat_pairs = _source_repeat_pairs(story)
     if repeat_pairs:
         source_block += (

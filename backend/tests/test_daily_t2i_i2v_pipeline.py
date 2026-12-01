@@ -2120,7 +2120,8 @@ def test_parent_suffixed_layout_preserved(parent):
 
 
 @pytest.mark.parametrize("grounded", [True,False])
-def test_source_actions_reach_visual_generation_without_becoming_tts(app_ctx,monkeypatch,grounded):
+@pytest.mark.parametrize("bound_visual", [True,False])
+def test_source_actions_reach_visual_generation_without_becoming_tts(app_ctx,monkeypatch,grounded,bound_visual):
     from types import SimpleNamespace
     from app.repositories import repo_daily_story,repo_job
     from app.services.script import image_prompt
@@ -2128,6 +2129,12 @@ def test_source_actions_reach_visual_generation_without_becoming_tts(app_ctx,mon
     line="姐姐你别追着我跑啦。";source="昭昭给姐姐鞋底抹胶，姐姐发现后追着昭昭跑。"
     content={"scene_title":"鞋底胶水","setting":"客厅","gold_source_grounded":grounded,"source_raw":source,
              "source_role_mapping":"昭昭抹胶，灿灿追赶","dialogue":[{"speaker":"昭昭","line":line}],"quality":{}}
+    if grounded and bound_visual:
+        from app.services.gold_story.gold_chat.source_structure import VISUAL_VERSION,_visual_action_binding
+        content["gold_source_line_plan"]=[{"line":1,"beat":1,"speaker":"昭昭","role":"content","source_seed_ids":[1]}]
+        proof={"version":VISUAL_VERSION,"source_record_hash":"a"*64,
+               "items":[{"line":1,"source_fact":1,"text":source,"actors":["昭昭","灿灿"],"source_actor_ids":["S1","S2"]}]}
+        proof["binding"]=_visual_action_binding(content,proof);content["gold_source_visual_actions"]=proof
     did=repo_daily_story.insert_story(theme="鞋底胶水",story=content,status="active")
     job=repo_job.create_job("鞋底胶水",info={"daily_story_id":did});seen=[]
     monkeypatch.setattr(llm_mgr,"generate_daily_script",lambda *a,**k:{"scenes":[{"dialogue":[{"speaker":"昭昭","text":line}]}]})
@@ -2141,3 +2148,9 @@ def test_source_actions_reach_visual_generation_without_becoming_tts(app_ctx,mon
     assert final["narration"]==line and seen[0]["narration"]==line
     assert (seen[0].get("source_raw")==source) is grounded
     assert (final.get("source_raw")==source) is grounded
+    if grounded and bound_visual:
+        assert final['source_visual_actions'][0]['segment_index']==1
+        assert seen[0]['source_visual_actions'][0]['text']==source
+        assert source not in final['narration'] and source not in final['segments'][0]['text']
+    else:
+        assert 'source_visual_actions' not in final

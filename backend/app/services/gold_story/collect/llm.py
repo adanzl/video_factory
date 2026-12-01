@@ -1644,6 +1644,8 @@ _FACT_MATERIAL_SEED_SYSTEM = (
     "素材模式material_plan=true时原有单孩可保留单孩；正式模式material_plan不为true时，将已有儿童对白功能自然分给昭昭、灿灿。"
     "原孩子只有一个素材单元时，可把其中已有的独立分句按原序拆给两孩，source_refs仍指向同一原始事实；不能新造问题或答案。"
     "家长原有发言仍归家长；动作直接标material_kind=action，不强写口播。"
+    "speech单元的intent只保留原有发言语义，不夹带说完转身跑、走过去、实际拥抱等伴随动作。"
+    "伴随画面动作另列material_kind=action单元，仍引用原事实source_refs，不新增发言或事件。"
     "条件、接受/拒绝、数字、物权和实际收束须完整，不为句数/拍数/交替说话补剧情。"
     "speaker_map_note只描述实际source_role_cast，不能一边绑定某演员一边否认该绑定。"
     "只返回JSON：dialogue_seed数组（speaker、intent、addressee、material_kind=speech|action、source_refs整数列表），"
