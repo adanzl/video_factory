@@ -581,42 +581,11 @@ def _fix_chat_with_llm(
 ) -> dict[str, Any]:
     if story.get("gold_source_line_plan"):
         original = story.get("dialogue") or []
-        prompt_story = {k: v for k, v in story.items() if k not in {
-            "quality", "gold_source_visual_actions", "gold_source_structure_review",
-            "gold_f_source_structure", "gold_g_source_structure",
-        }}
         from app.services.gold_story.gold_chat.source_structure import source_visual_action_evidence
         visual_actions = (source_visual_action_evidence(story) or {}).get("items", [])
-        shape_targets = [{"no": i, "current_chars": len(str(row.get("line") or "")),
-                          "compression_target": 22}
-                         for i, row in enumerate(original, 1) if len(str(row.get("line") or "")) > 24]
-        from app.services.gold_story.gold_chat.prompts import _source_growth_targets, _source_compression_targets
         plan_rows = story.get("gold_source_line_plan") or []
         if len(plan_rows) != len(original):
             raise ValueError("来源计划与正文行数不一致，须重建来源计划后再修稿")
-        growth = _source_growth_targets(
-            [{**slot, "is_filler": slot.get("role") == "reaction"} for slot in plan_rows],
-            {i: str(row.get("line") or "") for i, row in enumerate(original, 1)},
-            [(0, "全文", errors)],
-        )
-        shape_targets.extend({"no": no, "current_chars": len(str(original[no - 1].get("line") or "")),
-                              "suggested_chars": size} for no, size in growth.items())
-        compression = _source_compression_targets(plan_rows,
-            {i: str(row.get("line") or "") for i, row in enumerate(original, 1)}, [(0, "全文", errors)])
-        for no, size in compression.items():
-            target = next((item for item in shape_targets if item["no"] == no), None)
-            if target is None:
-                shape_targets.append({"no": no, "current_chars": len(str(original[no - 1].get("line") or "")),
-                                      "compression_target": size})
-            else:
-                target["compression_target"] = min(int(target.get("compression_target") or size), size)
-        targets = {int(no) for group in re.findall(r"第\[?([0-9,，、 ]+)\]?句", errors) for no in re.findall(r"\d+", group)}
-        targets.update(item["no"] for item in shape_targets)
-        edit_tasks = [{"no": no, "role": plan_rows[no - 1].get("role"),
-                       "heard_dialogue": [{"no": i, **original[i - 1]} for i in range(max(1, no - 3), no)],
-                       "available_visual_actions": [action for action in visual_actions
-                           if action["line"] < no or (action["line"] == no and action.get("timing", "during") != "after")]}
-                      for no in sorted(targets) if 1 <= no <= len(original)]
         minimums = [int(n) for n in re.findall(r"正文总字数须≥(\d+)", errors)]
         maximums = [int(n) for n in re.findall(r"正文总字数须≤(\d+)", errors)]
         from app.services.gold_story.gold_chat.validate import gold_chat_effective_min_chars
@@ -626,12 +595,51 @@ def _fix_chat_with_llm(
             # limits even when the latest error mentions only semantics.
             minimums.append(gold_chat_effective_min_chars(original))
             maximums.append(DAILY_STORY_BODY_CHARS_MAX)
-        character_budget = {"current_chars": sum(len(str(row.get("line") or "").strip()) for row in original),
-                            "min_chars": max(minimums) if minimums else None,
-                            "max_chars": min(maximums) if maximums else None}
         previous_rejected_fixes: list[Any] = []
         feedback = ""
+        working = copy.deepcopy(story)
+        def repair_error(message: str) -> ValueError:
+            error = ValueError(message)
+            setattr(error, "partial_candidate", copy.deepcopy(working))
+            return error
+
         for revision_attempt in range(2):
+            current = working.get("dialogue") or []
+            plan_rows = working.get("gold_source_line_plan") or []
+            prompt_story = {k: v for k, v in working.items() if k not in {
+                "quality", "gold_source_visual_actions", "gold_source_structure_review",
+                "gold_f_source_structure", "gold_g_source_structure",
+            }}
+            shape_targets = [{"no": i, "current_chars": len(str(row.get("line") or "")),
+                              "compression_target": 22}
+                             for i, row in enumerate(current, 1) if len(str(row.get("line") or "")) > 24]
+            from app.services.gold_story.gold_chat.prompts import _source_growth_targets, _source_compression_targets
+            growth = _source_growth_targets(
+                [{**slot, "is_filler": slot.get("role") == "reaction"} for slot in plan_rows],
+                {i: str(row.get("line") or "") for i, row in enumerate(current, 1)},
+                [(0, "全文", errors + feedback)],
+            )
+            shape_targets.extend({"no": no, "current_chars": len(str(current[no - 1].get("line") or "")),
+                                  "suggested_chars": size} for no, size in growth.items())
+            compression = _source_compression_targets(plan_rows,
+                {i: str(row.get("line") or "") for i, row in enumerate(current, 1)}, [(0, "全文", errors + feedback)])
+            for no, size in compression.items():
+                target = next((item for item in shape_targets if item["no"] == no), None)
+                if target is None:
+                    shape_targets.append({"no": no, "current_chars": len(str(current[no - 1].get("line") or "")),
+                                          "compression_target": size})
+                else:
+                    target["compression_target"] = min(int(target.get("compression_target") or size), size)
+            targets = {int(no) for group in re.findall(r"第\[?([0-9,，、 ]+)\]?句", errors) for no in re.findall(r"\d+", group)}
+            targets.update(item["no"] for item in shape_targets)
+            edit_tasks = [{"no": no, "role": plan_rows[no - 1].get("role"),
+                           "heard_dialogue": [{"no": i, **current[i - 1]} for i in range(max(1, no - 3), no)],
+                           "available_visual_actions": [action for action in visual_actions
+                               if action["line"] < no or (action["line"] == no and action.get("timing", "during") != "after")]}
+                          for no in sorted(targets) if 1 <= no <= len(current)]
+            character_budget = {"current_chars": sum(len(str(row.get("line") or "").strip()) for row in current),
+                                "min_chars": max(minimums) if minimums else None,
+                                "max_chars": min(maximums) if maximums else None}
             draft = _chat_json(
                 "你是来源对话稿的定点修稿编辑。只改错误涉及的台词；不增删、移动行或更换说话人，"
                 "不改变来源事实、问答方向和收束。不补新经历或动作；保留未涉及的台词。"
@@ -651,17 +659,17 @@ def _fix_chat_with_llm(
             )
             fixes = draft.get("fixes")
             if not isinstance(fixes, list) or not fixes:
-                raise ValueError("来源分句修稿须返回非空 fixes")
-            result = copy.deepcopy(story)
+                raise repair_error("来源分句修稿须返回非空 fixes")
+            result = copy.deepcopy(working)
             seen: set[int] = set()
             invalid: list[str] = []
             for fix in fixes:
                 if not isinstance(fix, dict) or set(fix) != {"no", "line"}:
-                    raise ValueError("来源分句修稿只允许 no/line 字段")
+                    raise repair_error("来源分句修稿只允许 no/line 字段")
                 no, line = fix["no"], fix["line"]
                 if (type(no) is not int or not 1 <= no <= len(original) or no in seen
                         or not isinstance(line, str) or not line.strip()):
-                    raise ValueError("来源分句修稿行号无效、重复或台词为空")
+                    raise repair_error("来源分句修稿行号无效、重复或台词为空")
                 seen.add(no)
                 if not 8 <= len(line.strip()) <= 24:
                     invalid.append(f"第{no}句仍为{len(line.strip())}字，须8至24字")
@@ -669,8 +677,12 @@ def _fix_chat_with_llm(
                 for slot in result["gold_source_line_plan"]:
                     if slot.get("line") == no and slot.get("role") == "reaction":
                         slot["intent"] = line.strip()
-            if result["dialogue"] == original:
+            if result["dialogue"] == current:
                 invalid.append("未改变任何正文，须真正改正已指出的问题")
+            if len(result["dialogue"]) >= CHAT_LINE_COUNT_MIN:
+                for no, item in enumerate(result["dialogue"], 1):
+                    if no not in seen and not 8 <= len(str(item.get("line") or "").strip()) <= 24:
+                        invalid.append(f"第{no}句仍为{len(str(item.get('line') or '').strip())}字，须8至24字")
             total = sum(len(str(row.get("line") or "").strip()) for row in result["dialogue"])
             if minimums and total < max(minimums):
                 invalid.append(f"正文总字数须≥{max(minimums)}，当前{total}，仍差{max(minimums) - total}字")
@@ -678,9 +690,13 @@ def _fix_chat_with_llm(
                 invalid.append(f"正文总字数须≤{min(maximums)}，当前{total}，仍超{total - min(maximums)}字")
             if not invalid:
                 return result
+            working = result
             previous_rejected_fixes = copy.deepcopy(fixes)
-            feedback = "\n上次修稿未生效：" + "；".join(invalid)
-        raise ValueError("来源分句修稿未生效：" + "；".join(invalid))
+            feedback = ("\n上次修改已应用到当前工作稿，但全稿尚未达标；保留已改正的内容，只继续修剩余问题，"
+                        "不要恢复旧稿或重复应用上次补丁：" + "；".join(invalid))
+        # Diagnostic only: callers must bind this draft to their original row
+        # contract before persisting it as a recoverable candidate.
+        raise repair_error("来源分句修稿未生效：" + "；".join(invalid))
     user = _FIX_USER.format(
         errors=errors,
         cast_block=format_cast_block(scene_contract),
@@ -1831,6 +1847,7 @@ def _validate_line_plan(
     target_lines: int,
     validate_intents: bool = True,
     visual_units: list[dict[str, Any]] | None = None,
+    beat_clusters: dict[int, list[int]] | None = None,
 ) -> list[str]:
     """计划的结构校验：句数/说话人/额度/拍序/覆盖/intent，全部确定性。"""
     from app.services.gold_story.scene import resolve_parent_lines_budget
@@ -1839,6 +1856,10 @@ def _validate_line_plan(
     if not plan:
         return ["计划为空"]
     errors: list[str] = []
+    beat_clusters = beat_clusters or {}
+    cluster_errors = _validate_shared_beat_groups(beats, beat_clusters)
+    if cluster_errors:
+        return cluster_errors
     if len(plan) != target_lines:
         errors.append(f"句数 {len(plan)} ≠ {target_lines}")
     allowed = set(_line_plan_speakers(beats))
@@ -1902,12 +1923,12 @@ def _validate_line_plan(
     for unit in visual_units or []:
         visual_owners.setdefault(unit["beat"], set()).add(unit["speaker"])
     voiced_beats = [no for no in range(1, len(beats) + 1)
-                    if no not in visual_owners or any(row["beat"] == no for row in plan)]
+                    if no not in visual_owners or any(no in beat_clusters.get(row["beat"], [row["beat"]]) for row in plan)]
     if not voiced_beats:
         return errors + ["来源没有实际配音拍"]
-    if plan[0]["beat"] != voiced_beats[0]:
+    if min(beat_clusters.get(plan[0]["beat"], [plan[0]["beat"]])) != voiced_beats[0]:
         errors.append("第1句不在第1个配音拍")
-    if plan[-1]["beat"] != voiced_beats[-1]:
+    if max(beat_clusters.get(plan[-1]["beat"], [plan[-1]["beat"]])) != voiced_beats[-1]:
         errors.append("最后一句不在最后一个配音拍")
     last_speaker = str(beats[voiced_beats[-1] - 1].get("speaker") or "").strip()
     if (last_speaker and last_speaker not in visual_owners.get(voiced_beats[-1], set())
@@ -1915,7 +1936,9 @@ def _validate_line_plan(
         errors.append(f"最后一句不是收束拍说话人「{last_speaker}」")
     rows_by_beat: dict[int, list[int]] = {}
     for idx, row in enumerate(plan, 1):
-        rows_by_beat.setdefault(int(row["beat"] or 0), []).append(idx)
+        anchor = int(row["beat"] or 0)
+        for covered in beat_clusters.get(anchor, [anchor]):
+            rows_by_beat.setdefault(covered, []).append(idx)
     for no, beat in enumerate(beats, 1):
         rows = rows_by_beat.get(no) or []
         if not rows:
@@ -2238,6 +2261,7 @@ def _validate_source_line_plan(
     seed: list[dict[str, Any]],
     validate_intents: bool = True,
     visual_units: list[dict[str, Any]] | None = None,
+    beat_clusters: dict[int, list[int]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     """校验模型声明的素材单元和句槽映射；内容是否忠实仍交全文终验。"""
     from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN, chat_line_cap, is_n_filler_intent
@@ -2246,6 +2270,10 @@ def _validate_source_line_plan(
     if not isinstance(raw, list) or not raw:
         return [], ["缺少 lines"]
     beats = [b for b in beat_chain if isinstance(b, dict)]
+    beat_clusters = beat_clusters or {}
+    cluster_errors = _validate_shared_beat_groups(beats, beat_clusters)
+    if cluster_errors:
+        return [], cluster_errors
     visual_units = visual_units or []
     visual_ids: list[int] = []
     for unit in visual_units:
@@ -2297,6 +2325,7 @@ def _validate_source_line_plan(
             "source_plan": True, "from_beat": role == "content",
             "addressee": str(seed[refs[0] - 1].get("addressee") or "") if role == "content" else "",
             "source_speech_act": str(seed[refs[0] - 1].get("speech_act") or "") if role == "content" else "",
+            **({"covered_beats": list(beat_clusters[bid])} if bid in beat_clusters else {}),
         })
     if sorted(used + visual_ids) != [i for i, row in enumerate(seed, 1) if row.get("source_origin") != "synthetic"]:
         errors.append("每个 seed 必须且只能分配给一个内容句或已验证画面，不能丢失或复述素材")
@@ -2305,7 +2334,7 @@ def _validate_source_line_plan(
         errors.append("素材先后顺序须与 seed 一致")
     for bid, beat in enumerate(beats, 1):
         expected = declared.get(str(bid))
-        actual = [ref for r in plan if r["beat"] == bid for ref in r["source_seed_ids"]]
+        actual = [ref for r in plan if bid in beat_clusters.get(r["beat"], [r["beat"]]) for ref in r["source_seed_ids"]]
         if not isinstance(expected, list) or expected != actual:
             errors.append(f"第{bid}拍 beat_sources 与内容句引用不一致")
         synthetic = _source_beat_is_synthetic(beat, seed)
@@ -2313,7 +2342,7 @@ def _validate_source_line_plan(
             errors.append(f"第{bid}拍是合成反应拍，不能承载真实素材内容")
         # 旧流水线插入的态度模板不是源素材事件，不要求它凭空拥有一个 seed。
         if not synthetic and not any(
-            r["beat"] == bid and r["speaker"] == beat.get("speaker")
+            bid in beat_clusters.get(r["beat"], [r["beat"]]) and r["speaker"] == beat.get("speaker")
             for r in [*[item for item in plan if item["role"] == "content"], *visual_units]
         ):
             errors.append(f"第{bid}拍缺少拍主的内容句")
@@ -2322,8 +2351,63 @@ def _validate_source_line_plan(
         errors.append(f"句数须{CHAT_LINE_COUNT_MIN}–{cap}，当前{len(plan)}")
     errors.extend(_validate_line_plan(plan, scene_contract=scene_contract,
                                       beat_chain=beats, target_lines=len(plan),
-                                      validate_intents=validate_intents, visual_units=visual_units))
+                                      validate_intents=validate_intents, visual_units=visual_units,
+                                      beat_clusters=beat_clusters))
     return plan, errors
+
+
+def _shared_source_speech_groups(
+    beats: list[Any], *, enabled: bool = False,
+) -> tuple[list[dict[str, Any]], dict[int, list[int]]]:
+    """Planning-only view; adjacent same-owner speech from one fact may share a unit."""
+    groups: list[dict[str, Any]] = []
+    original_ids: dict[int, list[int]] = {}
+    for no, beat in enumerate(beats, 1):
+        if not isinstance(beat, dict):
+            from app.services.gold_story.gold_chat.repair import GoldChatContractError
+            raise GoldChatContractError("perbeat: 来源拍必须是对象，不能丢弃元数据后重排编号")
+        refs = beat.get("source_refs")
+        previous = groups[-1] if groups else None
+        previous_refs = previous.get("source_refs") if previous else None
+        shared = bool(enabled and isinstance(beat, dict) and previous
+            and beat.get("material_kind") == previous.get("material_kind") == "speech"
+            and beat.get("speaker") == previous.get("speaker")
+            and str(beat.get("addressee") or "") == str(previous.get("addressee") or "")
+            and isinstance(refs, list) and refs and all(type(ref) is int and ref > 0 for ref in refs)
+            and isinstance(previous_refs, list) and previous_refs
+            and all(type(ref) is int and ref > 0 for ref in previous_refs)
+            and set(refs) == set(previous_refs)
+            and not beat.get("witness_only") and not previous.get("witness_only")
+            and not beat.get("required_semantic_points") and not previous.get("required_semantic_points"))
+        if shared and previous is not None:
+            previous["intent"] = str(previous.get("intent") or "") + "；" + str(beat.get("intent") or "")
+            original_ids[len(groups)].append(no)
+        else:
+            groups.append(copy.deepcopy(beat))
+            original_ids[len(groups)] = [no]
+    return groups, original_ids
+
+
+def _validate_shared_beat_groups(beats: list[dict[str, Any]], clusters: dict[int, list[int]]) -> list[str]:
+    used: set[int] = set()
+    for anchor, ids in clusters.items():
+        if (type(anchor) is not int or not isinstance(ids, list) or len(ids) < 2
+                or any(type(no) is not int or not 1 <= no <= len(beats) for no in ids)
+                or ids != list(range(ids[0], ids[-1]+1)) or anchor != ids[0] or used.intersection(ids)):
+            return ["共享素材的拍号须连续、无重复且保留原编号"]
+        group = [beats[no - 1] for no in ids]
+        first = group[0]
+        refs = first.get("source_refs")
+        if (not isinstance(refs, list) or not refs or any(type(ref) is not int or ref <= 0 for ref in refs)
+                or any(beat.get("material_kind") != "speech" or beat.get("speaker") != first.get("speaker")
+                       or str(beat.get("addressee") or "") != str(first.get("addressee") or "")
+                       or not isinstance(beat.get("source_refs"), list)
+                       or any(type(ref) is not int or ref <= 0 for ref in beat["source_refs"])
+                       or set(beat["source_refs"]) != set(refs)
+                       or beat.get("witness_only") or beat.get("required_semantic_points") for beat in group)):
+            return ["共享拍仅允许同一说话人、同一来源事实的连续真实发言，不得跨动作或改变人物"]
+        used.update(ids)
+    return []
 
 
 def _build_source_line_plan(
@@ -2331,6 +2415,7 @@ def _build_source_line_plan(
     seed: list[dict[str, Any]], story_raw: str, temperature: float,
     retry_feedback: str = "",
     visual_seed_ids: set[int] | None = None,
+    allow_shared_source_beats: bool = False,
 ) -> list[dict[str, Any]]:
     """多素材单元不能被压成每拍一句；先声明完整映射，再按固定计划填词。"""
     from app.services.gold_story.gold_chat.prompts import (
@@ -2339,7 +2424,21 @@ def _build_source_line_plan(
     )
     from app.services.gold_story.gold_chat.repair import GoldChatContractError, GoldChatSourceMappingError
 
+    grouped_beats, original_ids = _shared_source_speech_groups(beat_chain, enabled=allow_shared_source_beats)
+    clusters = {ids[0]: ids for ids in original_ids.values() if len(ids) > 1}
+    original_to_group = {no: group for group, ids in original_ids.items() for no in ids}
+
     def skeleton_for(source_beats: list[int] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if clusters:
+            mapped = [original_to_group[no] for no in source_beats] if source_beats is not None else None
+            voice, visual = _source_material_skeleton(scene_contract, grouped_beats, seed,
+                source_beats=mapped, visual_seed_ids=visual_seed_ids)
+            for item in [*voice, *visual]:
+                ids = original_ids[item["beat"]]
+                item["beat"] = ids[0]
+                if len(ids) > 1:
+                    item["covered_beats"] = list(ids)
+            return voice, visual
         if visual_seed_ids:
             return _source_material_skeleton(scene_contract, beat_chain, seed, source_beats=source_beats,
                                              visual_seed_ids=visual_seed_ids)
@@ -2384,12 +2483,12 @@ def _build_source_line_plan(
                                 "上一版：" + json.dumps(assignments, ensure_ascii=False))
         skeleton, visual_units = skeleton_for(source_beats)
         logger.info("[GOLD_CHAT] source beat mapping explicit units=%s", len(seed))
-    declared = {str(b): [s for row in skeleton if row["beat"] == b for s in row["source_seed_ids"]]
+    declared = {str(b): [s for row in skeleton if b in clusters.get(row["beat"], [row["beat"]]) for s in row["source_seed_ids"]]
                 for b in range(1, len(beat_chain) + 1)}
     # 覆盖、角色、顺序和额度不合格时，改写接话意图也无法修复，直接重建契约。
     _, structural_errors = _validate_source_line_plan(
         {"lines": skeleton, "beat_sources": declared}, scene_contract=scene_contract,
-        beat_chain=beat_chain, seed=seed, validate_intents=False, visual_units=visual_units,
+        beat_chain=beat_chain, seed=seed, validate_intents=False, visual_units=visual_units, beat_clusters=clusters,
     )
     if structural_errors:
         raise GoldChatContractError("perbeat: 素材分句结构不合格：" + "；".join(structural_errors[:8]))
@@ -2412,7 +2511,7 @@ def _build_source_line_plan(
         rows = _merge_line_plan_intents(skeleton, data)
         plan, errors = _validate_source_line_plan(
             {"lines": rows, "beat_sources": declared},
-            scene_contract=scene_contract, beat_chain=beat_chain, seed=seed, visual_units=visual_units,
+            scene_contract=scene_contract, beat_chain=beat_chain, seed=seed, visual_units=visual_units, beat_clusters=clusters,
         )
         if not errors:
             logger.info("[GOLD_CHAT] source line_plan ok attempt=%s lines=%s units=%s",
@@ -2434,6 +2533,7 @@ def _build_line_plan(
     seed: list[Any] | None = None,
     retry_feedback: str = "",
     visual_seed_ids: set[int] | None = None,
+    allow_shared_source_beats: bool = False,
 ) -> list[dict[str, Any]]:
     """确定性骨架 + 一次 intent 规划：结构不过关只重写 intent，不动骨架。"""
     from app.services.gold_story.gold_chat.prompts import (
@@ -2457,6 +2557,7 @@ def _build_line_plan(
             scene_contract=scene_contract, beat_chain=beats, seed=source_units,
             story_raw=story_raw, temperature=temperature,
             retry_feedback=retry_feedback, visual_seed_ids=visual_seed_ids,
+            allow_shared_source_beats=allow_shared_source_beats,
         )
     capacity_errors = _line_plan_capacity(
         scene_contract, beats, target_lines=target_lines
@@ -5843,6 +5944,9 @@ def _generate_perbeat_candidate(
 
     # 拍比 12 还多时按拍数排（每拍至少一句）；超过句数上限说明契约拍拆太碎。
     beats = [b for b in beat_chain or [] if isinstance(b, dict)]
+    from app.services.gold_story.gold_chat.source_structure import verified_source_role_mapping
+    allow_shared_source_beats = (scene_contract.get("source_grounded") is True
+                                 and verified_source_role_mapping(row) is not None)
     visual_seed_ids: set[int] = set()
     payload_seed = ((row or {}).get("payload") or {}).get("dialogue_seed")
     if (scene_contract.get("source_grounded") is True and isinstance(seed, list)
@@ -5908,7 +6012,7 @@ def _generate_perbeat_candidate(
                 no_material_speakers=no_material_speakers,
                 seed=seed,
                 retry_feedback=format_retry_missing_events_block(row or {}),
-                visual_seed_ids=visual_seed_ids,
+                visual_seed_ids=visual_seed_ids, allow_shared_source_beats=allow_shared_source_beats,
             )
         except ValueError as exc:
             # 骨架排不出 / intent 两轮不合格：退回旧槽，但要让日志能看见。
@@ -5950,7 +6054,8 @@ def _generate_perbeat_candidate(
          "intent": r["intent"], "source_seed_ids": r["source_seed_ids"],
          "addressee": slots[i - 1].get("addressee") or "",
          "witness_only": bool(slots[i - 1].get("witness_only")),
-         "speech_act": r.get("source_speech_act") or ""}
+         "speech_act": r.get("source_speech_act") or "",
+         **({"covered_beats": list(r["covered_beats"])} if r.get("covered_beats") else {})}
         for i, r in enumerate(plan, 1) if r.get("source_plan")
     ]
     from app.services.daily_story.story_types.n.validate import source_rhetorical_contract

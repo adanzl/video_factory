@@ -739,3 +739,108 @@ def test_parent_request_for_information_is_not_lecturing(line):
 def test_parent_request_exception_does_not_hide_other_instruction_markers(line):
     from app.services.gold_story.scene import parent_line_looks_preachy
     assert parent_line_looks_preachy(line) is True
+
+
+
+def shared_source_speech_fixture():
+    speakers=["昭昭","昭昭"]+["灿灿" if i%2==0 else "昭昭" for i in range(11)]
+    beats=[{"speaker":sp,"intent":f"第{i}个原有发言含义","material_kind":"speech","source_refs":[max(1,i-1)],"addressee":""}
+           for i,sp in enumerate(speakers,1)]
+    seed=[{"speaker":beats[0]["speaker"],"intent":"先念九十一分，随即改成十六分","material_kind":"speech","source_refs":[1],"source_origin":"source"}]
+    seed += [{**beat,"source_origin":"source"} for beat in beats[2:]]
+    sc={"characters":["昭昭","灿灿"],"story_type":"N","mom_lines_max":0,"parent_lines_max":0,"source_grounded":True}
+    return sc,beats,seed
+
+
+def test_one_source_unit_can_fulfil_adjacent_same_owner_same_fact_speech_without_reindexing(monkeypatch):
+    from app.services.gold_story.gold_chat import expand
+    sc,beats,seed=shared_source_speech_fixture();before=copy.deepcopy((sc,beats,seed));calls=[]
+    def respond(system,user,**kwargs):
+        calls.append(user)
+        return {"lines":[]}
+    monkeypatch.setattr(expand,"_chat_json",respond)
+    plan=expand._build_source_line_plan(scene_contract=sc,beat_chain=beats,seed=seed,story_raw="原文先误读，随即纠正，后续原有问答均保留。",temperature=0,allow_shared_source_beats=True)
+    assert len(plan)==12 and len(calls)==1
+    assert plan[0]["beat"]==1 and plan[0]["covered_beats"]==[1,2]
+    assert plan[0]["source_seed_ids"]==[1] and "十六" in plan[0]["intent"]
+    assert plan[1]["beat"]==3 and plan[-1]["beat"]==13
+    assert [row["source_seed_ids"] for row in plan]==[[i] for i in range(1,13)]
+    assert (sc,beats,seed)==before
+
+
+@pytest.mark.parametrize("mutation",["speaker","addressee","fact","action","witness","semantic_point"])
+def test_shared_source_speech_cannot_cross_actor_target_fact_action_or_explicit_contract(mutation):
+    from app.services.gold_story.gold_chat import expand
+    _,beats,_=shared_source_speech_fixture();pair=copy.deepcopy(beats[:2])
+    if mutation=="speaker":pair[1]["speaker"]="灿灿"
+    elif mutation=="addressee":pair[1]["addressee"]="妈妈"
+    elif mutation=="fact":pair[1]["source_refs"]=[2]
+    elif mutation=="action":pair[1]["material_kind"]="action"
+    elif mutation=="witness":pair[1]["witness_only"]=True
+    elif mutation=="semantic_point":pair[1]["required_semantic_points"]=["原有独立条件"]
+    grouped,ids=expand._shared_source_speech_groups(pair,enabled=True)
+    assert len(grouped)==2 and ids=={1:[1],2:[2]}
+    assert expand._validate_shared_beat_groups(pair,{1:[1,2]})
+
+
+def test_model_cannot_claim_shared_beat_coverage_without_program_verified_group():
+    from app.services.gold_story.gold_chat import expand
+    sc,beats,seed=shared_source_speech_fixture()
+    plan=[{"beat":1 if i==1 else i+1,"speaker":unit["speaker"],"intent":unit["intent"],"role":"content","source_seed_ids":[i],"source_plan":True}
+          for i,unit in enumerate(seed,1)]
+    plan[0]["covered_beats"]=[1,2]
+    declared={str(i):[ref for row in plan if row["beat"]==i for ref in row["source_seed_ids"]] for i in range(1,14)}
+    _,errors=expand._validate_source_line_plan({"lines":plan,"beat_sources":declared},scene_contract=sc,beat_chain=beats,seed=seed,validate_intents=False)
+    assert any("第2拍" in error for error in errors)
+
+
+def test_shared_speech_groups_are_disabled_by_default():
+    from app.services.gold_story.gold_chat import expand
+    _,beats,_=shared_source_speech_fixture();grouped,ids=expand._shared_source_speech_groups(beats)
+    assert grouped==beats and all(len(value)==1 for value in ids.values())
+
+
+
+def test_length_followup_keeps_previous_semantic_edit_and_uses_current_context(monkeypatch):
+    import json
+    from app.services.gold_story.gold_chat import expand
+    story={"source_raw":"固定来源事实","dialogue":[{"speaker":"昭昭" if i%2 else "灿灿","line":"原"*17+"。"} for i in range(1,13)],
+        "gold_source_line_plan":[{"line":i,"speaker":"昭昭" if i%2 else "灿灿","role":"content","source_seed_ids":[i]} for i in range(1,13)]}
+    before=copy.deepcopy(story);short="改"*7+"。";calls=[]
+    def respond(system,user,**kwargs):
+        request=json.loads(user);calls.append(request)
+        if len(calls)==1:return {"fixes":[{"no":1,"line":short}]}
+        assert request["story"]["dialogue"][0]["line"]==short
+        assert request["character_budget"]["current_chars"]==206
+        assert any(item["line"]==short for task in request["edit_tasks"] for item in task["heard_dialogue"] if item["no"]==1)
+        return {"fixes":[{"no":2,"line":"补"*23+"。"},{"no":3,"line":"充"*21+"。"}]}
+    monkeypatch.setattr(expand,"_chat_json",respond)
+    result=expand._fix_chat_with_llm(story,"第1句指代错了，须明确原对象",banned_literals=[])
+    assert result["dialogue"][0]["line"]==short
+    assert sum(len(row["line"]) for row in result["dialogue"])==216
+    assert story==before and len(calls)==2
+    assert [row["speaker"] for row in result["dialogue"]]==[row["speaker"] for row in before["dialogue"]]
+
+
+def test_failed_incremental_repair_retains_diagnostic_draft_without_binding_it_to_fresh_source(monkeypatch):
+    from app.services.gold_story.gold_chat import expand
+    story={"source_raw":"固定来源事实","dialogue":[{"speaker":"昭昭" if i%2 else "灿灿","line":"原"*15+"。"} for i in range(1,13)],
+        "gold_source_line_plan":[{"line":i,"speaker":"昭昭" if i%2 else "灿灿","role":"content","source_seed_ids":[i]} for i in range(1,13)]}
+    before=copy.deepcopy(story);responses=iter([{"fixes":[{"no":1,"line":"甲"*18+"。"}]},{"fixes":[{"no":2,"line":"乙"*18+"。"}]}])
+    monkeypatch.setattr(expand,"_chat_json",lambda *a,**k:next(responses))
+    with pytest.raises(ValueError) as caught:expand._fix_chat_with_llm(story,"正文总字数须≥216，当前192",banned_literals=[])
+    partial=caught.value.partial_candidate
+    assert partial["dialogue"][0]["line"]=="甲"*18+"。" and partial["dialogue"][1]["line"]=="乙"*18+"。"
+    assert not hasattr(caught.value,"candidate") and story==before
+
+
+
+def test_empty_followup_response_keeps_prior_working_draft_as_unbound_diagnostic(monkeypatch):
+    from app.services.gold_story.gold_chat import expand
+    story={"source_raw":"固定来源事实","dialogue":[{"speaker":"昭昭" if i%2 else "灿灿","line":"原"*17+"。"} for i in range(1,13)],
+        "gold_source_line_plan":[{"line":i,"speaker":"昭昭" if i%2 else "灿灿","role":"content","source_seed_ids":[i]} for i in range(1,13)]}
+    short="改"*7+"。";responses=iter([{"fixes":[{"no":1,"line":short}]},{"fixes":[]}])
+    monkeypatch.setattr(expand,"_chat_json",lambda *a,**k:next(responses))
+    with pytest.raises(ValueError,match="非空 fixes") as caught:expand._fix_chat_with_llm(story,"第1句指代须改正",banned_literals=[])
+    assert caught.value.partial_candidate["dialogue"][0]["line"]==short
+    assert story["dialogue"][0]["line"]=="原"*17+"。" and not hasattr(caught.value,"candidate")
