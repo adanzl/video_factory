@@ -2013,8 +2013,12 @@ def build_scene_contract(
         if scrubbed != note:
             data = dict(data)
             data["remap_note"] = scrubbed
-    confidence = float(data.get("contract_confidence") or 0.0)
+    confidence = _response_score(data, "contract_confidence", "H3a")
     if confidence < 0.35:
+        if source_role_ledger and source_role_ledger.get("source_actor_registry") is True:
+            raise SourceRejected(
+                f"H3a source_mapping_unavailable: contract_confidence={confidence:.2f}，未得到可靠的来源改编契约",
+                diagnostics={"stage": "H3a", "candidate_contract": data, "contract_confidence": confidence})
         raise ModelOutputError(f"H3a low contract_confidence={confidence:.2f}")
     if source_grounded:
         data["source_grounded"] = True
@@ -2134,10 +2138,10 @@ def build_dialogue_seed(
         )
         if retry is not None:
             data, seed = retry
-    if len(seed) < SEED_MIN:
+    if not material_plan and len(seed) < SEED_MIN:
         seed = seed_from_beat_chain(contract.get("beat_chain") or [])
         data["dialogue_seed"] = seed
-    if len(seed) < SEED_MIN:
+    if len(seed) < (1 if material_plan else SEED_MIN):
         raise ModelOutputError("H3b dialogue_seed too short")
     mom_max = max(0, int(contract.get("mom_lines_max") or 0))
     if role_ledger:
@@ -2204,7 +2208,7 @@ def build_dialogue_seed(
     if _origin_notes:
         logger.info("H3b N origin answer=%s", _origin_notes[:3])
     seed, _silent_seed_notes2 = (seed, []) if role_ledger else trim_terminal_no_reply_rows(seed)
-    if len(seed) < SEED_MIN:
+    if not material_plan and len(seed) < SEED_MIN:
         seed = seed_from_beat_chain(contract.get("beat_chain") or [])
     from app.services.gold_story.scene import mark_seed_source_origins
 
@@ -2247,6 +2251,10 @@ def build_dialogue_seed(
     data["dialogue_seed"] = seed
     confidence = _response_score(data, "dialogue_confidence", "H3b")
     if confidence < 0.35:
+        if role_ledger and role_ledger.get("source_actor_registry") is True:
+            raise SourceRejected(
+                f"H3b source_mapping_unavailable: dialogue_confidence={confidence:.2f}，未得到可靠的来源素材单元",
+                diagnostics={"stage": "H3b", "candidate_seed": seed, "dialogue_confidence": confidence})
         raise ModelOutputError(f"H3b low dialogue_confidence={confidence:.2f}")
     if not str(data.get("closing_intent") or "").strip():
         data["closing_intent"] = str(contract.get("closing_intent") or "")

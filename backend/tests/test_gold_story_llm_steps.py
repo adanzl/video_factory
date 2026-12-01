@@ -2257,3 +2257,48 @@ def test_material_plan_does_not_apply_final_turn_budget_but_keeps_actor_validati
     assert any("speaker_illegal" in e for e in validate_scene(contract))
     contract["beat_chain"][0]["speaker"]="昭昭";contract["source_role_ledger"]={}
     assert any("turns_exceed" in e for e in validate_scene(contract))
+
+
+@pytest.mark.parametrize("confidence,expected",[(.2,llm_steps.SourceRejected),(None,llm_steps.ModelOutputError)])
+def test_low_confidence_fact_plan_is_adaptation_rejection_but_missing_score_is_model_error(monkeypatch,confidence,expected):
+    import copy
+    monkeypatch.setattr(llm_steps,"_fact_text_model",lambda:"deepseek-test")
+    ledger={"source_actor_registry":True,"roles":{"S1":{"kind":"child"},"S2":{"kind":"parent"}},
+        "required_source_actor_ids":["S1","S2"],"required_source_lines":[1,2],"closing_turn_ids":[2],
+        "turns":[{"id":1,"source_line":1,"role":"unknown","kind":"narration"},
+                 {"id":2,"source_line":2,"role":"unknown","kind":"narration"}]}
+    contract={"source_role_cast":{"S1":"昭昭","S2":"妈妈"},"story_type":"G","source_type":"field",
+        "location":"沙发","characters":["妈妈","昭昭"],"object":"课本","conflict":"借书后归还",
+        "mechanism":"先拒绝后示好","facts":[],"mom_lines_max":3,"contract_confidence":.9,
+        "closing_intent":"妈妈把课本还给孩子","beat_chain":[
+            {"speaker":"妈妈","intent":"拿走课本","addressee":"昭昭","min_turns":3},
+            {"speaker":"昭昭","intent":"询问什么时候还","addressee":"妈妈","min_turns":3},
+            {"speaker":"妈妈","intent":"答应看完就还","addressee":"昭昭","min_turns":3},
+            {"speaker":"妈妈","intent":"把课本还回去","addressee":"昭昭","min_turns":3}]}
+    calls=[]
+    def chat(*a,**k):calls.append(1);return copy.deepcopy(contract)
+    monkeypatch.setattr(llm_steps,"_chat_json",chat)
+    contract["contract_confidence"]=confidence
+    with pytest.raises(expected) as caught:
+        llm_steps.build_scene_contract(story_raw="妈妈拿走课本，孩子问何时还，妈妈答应后归还。",
+            h3={"structure_type":"G"},source_grounded=True,source_transcript="固定事实",source_role_ledger=ledger,material_plan=True)
+    assert len(calls)==1
+    if confidence is not None:
+        assert caught.value.diagnostics["candidate_contract"]["contract_confidence"]==confidence
+
+
+def test_material_plan_three_units_reach_semantic_audit_without_film_padding():
+    from app.services.gold_story.collect.review import run_rule_audit
+    units=[{"speaker":"昭昭","intent":"为什么让我先睡"},
+           {"speaker":"妈妈","intent":"因为你明天上学"},{"speaker":"妈妈","intent":"我明天休息"}]
+    contract={"material_plan":True,"source_grounded":True,"source_role_ledger":{"source_actor_registry":True},
+        "characters":["昭昭","妈妈"],"beat_chain":[{**r,"min_turns":1} for r in units]}
+    kwargs=dict(title="明天休息",story_raw="妈妈让孩子先睡，孩子问原因，妈妈说明孩子上学而自己休息。",
+        conflict_core="孩子追问",transcript="原片事实",speaker_map_note="保留妈妈与昭昭",dialogue_seed=units,
+        beat=["催睡","追问","明日安排"],scene_contract=contract)
+    assert run_rule_audit(**kwargs)==(True,[])
+    contract["material_plan"]=False
+    passed,reasons=run_rule_audit(**kwargs)
+    assert not passed and "dialogue_seed_too_short:3<4" in reasons and "beat_too_short:3<4" in reasons
+    contract["material_plan"]=True;units[0]["speaker"]="老板"
+    assert run_rule_audit(**kwargs)[0] is False

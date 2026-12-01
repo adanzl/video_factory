@@ -429,3 +429,19 @@ def test_single_child_material_has_no_ghost_shared_cast():
         {"source_role_ledger":ledger,"source_role_cast":{"S1":"妈妈","S2":"昭昭"}})
     assert result["child_dialogue_split"]=={}
     assert result["actor_cast"]["S2"]=="昭昭" and "灿灿" not in result["actor_aliases"]
+
+
+def test_three_material_seed_units_are_preserved_without_beat_fallback(monkeypatch):
+    from app.services.gold_story.collect import llm
+    ledger=source.compile_ledger(record())
+    rows=[{"speaker":"昭昭","intent":"妈妈，原来你考了16分。","source_refs":[1]},
+          {"speaker":"妈妈","intent":"对，是16分。","source_refs":[2]},
+          {"speaker":"妈妈","intent":"躲进房间","material_kind":"action","source_refs":[2]}]
+    contract={"material_plan":True,"source_grounded":True,"source_role_ledger":ledger,
+        "source_role_cast":{"S1":"妈妈","S2":"昭昭"},"characters":["妈妈","昭昭"],
+        "beat_chain":[{**row,"min_turns":1} for row in rows],"closing_intent":"妈妈躲进房间","mom_lines_max":0}
+    monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
+    monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:{"dialogue_seed":copy.deepcopy(rows),"dialogue_confidence":.9})
+    monkeypatch.setattr(llm,"seed_from_beat_chain",lambda *a,**k:pytest.fail("不能用拍意图替换真实短素材"))
+    result=llm.build_dialogue_seed(story_raw=source.story_text(record()),h3={},scene_contract=contract)
+    assert [(r["speaker"],r["intent"]) for r in result["dialogue_seed"]]==[(r["speaker"],r["intent"]) for r in rows]

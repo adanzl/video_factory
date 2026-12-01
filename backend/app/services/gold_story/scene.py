@@ -4269,7 +4269,7 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
 
     if isinstance(chain, list):
         errors.extend(collect_character_address_errors(chain))
-    if not isinstance(chain, list) or len(chain) < BEAT_CHAIN_MIN:
+    if not isinstance(chain, list) or len(chain) < (1 if material_plan else BEAT_CHAIN_MIN):
         errors.append(
             f"beat_chain_too_short:"
             f"{len(chain) if isinstance(chain, list) else 0}"
@@ -4324,9 +4324,9 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
     return errors
 
 
-def validate_dialogue_seed_speakers(seed: list[Any]) -> list[str]:
+def validate_dialogue_seed_speakers(seed: list[Any], *, material_plan: bool = False) -> list[str]:
     errors: list[str] = []
-    if not isinstance(seed, list) or len(seed) < SEED_MIN:
+    if not isinstance(seed, list) or len(seed) < (1 if material_plan else SEED_MIN):
         errors.append(f"dialogue_seed_too_short:{len(seed) if isinstance(seed, list) else 0}")
         return errors
     for i, row in enumerate(seed):

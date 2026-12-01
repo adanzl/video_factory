@@ -58,11 +58,13 @@ def run_rule_audit(
 ) -> tuple[bool, list[str]]:
     """规则机审；False 时 reasons 非空。"""
     reasons: list[str] = []
+    material_plan = (isinstance(scene_contract, dict) and scene_contract.get("material_plan") is True
+                     and (scene_contract.get("source_role_ledger") or {}).get("source_actor_registry") is True)
     if isinstance(scene_contract, dict) and scene_contract:
         contract_errors = validate_scene(scene_contract)
         if contract_errors:
             reasons.extend(contract_errors[:3])
-        seed_errors = validate_dialogue_seed_speakers(dialogue_seed)
+        seed_errors = validate_dialogue_seed_speakers(dialogue_seed, material_plan=material_plan)
         if seed_errors:
             reasons.extend(seed_errors[:3])
     raw = str(story_raw or "").strip()
@@ -71,11 +73,11 @@ def run_rule_audit(
         reasons.append(f"story_raw_too_short:{len(raw)}<{min_story_raw_chars}")
 
     seed = dialogue_seed if isinstance(dialogue_seed, list) else []
-    if len(seed) < 4:
+    if not material_plan and len(seed) < 4:
         reasons.append(f"dialogue_seed_too_short:{len(seed)}<4")
 
     beats = beat if isinstance(beat, list) else []
-    if len(beats) < 4:
+    if not material_plan and len(beats) < 4:
         reasons.append(f"beat_too_short:{len(beats)}<4")
 
     title_text = str(title or "")
@@ -112,14 +114,14 @@ def run_rule_audit(
     mom_max = 1
     if isinstance(scene_contract, dict) and scene_contract.get("mom_lines_max") is not None:
         mom_max = max(0, int(scene_contract.get("mom_lines_max") or 0))
-    if mom_lines > mom_max and kid_lines < 2:
+    if not material_plan and mom_lines > mom_max and kid_lines < 2:
         reasons.append("dialogue_seed_mother_heavy")
-    elif mom_lines >= 2 and kid_lines < 2:
+    elif not material_plan and mom_lines >= 2 and kid_lines < 2:
         reasons.append("dialogue_seed_mother_heavy")
     # 爸爸配角：句数宜更少；孩子戏份不足才算家长过重
-    if dad_lines >= 3 and kid_lines < 2:
+    if not material_plan and dad_lines >= 3 and kid_lines < 2:
         reasons.append("dialogue_seed_father_heavy")
-    elif dad_lines >= 2 and kid_lines < 2:
+    elif not material_plan and dad_lines >= 2 and kid_lines < 2:
         reasons.append("dialogue_seed_father_heavy")
 
     blob = f"{title_text}\n{raw}\n{conflict_core}"
