@@ -579,3 +579,49 @@ def test_perbeat_fill_receives_verified_mapping_before_any_generation(monkeypatc
     monkeypatch.setattr(expand,"_perbeat_fill_slots",capture)
     with pytest.raises(FillReached):
         expand._generate_perbeat_candidate(scene_contract=contract,beat_chain=beats,row=row)
+
+
+@pytest.mark.parametrize("mutate_on", [1, 2])
+def test_expand_rebinds_actual_dialogue_after_local_patch_before_each_validation(monkeypatch, mutate_on):
+    from app.services.gold_story.gold_chat import source_structure as structure, expand, convert
+    from app.services.gold_story import scene
+    row,chat=visual_fixture_data()
+    review_calls=[]
+    current=[copy.deepcopy(chat)]
+    def respond(*args,**kwargs):
+        body=current[0]["dialogue"]
+        review_calls.append(copy.deepcopy(body))
+        return {"progression_complete":True,"closing_complete":True,
+                "progression_evidence":[{"line":1,"quote":body[0]["line"]},{"line":2,"quote":body[1]["line"]}],
+                "closing_evidence":[{"line":3,"quote":body[2]["line"]}],"reason":"独立核对实际正文"}
+    monkeypatch.setattr(llm,"_chat_json",respond)
+    monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
+    prepared=structure.prepare_source_structure_review(chat,row)
+    assert structure.source_structure_evidence(prepared)
+    assert len(review_calls)==1
+    original=copy.deepcopy(prepared)
+    calls={"patch":0,"validate":0}
+    monkeypatch.setattr(expand,"_normalize_chat_speakers",lambda story:copy.deepcopy(story))
+    monkeypatch.setattr(expand,"_apply_expand_setting_normalize",lambda story,**kwargs:story)
+    monkeypatch.setattr(expand,"_perbeat_enabled",lambda:True)
+    monkeypatch.setattr(scene,"patch_dialogue_narration_to_speech",lambda story:None)
+    def patch_body(story,**kwargs):
+        calls["patch"]+=1
+        if calls["patch"]==mutate_on:
+            story["dialogue"][0]["line"]="妈妈，你先听我说声对不起。"
+        current[0]=story
+        return story
+    monkeypatch.setattr(expand,"_apply_gold_chat_local_hard_repairs",patch_body)
+    def validate(story,**kwargs):
+        calls["validate"]+=1
+        assert structure.source_structure_evidence(story)
+        assert structure.source_visual_action_evidence(story)
+        if mutate_on==2 and calls["validate"]==1:
+            raise ValueError("待完成本地机械修补")
+    monkeypatch.setattr(convert,"validate_gold_chat",validate)
+    result=expand._validate_expand_chat(prepared,banned_literals=[],source_type="",mom_lines_max=3,row=row)
+    assert result["dialogue"][0]["line"]=="妈妈，你先听我说声对不起。"
+    assert prepared==original
+    assert calls["validate"]==mutate_on
+    assert len(review_calls)==2
+    assert structure.source_structure_evidence(result)

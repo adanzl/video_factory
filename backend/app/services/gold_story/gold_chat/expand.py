@@ -1129,6 +1129,8 @@ def _validate_expand_chat(
     shorten_llm_used = False
     short_expand_rounds = 0
     perbeat_length_revisions = 0
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
+
     for attempt in range(5):
         data = _apply_expand_setting_normalize(data, row=row)
         from app.services.gold_story.scene import (
@@ -1171,6 +1173,10 @@ def _validate_expand_chat(
                     beat_chain=beat_chain,
                     dialogue_seed=dialogue_seed,
                 )
+        # Normalization and local repair may change actual dialogue after its
+        # source review. Rebind visual evidence and review the current body;
+        # unchanged bodies reuse the existing content-bound review cache.
+        data = prepare_source_structure_review(data, row)
         try:
             validate_gold_chat(
                 data,
@@ -1193,6 +1199,7 @@ def _validate_expand_chat(
                     structure_type=st,
                     mom_lines_max=mom_lines_max,
                 )
+                data = prepare_source_structure_review(data, row)
                 try:
                     validate_gold_chat(
                         data,
