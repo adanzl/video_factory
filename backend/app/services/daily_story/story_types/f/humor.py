@@ -39,8 +39,12 @@ def has_close_markers(lines: list[str]) -> bool:
 def collect_f_humor_issues(
     lines: list[str],
     speakers: list[str] | None = None,
+    *, story: dict | None = None,
 ) -> list[str]:
     del speakers
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    if story and has_complete_source_structure(story):
+        return []
     issues: list[str] = []
     if len(lines) < 8:
         return issues

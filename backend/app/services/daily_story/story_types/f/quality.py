@@ -52,6 +52,9 @@ def score_punchline(
     *, story: dict | None = None,
 ) -> tuple[int, list[str]]:
     del speakers, prev2, last
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    if story and has_complete_source_structure(story):
+        return 5, ["有原片绑定证据的实际推进与收束"]
     close = f_humor.close_tail_text(lines)
     if RE_B_ALLIANCE_TAIL.search(close) and not RE_EXTERNAL.search(close):
         return 0, ["F收束似B结盟"]

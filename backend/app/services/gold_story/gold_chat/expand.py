@@ -5110,6 +5110,9 @@ def _audit_perbeat_dialogue_links(
 
 def _audit_source_f_structure(story: dict[str, Any]) -> None:
     """有原文的争执可用逐阶段证据识别结构，不能靠塞互呛词拿分。"""
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    if has_complete_source_structure(story):
+        return
     from app.services.daily_story.story_types.f.validate import source_f_binding, source_f_audit_error
 
     if not (story.get("story_type") == "F" and story.get("source_link_review") and story.get("source_raw")):

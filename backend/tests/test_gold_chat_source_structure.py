@@ -467,12 +467,13 @@ def test_verified_source_visual_context_also_reaches_system_premise_rules(monkey
     assert "本篇实际成稿的画面与对白依据" not in system
 
 
-def test_complete_original_structure_does_not_remove_f_independent_stage_audit(monkeypatch):
+def test_complete_original_f_keeps_source_audit_without_forcing_creative_stage_template(monkeypatch):
     from app.services.daily_story.review import _validate_source_audit, build_review_prompts
     chat=complete_g_source_fixture(monkeypatch, story_type="F")
-    assert _validate_source_audit({},chat)
+    assert _validate_source_audit({},chat)=="source_audit 须按来源计划逐行给出判定，不能缺项"
     _,user=build_review_prompts("原片",chat)
-    assert "【F来源结构独立终审】" in user
+    assert "【F来源结构独立终审】" not in user
+    assert "【规范原片改编的结构标准】" in user
 
 
 def test_shared_child_dialogue_review_rule_is_scoped_and_keeps_specific_event_ownership():
@@ -511,3 +512,37 @@ def test_source_dialogue_alias_note_is_derived_only_from_verified_current_record
     assert chat["source_role_mapping"]=="旧主绑定标签"
     row["payload"]["scene_contract"]["source_role_ledger"]["source_hash"]="stale"
     assert structure.prepare_source_structure_review(chat,row)["source_role_mapping"]=="旧主绑定标签"
+
+
+def test_complete_original_f_uses_actual_structure_and_still_checks_every_source_line(monkeypatch):
+    from app.services.gold_story.gold_chat import expand
+    from app.services.daily_story.story_types.f.validate import append_f_body_errors
+    from app.services.daily_story.story_types.f.humor import collect_f_humor_issues
+    from app.services.daily_story.story_types.f.quality import score_punchline
+    from app.services.daily_story.review import _validate_source_audit, _source_audit_failures
+    chat=complete_g_source_fixture(monkeypatch,story_type="F")
+    monkeypatch.setattr(expand,"_chat_json",lambda *a,**k:pytest.fail("cannot demand absent creative F stages"))
+    expand._audit_source_f_structure(chat)
+    errors=[];append_f_body_errors(chat,errors);assert not errors
+    lines=[r["line"] for r in chat["dialogue"]]
+    assert collect_f_humor_issues(lines,story=chat)==[]
+    assert score_punchline(lines,[],"",lines[-1],story=chat)==(5,["有原片绑定证据的实际推进与收束"])
+    raw={"source_audit":[{"line":i,"role":"content","source_seed_ids":[i],"pass":True,"quote":r["line"],"reason":"原片依据"} for i,r in enumerate(chat["dialogue"],1)]}
+    assert _validate_source_audit(raw,chat)==""
+    raw["source_audit"][0].update({"pass":False,"reason":"把别人的物品换给自己"})
+    assert _source_audit_failures(raw)[0]["source_audit_failed"] is True
+
+
+@pytest.mark.parametrize("mutation",["stale_body","missing_plan","negative_progression","negative_closing"])
+def test_f_without_current_complete_source_proof_retains_existing_formula_checks(monkeypatch,mutation):
+    from app.services.daily_story.story_types.f.validate import append_f_body_errors
+    from app.services.daily_story.review import _validate_source_audit,build_review_prompts
+    chat=complete_g_source_fixture(monkeypatch,story_type="F")
+    if mutation=="stale_body":chat["dialogue"][0]["line"]="另一句话。"
+    elif mutation=="missing_plan":chat.pop("gold_source_line_plan")
+    elif mutation=="negative_progression":chat["gold_source_structure_review"]["progression_complete"]=False
+    else:chat["gold_source_structure_review"]["closing_complete"]=False
+    errors=[];append_f_body_errors(chat,errors);assert errors
+    assert _validate_source_audit({},chat)
+    _,prompt=build_review_prompts("原片",chat)
+    assert "【F来源结构独立终审】" in prompt

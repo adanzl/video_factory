@@ -1546,7 +1546,8 @@ def _resolve_unverifiable_evidence(
 
 def _validate_source_audit(raw: dict[str, Any], story: dict[str, Any]) -> str:
     """来源计划逐行审读不可缺项；引文必须来自实际送审行。"""
-    if story.get("source_link_review") and story.get("story_type") == "F":
+    if (story.get("source_link_review") and story.get("story_type") == "F"
+            and not has_complete_source_structure(story)):
         from app.services.daily_story.story_types.f.validate import source_f_audit_error
 
         error = source_f_audit_error(story, raw.get("f_structure_audit"))
@@ -2304,7 +2305,8 @@ def build_review_prompts(
                 '每项为{"aspect":"reason等","line":契约行号,"pass":true或false,'
                 '"quote":"实际原句引文","reason":"结构语义依据"}。缺项或虚假自洽不能通过。\n'
             )
-    if story.get("source_link_review") and story.get("story_type") == "F":
+    if (story.get("source_link_review") and story.get("story_type") == "F"
+            and not has_complete_source_structure(story)):
         source_fragments = re.findall(r"[^，。！？；\n]+[，。！？；]?", str(story.get("source_raw") or ""))
         source_block += (
             "\n【原文逐字片段，仅供定位引文】"
@@ -2332,12 +2334,12 @@ def build_review_prompts(
             + "\n【原始素材原文，source_quote只能逐字取自这里】\n" + str(story.get("source_raw") or "")
             + "\n角色映射只用于理解，source_quote不得改称谓、同义替换或补字；不是引用当前成稿。\n"
         )
-    if story.get("story_type") == "G" and has_complete_source_structure(story):
+    if story.get("story_type") in {"F", "G"} and has_complete_source_structure(story):
         source_block += (
-            "\n【规范原片改编的结构标准】G是来源分类标签，不能据此要求原片没有的先拒绝、后心软或暖收。"
+            "\n【规范原片改编的结构标准】F/G是来源分类标签，不能据此要求原片没有的互呛升级、僵持中止、先拒绝、后心软或暖收。"
             "请直接对照源故事与实际成稿，独立核验事件缘由、发展、原片结局是否完整自然。"
             "前序结构结论不能代替本次审核；缺拍、串角色、新事实、重复或无笑点仍须指出。"
-            "逐行source_audit及重复审核仍完整输出，不输出创作模板的g_structure_audit；"
+            "逐行source_audit及重复审核仍完整输出，不输出创作模板的f_structure_audit或g_structure_audit；"
             "不要为满足模板建议新增拒绝、道歉、帮助或不同结局。\n"
         )
     from app.services.gold_story.gold_chat.source_structure import source_visual_action_evidence

@@ -177,6 +177,10 @@ def append_f_body_errors(story: dict, errors: list[str]) -> None:
     if len(lines) < 10:
         return
 
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    if has_complete_source_structure(story):
+        return
+
     body = "".join(lines)
     mid = "".join(lines[: max(1, len(lines) * 2 // 3)])
     tail4 = "".join(lines[-4:])
@@ -225,6 +229,9 @@ def append_f_align_issues(
     story: dict | None = None,
 ) -> None:
     """gold_chat 对齐：F 类抽象 invariant（非逐篇剧情）。"""
+    from app.services.gold_story.gold_chat.source_structure import has_complete_source_structure
+    if story and has_complete_source_structure(story):
+        return
     lines = [
         str(row.get("line") or "").strip()
         for row in rows
