@@ -899,3 +899,53 @@ def test_actual_narration_in_source_reaction_still_fails_before_filling():
     sc={"story_type":"N","characters":speakers,"mom_lines_max":0,"parent_lines_max":0}
     errors=expand._validate_line_plan(plan,scene_contract=sc,beat_chain=beats,target_lines=3)
     assert any("intent 写了动作/神态" in error for error in errors)
+
+
+
+def same_fact_parent_compression_fixture():
+    seed=[{"speaker":sp,"intent":"原有发言内容","material_kind":"speech","source_refs":[10+i],"addressee":"爸爸"}
+          for i,sp in enumerate(["昭昭","灿灿","爸爸","爸爸","灿灿","昭昭"])]
+    seed[2].update(intent="你看手机屏幕这里有多处很明显的摔裂痕迹，不是单纯开胶",source_refs=[7],addressee="灿灿")
+    seed[3].update(intent="屏幕是玻璃制品，受到外力摔裂，这属于人为损坏的情况",source_refs=[7],addressee="灿灿")
+    plan=[{"beat":bid,"speaker":unit["speaker"],"intent":unit["intent"],"addressee":unit["addressee"],
+           "role":"content","source_seed_ids":[i+1]} for i,(bid,unit) in enumerate(zip([1,2,3,3,4,5],seed))]
+    plan.insert(3,{"beat":3,"speaker":"昭昭","intent":"待填写接话","role":"reaction","source_seed_ids":[]})
+    sc={"story_type":"J","characters":["昭昭","灿灿","爸爸"],"mom_lines_max":0,"dad_lines_max":1,"parent_lines_max":1}
+    return plan,sc,seed
+
+
+def test_long_same_fact_material_can_reach_spoken_filling_without_raising_parent_budget():
+    from app.services.gold_story.gold_chat import expand
+    plan,sc,seed=same_fact_parent_compression_fixture();before=copy.deepcopy((plan,sc,seed))
+    assert expand._compact_source_skeleton(plan,sc)==plan
+    compacted=expand._compact_source_skeleton(plan,sc,source_units=seed)
+    assert len(compacted)==5
+    parents=[row for row in compacted if row["speaker"]=="爸爸"]
+    assert len(parents)==1 and parents[0]["source_seed_ids"]==[3,4]
+    assert seed[2]["intent"] in parents[0]["intent"] and seed[3]["intent"] in parents[0]["intent"]
+    assert len(parents[0]["intent"])>24  # Only final spoken words have the 24-character limit.
+    assert [ref for row in compacted for ref in row["source_seed_ids"]]==list(range(1,7))
+    assert (plan,sc,seed)==before and sc["dad_lines_max"]==1
+
+
+@pytest.mark.parametrize("mutation",["different_fact","multiple_facts","action","synthetic","owner","recipient","invalid_fact"])
+def test_long_source_compaction_cannot_merge_unbound_actions_or_other_fact_ownership(mutation):
+    from app.services.gold_story.gold_chat import expand
+    plan,sc,seed=same_fact_parent_compression_fixture()
+    if mutation=="different_fact":seed[3]["source_refs"]=[8]
+    elif mutation=="multiple_facts":seed[2]["source_refs"]=seed[3]["source_refs"]=[7,8]
+    elif mutation=="action":seed[3]["material_kind"]="action"
+    elif mutation=="synthetic":seed[3]["source_origin"]="synthetic"
+    elif mutation=="owner":seed[3]["speaker"]="昭昭"
+    elif mutation=="recipient":seed[3]["addressee"]="昭昭"
+    else:seed[2]["source_refs"]=seed[3]["source_refs"]=[True]
+    assert expand._compact_source_skeleton(plan,sc,source_units=seed)==plan
+
+
+def test_long_source_compaction_cannot_cross_a_verified_visual_event():
+    from app.services.gold_story.gold_chat import expand
+    plan,sc,seed=same_fact_parent_compression_fixture()
+    seed.insert(3,{"speaker":"爸爸","intent":"先打开袋子","material_kind":"action","source_refs":[7]})
+    for row in plan:
+        row["source_seed_ids"]=[no+1 if no>=4 else no for no in row["source_seed_ids"]]
+    assert expand._compact_source_skeleton(plan,sc,source_units=seed,visual_seed_ids={4})==plan

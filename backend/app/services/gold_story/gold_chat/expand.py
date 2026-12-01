@@ -2065,8 +2065,9 @@ def _source_beat_is_synthetic(beat: dict[str, Any], seed: list[dict[str, Any]]) 
 
 
 def _compact_source_skeleton(plan: list[dict[str, Any]], scene_contract: dict[str, Any],
-                             *, visual_seed_ids: set[int] | None = None) -> list[dict[str, Any]]:
-    """Merge only adjacent same-party short units when a real production limit is exceeded."""
+                             *, visual_seed_ids: set[int] | None = None,
+                             source_units: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """Compact adjacent same-party units only for an actual production limit."""
     from collections import Counter
     from app.services.gold_story.scene import chat_line_cap, resolve_parent_lines_budget, CHAT_MAX_LINE_CHARS
 
@@ -2103,7 +2104,26 @@ def _compact_source_skeleton(plan: list[dict[str, Any]], scene_contract: dict[st
                 continue  # Do not merge speech across a real visual event.
             combined = "；".join(str(row.get("intent") or "").rstrip("。！？!?，,；; ") for row in (first, second))
             if len(combined) + 1 > CHAT_MAX_LINE_CHARS:
-                continue
+                # Intent is source material, not a final spoken sentence. Two
+                # consecutive speech units from the same original fact may
+                # have a shorter faithful rendering. The normal <=24-char
+                # fill checks and full source_audit must still validate it.
+                refs = [*first["source_seed_ids"], *second["source_seed_ids"]]
+                units = [source_units[no - 1] for no in refs] if source_units and all(
+                    type(no) is int and 1 <= no <= len(source_units) for no in refs) else []
+                fact_refs = units[0].get("source_refs") if units else None
+                same_fact = bool(isinstance(fact_refs, list) and fact_refs
+                    and all(type(ref) is int and ref > 0 for ref in fact_refs)
+                    and len(set(fact_refs)) == 1
+                    and all(unit.get("material_kind") == "speech"
+                            and unit.get("source_origin") != "synthetic"
+                            and unit.get("speaker") == who
+                            and str(unit.get("addressee") or "") == str(first.get("addressee") or "")
+                            and isinstance(unit.get("source_refs"), list)
+                            and all(type(ref) is int and ref > 0 for ref in unit["source_refs"])
+                            and set(unit["source_refs"]) == set(fact_refs) for unit in units))
+                if not same_fact:
+                    continue
             after = counts.copy()
             for dropped in out[i + 1:j + 1]:
                 after[str(dropped.get("speaker") or "")] -= 1
@@ -2130,6 +2150,7 @@ def _source_material_skeleton(
     scene_contract: dict[str, Any], beat_chain: list[Any], seed: list[dict[str, Any]],
     *, source_beats: list[int] | None = None,
     visual_seed_ids: set[int] | None = None,
+    allow_source_compression: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """按角色与先后顺序对齐显式素材单元；真实事件映射不唯一时不猜。"""
     from functools import lru_cache
@@ -2224,7 +2245,8 @@ def _source_material_skeleton(
                 plan.append(reaction(int(plan[-1]["beat"]), other))
             plan.append(row)
         si += count
-    plan = _compact_source_skeleton(plan, scene_contract, visual_seed_ids=visual_seed_ids)
+    plan = _compact_source_skeleton(plan, scene_contract, visual_seed_ids=visual_seed_ids,
+                                    source_units=seed if allow_source_compression else None)
     if not plan:
         raise GoldChatContractError("perbeat: 来源只有画面动作，没有可配音素材；不得凭空补台词")
     # 不增加任何事实单元；仅在不同说话人之间有第三位在场孩子时补一个接话位。
@@ -2445,16 +2467,18 @@ def _build_source_line_plan(
         if clusters:
             mapped = [original_to_group[no] for no in source_beats] if source_beats is not None else None
             voice, visual = _source_material_skeleton(scene_contract, grouped_beats, seed,
-                source_beats=mapped, visual_seed_ids=visual_seed_ids)
+                source_beats=mapped, visual_seed_ids=visual_seed_ids,
+                allow_source_compression=allow_shared_source_beats)
             for item in [*voice, *visual]:
                 ids = original_ids[item["beat"]]
                 item["beat"] = ids[0]
                 if len(ids) > 1:
                     item["covered_beats"] = list(ids)
             return voice, visual
-        if visual_seed_ids:
+        if visual_seed_ids or allow_shared_source_beats:
             return _source_material_skeleton(scene_contract, beat_chain, seed, source_beats=source_beats,
-                                             visual_seed_ids=visual_seed_ids)
+                                             visual_seed_ids=visual_seed_ids,
+                                             allow_source_compression=allow_shared_source_beats)
         return _source_plan_skeleton(scene_contract, beat_chain, seed, source_beats=source_beats), []
 
     try:
