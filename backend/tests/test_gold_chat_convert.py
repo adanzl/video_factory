@@ -7388,3 +7388,103 @@ def test_contract_conflict_catalog_cannot_override_literal_provenance(monkeypatc
     reply={"compatible":False,"issues":[{"contract_id":1,"source_id":1,"source_quote":"原文没有的内容","reason":"不能伪造引文"}]}
     monkeypatch.setattr(gex,"_chat_json",lambda *a,**k:reply)
     with pytest.raises(ValueError,match="引文与目录冲突"):gc._failed_contract_source_conflicts(row,"这是完整的原有来源事实。")
+
+
+
+def _canonical_rebuild_audit_fixture():
+    from copy import deepcopy
+    from app.services.gold_story.collect import source_record
+    row=_verified_source_ledger_row()
+    facts=[{"actor_ids":["S1" if item["speaker"]=="灿灿" else "S2"],
+            "text":item["intent"],"kind":"spoken","required":True,"evidence_time_sec":i}
+           for i,item in enumerate(row["payload"]["dialogue_seed"],1)]
+    record={"version":source_record.VERSION,"model":"test","input_video_sha256":"video","event_window":None,
+        "source":{"has_complete_event":True,"confidence":.9,"source_type":"field",
+                  "source_story":row["payload"]["story_raw"],"actors":[{"id":"S1","kind":"child","label":"姐姐"},
+                  {"id":"S2","kind":"child","label":"弟弟"}],"facts":facts,"closing_fact_indices":[4],
+                  "critical_uncertainties":[],"reason":"完整已有来源"}}
+    record["record_hash"]=source_record._content_hash(record)
+    row["payload"]["source_fact_record"]=record
+    row["payload"]["scene_contract"]["source_role_ledger"]=source_record.compile_ledger(record)
+    contract=deepcopy(row["payload"]["scene_contract"]);contract["conflict"]="保留原有彩笔分配事实，明确两人共用"
+    return row,contract,deepcopy(row["payload"]["dialogue_seed"])
+
+
+def test_rebuilt_source_audit_uses_actual_new_mapping_and_binds_approval(monkeypatch):
+    from copy import deepcopy
+    from app.services.gold_story.collect import review,source_record
+    row,contract,seed=_canonical_rebuild_audit_fixture();before=deepcopy(row);calls=[]
+    def audit(**kwargs):
+        calls.append(kwargs)
+        assert kwargs["h3a"]==contract and kwargs["h3b"]["dialogue_seed"]==seed
+        assert kwargs["story_raw"]==source_record.story_text(row["payload"]["source_fact_record"])
+        assert kwargs["transcript"]==source_record.format_source(row["payload"]["source_fact_record"])
+        assert kwargs["h3"]["conflict_core"]=="同一事实的新分工"
+        return {"pass":True,"stage":"age","reject_reasons":[]}
+    monkeypatch.setattr(review,"audit_story",audit)
+    value=gc._audit_rebuilt_source_mapping(row,h3={"title":"彩笔","conflict_core":"旧核"},contract=contract,
+        seed=seed,seed_metadata={"speaker_map_note":"实际新分工"},source_title="原片标题",conflict_core="同一事实的新分工")
+    assert value and value["source_record_hash"]==row["payload"]["source_fact_record"]["record_hash"]
+    assert value["contract_hash"]==source_record._hash(contract) and value["seed_hash"]==source_record._hash(seed)
+    assert len(calls)==1 and row==before
+
+
+@pytest.mark.parametrize("mode",["unchanged","legacy","bad_record","bad_binding"])
+def test_rebuilt_source_audit_never_spends_calls_on_unchanged_or_invalid_context(monkeypatch,mode):
+    from app.services.gold_story.collect import review,llm
+    row,contract,seed=_canonical_rebuild_audit_fixture()
+    if mode=="unchanged":contract=row["payload"]["scene_contract"]
+    elif mode=="legacy":row["payload"].pop("source_fact_record")
+    elif mode=="bad_record":row["payload"]["source_fact_record"]["source"]["facts"][0]["text"]="事后篡改"
+    else:contract["source_role_ledger"]["source_hash"]="other-source"
+    def unexpected(**kwargs):raise AssertionError("No LLM call allowed")
+    monkeypatch.setattr(review,"audit_story",unexpected)
+    def run():return gc._audit_rebuilt_source_mapping(row,h3={},contract=contract,seed=seed,seed_metadata={},source_title="",conflict_core="")
+    if mode in ["bad_record","bad_binding"]:
+        with pytest.raises(llm.ModelOutputError):run()
+    else:assert run() is None
+
+
+def test_failed_rebuilt_source_audit_keeps_original_contract_and_never_persists(monkeypatch):
+    from copy import deepcopy
+    from app.services.gold_story.collect import review,llm
+    row,contract,seed=_canonical_rebuild_audit_fixture();row["id"]=77;row["_gold_chat_rebuild_contract"]="已核实旧分工错误"
+    before=deepcopy(row);writes=[]
+    monkeypatch.setattr(gc,"_failed_contract_source_conflicts",lambda *args:[])
+    monkeypatch.setattr(llm,"build_scene_contract",lambda **kwargs:deepcopy(contract))
+    monkeypatch.setattr(llm,"build_dialogue_seed",lambda **kwargs:{"dialogue_seed":deepcopy(seed),"speaker_map_note":"新分工"})
+    monkeypatch.setattr(review,"audit_story",lambda **kwargs:{"pass":False,"reject_reasons":["mapped_roles_age_incompatible"],"stage":"age"})
+    monkeypatch.setattr(gc.repo_gold_story,"patch_story_payload",lambda *args:writes.append(args))
+    monkeypatch.setattr(gc.repo_gold_story,"update_conflict_core",lambda *args:writes.append(args))
+    with pytest.raises(llm.SourceRejected,match="重建来源计划未通过H4") as raised:
+        gc._rebuild_h3a_h3b_on_convert(row)
+    assert raised.value.diagnostics["stage"]=="H4a" and not writes and row==before
+
+
+
+def test_approved_rebuilt_source_mapping_is_persisted_with_exact_audit_hashes(monkeypatch):
+    from copy import deepcopy
+    from app.services.gold_story.collect import review,llm,source_record
+    row,contract,seed=_canonical_rebuild_audit_fixture();row["id"]=78;row["_gold_chat_rebuild_contract"]="修复已核实旧分工"
+    before=deepcopy(row);writes=[]
+    monkeypatch.setattr(gc,"_failed_contract_source_conflicts",lambda *args:[])
+    monkeypatch.setattr(llm,"build_scene_contract",lambda **kwargs:deepcopy(contract))
+    monkeypatch.setattr(llm,"build_dialogue_seed",lambda **kwargs:{"dialogue_seed":deepcopy(seed),"speaker_map_note":"新分工"})
+    monkeypatch.setattr(review,"audit_story",lambda **kwargs:{"pass":True,"reject_reasons":[],"stage":"age"})
+    monkeypatch.setattr(gc.repo_gold_story,"patch_story_payload",lambda gid,patch:writes.append(deepcopy(patch)))
+    monkeypatch.setattr(gc.repo_gold_story,"update_conflict_core",lambda *args:None)
+    value=gc._rebuild_h3a_h3b_on_convert(row);assert len(writes)==1 and row==before
+    saved=writes[0];proof=saved["gold_chat_rebuilt_source_audit"]
+    assert proof["audit"]["pass"] is True
+    assert proof["contract_hash"]==source_record._hash(saved["scene_contract"])
+    assert proof["seed_hash"]==source_record._hash(saved["dialogue_seed"])
+    assert proof==value["payload"]["gold_chat_rebuilt_source_audit"]
+
+
+def test_rebuilt_source_audit_execution_failure_does_not_become_content_approval(monkeypatch):
+    from app.services.gold_story.collect import review,llm
+    row,contract,seed=_canonical_rebuild_audit_fixture()
+    def fail(**kwargs):raise llm.ModelOutputError("provider response incomplete")
+    monkeypatch.setattr(review,"audit_story",fail)
+    with pytest.raises(llm.ModelOutputError,match="provider response incomplete"):
+        gc._audit_rebuilt_source_mapping(row,h3={},contract=contract,seed=seed,seed_metadata={},source_title="",conflict_core="")

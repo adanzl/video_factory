@@ -1,7 +1,7 @@
-"""gold_chat：金故事 → 日常对白（独立流程，不入 H0–H4 采集流水线）。
+"""gold_chat：金故事 → 日常对白（独立流程，不重新采集原片）。
 
 重转入口 ``convert_gold_chat`` 会先重跑 H3a/H3b 刷新 scene_contract，
-再扩写对白（不必从 BV 重新导入）。
+规范来源的新角色/分句安排须先复用 H4 审核，再扩写对白（不必从 BV 重新导入）。
 
 三阶段编排：
 - **扩写**（expand）：契约 + seed → LLM 初稿
@@ -1837,6 +1837,47 @@ def _validate_source_seed_binding(contract: Any, seed: Any) -> None:
             raise RoleBindingError(errors, rows)
 
 
+def _audit_rebuilt_source_mapping(
+    row: dict[str, Any], *, h3: dict[str, Any], contract: dict[str, Any],
+    seed: list[Any], seed_metadata: dict[str, Any], source_title: str,
+    conflict_core: str,
+) -> dict[str, Any] | None:
+    """A collection approval cannot approve a different source mapping."""
+    from app.services.gold_story.collect import llm, review, source_record
+
+    payload = row.get("payload") or {}
+    record = payload.get("source_fact_record")
+    if not isinstance(record, dict) or record.get("version") != source_record.VERSION:
+        return None  # Legacy text-only sources have no canonical record to bind.
+    if record.get("record_hash") != source_record._content_hash(record):
+        raise llm.ModelOutputError("重建来源计划的规范事实记录校验失败")
+    ledger = contract.get("source_role_ledger") or {}
+    if (ledger.get("source_actor_registry") is not True
+            or ledger.get("source_hash") != record["record_hash"]):
+        raise llm.ModelOutputError("重建来源计划未绑定当前规范事实记录")
+    if contract == payload.get("scene_contract") and seed == payload.get("dialogue_seed"):
+        return None
+    result = review.audit_story(
+        title=str(h3.get("title") or row.get("title") or ""),
+        video_title=source_title,
+        story_raw=source_record.story_text(record),
+        transcript=source_record.format_source(record),
+        conflict_core=conflict_core,
+        h3={**h3, "conflict_core": conflict_core},
+        h3a=contract,
+        h3b={**seed_metadata, "dialogue_seed": seed},
+    )
+    if result.get("pass") is not True:
+        reasons = result.get("reject_reasons") or ["来源适配审核未通过"]
+        raise llm.SourceRejected(
+            "重建来源计划未通过H4：" + "；".join(str(reason) for reason in reasons),
+            diagnostics={"stage": "H4a", "rebuilt_source_audit": result},
+        )
+    return {"source_record_hash": record["record_hash"],
+            "contract_hash": source_record._hash(contract),
+            "seed_hash": source_record._hash(seed), "audit": result}
+
+
 def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
     """重转入口：用库内 story_raw + H3 字段重跑 H3a/H3b，刷新契约后再扩写。
 
@@ -2138,6 +2179,12 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
         dialogue_seed=seed_list if isinstance(seed_list, list) else [],
         conflict_core=remapped_core,
     )
+    source_mapping_audit = _audit_rebuilt_source_mapping(
+        row, h3=h3, contract=h3a,
+        seed=seed_list if isinstance(seed_list, list) else [],
+        seed_metadata=h3b, source_title=source_title,
+        conflict_core=remapped_core,
+    )
     patch: dict[str, Any] = {
         "scene_contract": h3a,
         "contract_confidence": h3a.get("contract_confidence"),
@@ -2152,6 +2199,8 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
         "dialogue_confidence": h3b.get("dialogue_confidence"),
         "banned_literals": banned,
     }
+    if source_mapping_audit is not None:
+        patch["gold_chat_rebuilt_source_audit"] = source_mapping_audit
     if adaptation_digest:
         patch["gold_chat_adaptation_contract_sha256"] = adaptation_digest
         patch["beat"] = payload.get("beat") or []
