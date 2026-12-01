@@ -1643,6 +1643,7 @@ _FACT_MATERIAL_SEED_SYSTEM = (
     "原片一句问题只保留原发起者，不能为对话流畅或让第二个孩子出声新增提问、回答、否认、警告、承诺或新结局。"
     "素材模式material_plan=true时原有单孩可保留单孩；正式模式material_plan不为true时，将已有儿童对白功能自然分给昭昭、灿灿。"
     "原孩子只有一个素材单元时，可把其中已有的独立分句按原序拆给两孩，source_refs仍指向同一原始事实；不能新造问题或答案。"
+    "分配依据是发言功能，不按奇偶行换人。责任、受伤、既有经历、物权与第一人称认错仍归原当事人，不能分给另一孩子冒认。"
     "家长原有发言仍归家长；动作直接标material_kind=action，不强写口播。"
     "speech单元的intent只保留原有发言语义，不夹带说完转身跑、走过去、实际拥抱等伴随动作。"
     "伴随画面动作另列material_kind=action单元，仍引用原事实source_refs，不新增发言或事件。"
@@ -2010,10 +2011,10 @@ def build_scene_contract(
                 if isinstance(beat, dict):
                     beat["min_turns"] = 1
         if source_grounded and source_role_ledger and not material_plan:
-            from .source_record import split_existing_child_units, child_dialogue_aliases
-            data["beat_chain"], split_positions = split_existing_child_units(
-                data.get("beat_chain") or [], source_role_ledger, data.get("source_role_cast") or {})
-            if split_positions or child_dialogue_aliases(source_role_ledger, data.get("source_role_cast") or {}):
+            from .source_record import child_dialogue_aliases
+            # Source event owners remain unchanged. H3b may distribute supported
+            # speech functions semantically; alternating indices moves private facts.
+            if child_dialogue_aliases(source_role_ledger, data.get("source_role_cast") or {}):
                 data["characters"] = list(dict.fromkeys([*(data.get("characters") or []), "昭昭", "灿灿"]))
         errors = validate_scene(data)
         if source_grounded:
@@ -2312,11 +2313,6 @@ def build_dialogue_seed(
             if own and all(beat.get("witness_only") is True for beat in own):
                 seed = [{**row, "source_origin": "synthetic"} if row.get("speaker") == kid else row
                         for row in seed]
-    if source_grounded and role_ledger and not material_plan:
-        from .source_record import split_existing_child_units
-        seed, split_positions = split_existing_child_units(seed, role_ledger, contract.get("source_role_cast") or {})
-        if split_positions:
-            data["source_child_dialogue_redistributed_rows"] = split_positions
     if source_grounded and not material_plan and not {"昭昭", "灿灿"}.issubset(
         {row.get("speaker") for row in seed if isinstance(row, dict)}
     ):
@@ -2325,6 +2321,8 @@ def build_dialogue_seed(
                 video_title=video_title, source_transcript=source_transcript, _child_split_repaired=True,
                 source_feedback=source_feedback + "\n【双孩素材分配返修，只此一次】保留原孩子所有不同对白意图与问答顺序，"
                     "把其已有素材单元自然分给昭昭、灿灿；不增加旁观空话或新事实，不转移家长台词。"
+                    "按发言功能和上下文分配，不按奇偶行换人。责任、受伤、既有经历、物权与第一人称认错仍归原当事人；"
+                    "另一孩子可承接原有共享观察、评价、请求或现有独立分句，不能冒认他人的私有经历。"
                     "上一版实际种子：" + json.dumps(seed, ensure_ascii=False))
         raise SourceRejected("H3b source_mapping_unavailable: 已有儿童素材未能自然分给两孩，未补写新剧情",
             diagnostics={"stage":"H3b","candidate_seed":seed,"source_role_cast":contract.get("source_role_cast")})

@@ -274,27 +274,6 @@ def child_dialogue_aliases(ledger: dict[str, Any], cast: dict[str, str]) -> dict
     return {"昭昭": owner, "灿灿": owner}
 
 
-def split_existing_child_units(rows: list[Any], ledger: dict[str, Any], cast: dict[str, str]) -> tuple[list[Any], list[int]]:
-    """Distribute existing child units; never invent text, duplicate a unit or move a parent."""
-    aliases = child_dialogue_aliases(ledger, cast)
-    if not aliases:
-        return rows, []
-    owned = [i for i, row in enumerate(rows) if isinstance(row, dict) and row.get("speaker") in aliases]
-    speakers = {rows[i]["speaker"] for i in owned}
-    if len(owned) < 2 or len(speakers) != 1:
-        return rows, []
-    primary = next(iter(speakers))
-    other = "灿灿" if primary == "昭昭" else "昭昭"
-    result = list(rows); changed = []
-    for index in owned[1::2]:
-        row = rows[index]
-        if row.get("addressee") == other or row.get("material_kind") == "action":
-            continue
-        result[index] = {**row, "speaker": other}
-        changed.append(index)
-    return result, changed
-
-
 def cast_note(ledger: dict[str, Any], cast: dict[str, str]) -> str:
     """Render only the validated actor assignment; prose cannot contradict the cast graph."""
     rows = []

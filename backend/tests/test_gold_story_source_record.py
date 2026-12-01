@@ -401,28 +401,6 @@ def test_child_dialogue_split_never_merges_another_owner_or_changes_legacy(case)
     assert source.child_dialogue_aliases(ledger,cast)=={}
 
 
-def test_single_child_units_are_only_redistributed_never_added_or_parent_rebound():
-    ledger=source.compile_ledger(record());cast={"S1":"妈妈","S2":"昭昭"}
-    rows=[{"speaker":"妈妈","intent":"我考了16分"},
-          {"speaker":"昭昭","intent":"妈妈多少分","source_refs":[1]},
-          {"speaker":"昭昭","intent":"原来是16分","source_refs":[1]},
-          {"speaker":"妈妈","intent":"我进房间了"}]
-    before=copy.deepcopy(rows);result,changed=source.split_existing_child_units(rows,ledger,cast)
-    assert changed==[2] and result[2]["speaker"]=="灿灿"
-    assert [r["intent"] for r in result]==[r["intent"] for r in before]
-    assert result[0]==before[0] and result[3]==before[3] and len(result)==len(before) and rows==before
-
-
-def test_child_split_does_not_move_explicit_action_units_or_self_address():
-    ledger=source.compile_ledger(record());cast={"S1":"妈妈","S2":"昭昭"}
-    rows=[{"speaker":"昭昭","intent":"一句原话"},
-          {"speaker":"昭昭","intent":"跑开","material_kind":"action"},
-          {"speaker":"昭昭","intent":"一句原话"},
-          {"speaker":"昭昭","intent":"另一句","addressee":"灿灿"}]
-    result,changed=source.split_existing_child_units(rows,ledger,cast)
-    assert changed==[] and result==rows
-
-
 def test_single_child_material_has_no_ghost_shared_cast():
     ledger=source.compile_ledger(record())
     result=source.audit_payload({"dialogue_seed":[{"speaker":"昭昭","intent":"妈妈多少分"}]},
@@ -585,7 +563,7 @@ def test_formal_source_seed_uses_fact_material_protocol_and_preserves_action_typ
     from app.services.gold_story.collect import llm
     ledger=source.compile_ledger(record())
     rows=[{"speaker":"昭昭","intent":"妈妈，原来你考了16分。","material_kind":"speech","source_refs":[1]},
-          {"speaker":"昭昭","intent":"我知道了，是16分。","material_kind":"speech","source_refs":[1]},
+          {"speaker":"灿灿","intent":"我知道了，是16分。","material_kind":"speech","source_refs":[1]},
           {"speaker":"妈妈","intent":"对，确认是16分。","material_kind":"speech","source_refs":[2]},
           {"speaker":"妈妈","intent":"躲进房间","material_kind":"action","source_refs":[2]}]
     contract={"material_plan":False,"source_grounded":True,"source_role_ledger":ledger,
@@ -605,7 +583,7 @@ def test_formal_source_seed_uses_fact_material_protocol_and_preserves_action_typ
 
 
 @pytest.mark.parametrize("second_unit_kind", ["speech", "action"])
-def test_formal_contract_adds_secondary_child_from_actual_split_not_model_flag(monkeypatch, second_unit_kind):
+def test_formal_contract_allows_two_child_dialogue_without_reassigning_event_owners(monkeypatch, second_unit_kind):
     from app.services.gold_story.collect import llm
     ledger=source.compile_ledger(record())
     proposal={"source_role_cast":{"S1":"妈妈","S2":"昭昭"},"characters":["妈妈","昭昭"],
@@ -622,6 +600,7 @@ def test_formal_contract_adds_secondary_child_from_actual_split_not_model_flag(m
     assert {"昭昭","灿灿"}.issubset(result["characters"])
     assert len(result["beat_chain"])==len(proposal["beat_chain"])
     assert [row["intent"] for row in result["beat_chain"]]==[row["intent"] for row in proposal["beat_chain"]]
+    assert [row["speaker"] for row in result["beat_chain"]]==[row["speaker"] for row in proposal["beat_chain"]]
 
 
 def test_source_seed_protocol_selection_is_shared_by_primary_and_fact_retry():
@@ -653,3 +632,24 @@ def test_formal_single_child_unit_can_split_existing_clauses_on_targeted_retry(m
     assert [row["intent"] for row in result["dialogue_seed"]]==[row["intent"] for row in split]
     assert result["dialogue_seed"][0]["source_refs"]==result["dialogue_seed"][1]["source_refs"]==[1]
     assert {row["speaker"] for row in result["dialogue_seed"]}>={"昭昭","灿灿"}
+
+
+def test_formal_single_child_seed_requires_semantic_redistribution_not_odd_even_owner_swap(monkeypatch):
+    from app.services.gold_story.collect import llm
+    ledger=source.compile_ledger(record())
+    contract={"source_grounded":True,"material_plan":False,"source_role_ledger":ledger,
+              "source_role_cast":{"S1":"妈妈","S2":"昭昭"},"characters":["妈妈","昭昭","灿灿"],
+              "mom_lines_max":2,"closing_intent":"承认责任","beat_chain":[]}
+    rows=[{"speaker":"昭昭","intent":"妈妈你先听我说。","material_kind":"speech","source_refs":[1]},
+          {"speaker":"昭昭","intent":"是我先惹妈妈生气的。","material_kind":"speech","source_refs":[1]},
+          {"speaker":"妈妈","intent":"知道错就好。","material_kind":"speech","source_refs":[2]}]
+    before=copy.deepcopy(rows);calls=[]
+    def chat(system,user,**kwargs):
+        calls.append(user)
+        return {"dialogue_seed":copy.deepcopy(rows),"dialogue_confidence":.9}
+    monkeypatch.setattr(llm,"_chat_json",chat);monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
+    with pytest.raises(llm.SourceRejected,match="未能自然分给两孩") as caught:
+        llm.build_dialogue_seed(story_raw="孩子承认是自己先惹妈妈生气。",h3={},scene_contract=contract)
+    assert len(calls)==2 and "不能冒认他人的私有经历" in calls[1]
+    assert caught.value.diagnostics["candidate_seed"][1]["speaker"]=="昭昭"
+    assert rows==before
