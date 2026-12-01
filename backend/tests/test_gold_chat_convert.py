@@ -7151,3 +7151,32 @@ def test_native_g_audit_accepts_indexed_proof_with_actual_quotes(monkeypatch):
     gex._audit_source_g_structure(story)
     assert len(calls)==1 and "evidence_catalog" in calls[0]
     assert story["gold_g_source_structure"]["items"][1]["quote"]=="好吧我来帮你，"
+
+
+@pytest.mark.parametrize("reaction", ["再过五十七年", "昭昭你还真就只选爸爸呀"])
+def test_non_template_generated_reaction_keeps_synthetic_origin_across_planning(reaction):
+    from copy import deepcopy
+    from app.services.gold_story.scene import mark_seed_source_origins
+    speakers=["妈妈","昭昭","灿灿","昭昭","妈妈","昭昭","灿灿","昭昭","妈妈","昭昭","灿灿","妈妈"]
+    seed=[{"speaker":sp,"intent":f"第{i}个原始具体问答内容"} for i,sp in enumerate(speakers,1)]
+    seed[2].update(intent=reaction,source_origin="synthetic")
+    before=deepcopy(seed)
+    marked=mark_seed_source_origins(seed,"母亲和孩子讨论原有问题。")
+    assert marked[2]["source_origin"]=="synthetic" and seed==before
+    assert marked==mark_seed_source_origins(marked,"母亲和孩子讨论原有问题。")
+    beats=[{"beat":i,"speaker":s["speaker"],"intent":s["intent"]} for i,s in enumerate(seed,1)]
+    beats[2]["witness_only"]=True
+    contract={"story_type":"N","characters":["妈妈","昭昭","灿灿"],"mom_lines_max":4}
+    plan=gex._source_plan_skeleton(contract,beats,marked)
+    mapping={str(i):[ref for row in plan if row["beat"]==i for ref in row["source_seed_ids"]] for i in range(1,13)}
+    _,errors=gex._validate_source_line_plan({"lines":plan,"beat_sources":mapping},scene_contract=contract,
+                                         beat_chain=beats,seed=marked,validate_intents=False)
+    assert not errors
+    assert plan[2]["role"]=="reaction" and plan[2]["source_seed_ids"]==[]
+    assert sorted(ref for row in plan for ref in row["source_seed_ids"])==[i for i in range(1,13) if i!=3]
+
+
+def test_model_self_claim_of_literal_source_is_still_not_trusted():
+    from app.services.gold_story.scene import mark_seed_source_origins
+    seed=[{"speaker":"灿灿","intent":"新编的旁观表态","source_origin":"source"}]
+    assert "source_origin" not in mark_seed_source_origins(seed,"不同的原始故事内容")[0]

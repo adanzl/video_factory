@@ -646,11 +646,14 @@ def mark_seed_source_origins(seed: list[Any], story_raw: str) -> list[Any]:
             result.append(item)
             continue
         row = dict(item)
-        row.pop("source_origin", None)  # 标记由程序重算，不相信模型自报来源。
+        previous_origin = row.pop("source_origin", None)  # 不相信模型自报为原文内容。
         text = re.sub(r"[\W_]+", "", str(row.get("intent") or ""))
         matched = [prefix for prefix in prefixes if prefix in text]
         if matched:
             row["source_origin"] = "source" if any(prefix in source for prefix in matched) else "synthetic"
+        elif previous_origin == "synthetic":
+            # 已知无来源的生成反应不能因不再命中旧模板而升级为原片内容。
+            row["source_origin"] = "synthetic"
         result.append(row)
     return result
 
