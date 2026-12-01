@@ -132,3 +132,34 @@ def test_provider_refusal_is_not_a_batch_failure_but_other_http_errors_remain_er
     assert "test-key" not in json.dumps(receipt)
     if kind == "rejected":
         assert captured.value.diagnostics["source_video_provider_error"] == receipt["provider_error"]
+
+
+def test_cpu_preparation_slots_limit_only_heavy_work(tmp_path):
+    import concurrent.futures
+    import threading
+    import time
+    lock=threading.Lock();state={"active":0,"peak":0,"finished":0}
+    def work(_index):
+        with media._prepare_slot(tmp_path):
+            with lock:
+                state["active"]+=1;state["peak"]=max(state["peak"],state["active"])
+            time.sleep(.05)
+            with lock:state["active"]-=1;state["finished"]+=1
+    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:list(pool.map(work,range(5)))
+    assert state=={"active":0,"peak":2,"finished":5}
+
+
+def test_transcode_timeout_is_retryable_execution_and_cleans_partial_file(tmp_path,monkeypatch):
+    from app.services.gold_story.collect.pipeline import _execution_failure
+    original=tmp_path/"original.mp4";original.write_bytes(b"synthetic source")
+    monkeypatch.setattr(media,"get_settings",lambda:SimpleNamespace(gold_story_media_workspace=tmp_path/"cache"))
+    monkeypatch.setattr(media,"_probe",lambda _p:{"duration_sec":500,"has_audio":True})
+    def timeout(args,**_kwargs):
+        Path(args[-1]).write_bytes(b"partial output")
+        raise subprocess.TimeoutExpired(args,_kwargs["timeout"])
+    monkeypatch.setattr(media.subprocess,"run",timeout)
+    with pytest.raises(TimeoutError,match="preparation timed out") as caught:
+        media.prepare({"source_id":"synthetic","video_path":str(original)})
+    failure=_execution_failure(caught.value,"source_facts")
+    assert failure["retryable"] is True and failure["failure_kind"]=="execution"
+    assert not list((tmp_path/"cache/source_video").glob("*/*.mp4"))

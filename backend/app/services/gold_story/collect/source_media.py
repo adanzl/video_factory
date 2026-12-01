@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import fcntl
+from contextlib import contextmanager
 import hashlib
 import json
 import math
@@ -41,6 +43,31 @@ def _probe(path: Path) -> dict[str, Any]:
     return {"duration_sec": duration, "has_audio": "audio" in kinds}
 
 
+
+
+@contextmanager
+def _prepare_slot(root: Path):
+    """Bound only CPU-heavy transcodes across processes; model requests stay parallel."""
+    slots = root / "source_video" / ".prepare-slots"
+    slots.mkdir(parents=True, exist_ok=True)
+    started = time.monotonic()
+    while True:
+        for index in range(2):
+            stream = (slots / (str(index) + ".lock")).open("a")
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                stream.close()
+                continue
+            try:
+                yield time.monotonic() - started
+            finally:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                stream.close()
+            return
+        if time.monotonic() - started >= 300:
+            raise TimeoutError("source video CPU preparation slots busy for 300 seconds")
+        time.sleep(0.1)
 
 
 def prepare(descriptor: dict[str, Any]) -> dict[str, Any]:
@@ -104,15 +131,27 @@ def prepare(descriptor: dict[str, Any]) -> dict[str, Any]:
     temporary = directory / (uuid.uuid4().hex + ".mp4")
     # -t is an INPUT duration: an output-side limit would truncate the half-speed clip.
     args = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-            "-ss", str(begin), "-t", str(source_duration), "-i", str(source),
+            "-ss", str(begin), "-t", str(source_duration), "-threads", "4", "-i", str(source),
+            "-filter_threads", "1",
             "-vf", "setpts=2*(PTS-STARTPTS),fps=2,scale=720:720:force_original_aspect_ratio=decrease:force_divisible_by=2",
-            "-c:v", "libx264", "-preset", "fast", "-b:v", str(video_bitrate), "-maxrate", str(video_bitrate),
+            "-c:v", "libx264", "-threads", "2", "-preset", "fast", "-b:v", str(video_bitrate), "-maxrate", str(video_bitrate),
             "-bufsize", str(video_bitrate * 2)]
     if info["has_audio"]:
         args += ["-af", "asetpts=PTS-STARTPTS,atempo=0.5", "-c:a", "aac", "-ac", "1", "-ar", "16000", "-b:a", "32k"]
     args += ["-movflags", "+faststart", str(temporary)]
+    preparation_timeout = max(120, min(300, math.ceil(source_duration * 0.5 + 60)))
+    wait_sec = 0.0
+    transcode_sec = 0.0
     try:
-        subprocess.run(args, capture_output=True, check=True, timeout=120)
+        with _prepare_slot(cfg.gold_story_media_workspace) as wait_sec:
+            started = time.monotonic()
+            try:
+                subprocess.run(args, capture_output=True, check=True, timeout=preparation_timeout)
+            except subprocess.TimeoutExpired as exc:
+                raise TimeoutError(
+                    f"source video preparation timed out after {preparation_timeout} seconds; original duration={source_duration:.2f}s"
+                ) from exc
+            transcode_sec = time.monotonic() - started
         actual = _probe(temporary)
         if abs(actual["duration_sec"] - duration) > 1 or actual["has_audio"] != info["has_audio"]:
             raise ValueError("source video preparation changed media coverage")
@@ -126,7 +165,8 @@ def prepare(descriptor: dict[str, Any]) -> dict[str, Any]:
               "original_duration_sec": source_duration, "original_file_duration_sec": file_duration,
               "prepared_duration_sec": actual["duration_sec"],
               "has_audio": info["has_audio"], "source_stat": list(identity), "playback_speed": 0.5,
-              "original_offset_sec": offset}
+              "original_offset_sec": offset, "prepare_timeout_sec": preparation_timeout, "prepare_wait_sec": round(wait_sec, 3),
+              "transcode_elapsed_sec": round(transcode_sec, 3)}
     metadata.write_text(json.dumps(result, ensure_ascii=False, indent=2))
     descriptor["_prepared"] = result
     return result
