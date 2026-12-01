@@ -79,7 +79,9 @@ def _swap_person_deixis(span: str) -> str:
 
 _PAREN_IN_LINE = re.compile(r"（[^）]*）|\([^)]*\)")
 _RELAY_SPEECH = re.compile(
-    r"(?:妈妈|爸爸)(?:说了|说，|教过|告诉我|说过)|"
+    # A parent after a direction preposition is the recipient, not the
+    # reported speaker: "你对妈妈说了什么" is a direct question.
+    r"(?<![对跟向给])(?<!对着)(?:妈妈|爸爸)(?:说了|说，|教过|告诉我|说过)|"
     r"你上次说的呀|一位(?:妈妈|爸爸)|经验分享|第[一二三四1-4]招"
 )
 _RELAY_PARENT_PREFIX = re.compile(r"^(?:妈妈|爸爸)(?:说了|说过|说)[，,:： ]+")

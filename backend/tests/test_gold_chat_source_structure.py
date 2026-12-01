@@ -844,3 +844,27 @@ def test_empty_followup_response_keeps_prior_working_draft_as_unbound_diagnostic
     with pytest.raises(ValueError,match="非空 fixes") as caught:expand._fix_chat_with_llm(story,"第1句指代须改正",banned_literals=[])
     assert caught.value.partial_candidate["dialogue"][0]["line"]==short
     assert story["dialogue"][0]["line"]=="原"*17+"。" and not hasattr(caught.value,"candidate")
+
+
+
+@pytest.mark.parametrize("line",[
+    "昭昭，你到底对妈妈说了什么，让她无脸见人？",
+    "你跟爸爸说了什么，他怎么这么高兴？",
+    "你向妈妈说过这件事吗？",
+    "你给爸爸说了什么呀？",
+    "你对着妈妈说了什么？",
+])
+def test_parent_recipient_does_not_become_reported_speech(line):
+    from app.services.gold_story.scene import collect_voice_errors
+    assert collect_voice_errors([{"speaker":"爸爸","line":line}])==[]
+
+
+@pytest.mark.parametrize("line",[
+    "妈妈说了，这件事明天再办。",
+    "爸爸说过，饭前要洗手。",
+    "妈妈告诉我，东西就在柜子里。",
+    "这是一位妈妈的经验分享。",
+])
+def test_actual_parent_report_and_exposition_are_still_detected(line):
+    from app.services.gold_story.scene import collect_voice_errors
+    assert any("像转述/论述" in error for error in collect_voice_errors([{"speaker":"昭昭","line":line}]))
