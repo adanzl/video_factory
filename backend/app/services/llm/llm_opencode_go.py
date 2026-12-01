@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from typing import Any
 
 from app.config import get_settings, normalize_opencode_go_base_url
-from app.services.llm.llm_mgr import llm_request_timeout, llm_http_post, llm_call_context
+from app.services.llm.llm_mgr import llm_request_timeout, llm_http_post, llm_call_context, remaining_llm_time
 from app.services.llm.llm_deepseek import (
     DeepSeekClient,
     _build_deepseek_chat_payload,
@@ -16,6 +17,24 @@ from app.services.llm.llm_deepseek import (
 logger = logging.getLogger(__name__)
 
 _opencode_client_cls: type | None = None
+
+
+def _post_with_connect_retry(url: str, **kwargs: Any):
+    """Retry only transport connection failures within the caller's existing deadline."""
+    import requests
+    for attempt in range(1, 4):
+        options = {**kwargs, "timeout": llm_request_timeout()}
+        try:
+            return llm_http_post(url, attempt=attempt,
+                retry_reason="connection_retry" if attempt > 1 else None, **options)
+        except (requests.ConnectTimeout, requests.ConnectionError) as exc:
+            if attempt == 3:
+                raise
+            delay = 2 * attempt
+            remaining_llm_time(reserve=delay + 1)
+            logger.warning("OpenCode Go connection failed; retry=%s/3 error_type=%s", attempt + 1, type(exc).__name__)
+            time.sleep(delay)
+    raise AssertionError("unreachable connection retry")
 
 
 def opencode_visual_review(
@@ -106,7 +125,7 @@ def _opencode_client_class() -> type:
                 }
                 if instruction:
                     body["system"] = instruction
-                resp = llm_http_post(
+                resp = _post_with_connect_retry(
                     native_base + "/messages", provider="opencode_go", operation="text_chat", key_label="go",
                     post=self._requests.post, headers={**headers, "anthropic-version": "2023-06-01"},
                     json=body, timeout=llm_request_timeout(),
@@ -124,7 +143,7 @@ def _opencode_client_class() -> type:
                 if stop not in {"end_turn", "stop_sequence"}:
                     raise ValueError("Qwen native response has invalid stop reason")
                 return content, "stop"
-            resp = llm_http_post(
+            resp = _post_with_connect_retry(
                 f"{self._base_url}/chat/completions",
                 provider="opencode_go", operation="text_chat", key_label="go", post=self._requests.post,
                 headers=headers,
@@ -179,7 +198,7 @@ def _opencode_client_class() -> type:
                 "User-Agent": self._user_agent,
                 "x-opencode-session": f"vf-{hashlib.sha256(session_seed.encode()).hexdigest()[:32]}",
             }
-            resp = llm_http_post(
+            resp = _post_with_connect_retry(
                 f"{self._base_url}/chat/completions",
                 provider="opencode_go", operation="text_chat", key_label="go", post=self._requests.post,
                 headers=headers,
