@@ -849,6 +849,9 @@ def resolve_structure_row(row: dict[str, Any]) -> tuple[dict[str, Any], list[str
     out = dict(row)
     payload = cast(dict[str, Any], out.get("payload") or {})
     payload = copy.deepcopy(payload)
+    if payload.get("source_flow_version") == "source_facts_v1":
+        out["payload"] = payload
+        return out, notes
 
     blob = classification_blob(
         story_raw=str(payload.get("story_raw") or ""),

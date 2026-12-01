@@ -10,6 +10,7 @@ export interface GoldChatListItem {
   title: string;
   bili_title?: string;
   status: string;
+  review_outcome?: { kind: string; label: string } | null;
   mechanism: string;
   structure_type: string;
   conflict_core?: string;
@@ -59,6 +60,8 @@ export interface GoldChatPayload {
 }
 
 export interface GoldStoryAudit {
+  reason_category?: string;
+  reason_label?: string;
   pass?: boolean;
   stage?: string;
   reject_reasons?: string[];

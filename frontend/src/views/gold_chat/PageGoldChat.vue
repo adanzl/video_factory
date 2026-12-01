@@ -328,7 +328,7 @@ function formatStoryStatus(status: string): string {
   if (status === "processing") return "处理中";
   if (status === "failed") return "处理失败";
   if (status === "active") return "通过";
-  if (status === "rejected") return "审核未过";
+  if (status === "rejected") return "未入选";
   if (status === "archived") return "归档";
   if (status === "promoted") return "晋升";
   if (status === "retired") return "淘汰";
@@ -465,7 +465,7 @@ function getRowStatus(row: GoldChatListItem): {
     const idx = reimportWorkIndex(row);
     if (idx >= 0 && idx < reimportProcessed.value) {
       return {
-        label: row.status === "failed" ? formatCollectionFailure(row.collect_error?.stage) : formatStoryStatus(row.status),
+        label: row.status === "failed" ? formatCollectionFailure(row.collect_error?.stage) : (row.status === "rejected" ? row.review_outcome?.label : undefined) || formatStoryStatus(row.status),
         type: statusTagType(row.status),
       };
     }
@@ -477,7 +477,7 @@ function getRowStatus(row: GoldChatListItem): {
     }
   }
   return {
-    label: row.status === "failed" ? formatCollectionFailure(row.collect_error?.stage) : formatStoryStatus(row.status),
+    label: row.status === "failed" ? formatCollectionFailure(row.collect_error?.stage) : (row.status === "rejected" ? row.review_outcome?.label : undefined) || formatStoryStatus(row.status),
     type: statusTagType(row.status),
   };
 }

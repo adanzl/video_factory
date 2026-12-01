@@ -6951,3 +6951,18 @@ def test_verified_source_ledger_is_forwarded_and_forbids_beat_only_fallback(monk
     with pytest.raises(llm.ModelOutputError,match="source binding unavailable"):
         gc._rebuild_h3a_h3b_on_convert(row)
     assert len(called)==1
+
+
+def test_material_collection_contract_is_rebuilt_before_formal_dialogue(monkeypatch):
+    from app.services.gold_story.collect import llm
+    row=_verified_source_ledger_row()
+    row["payload"]["scene_contract"]["material_plan"]=True
+    called=[]
+    def rebuild(**kwargs):
+        called.append(kwargs)
+        assert kwargs.get("material_plan",False) is False
+        raise llm.ModelOutputError("formal rebuild required")
+    monkeypatch.setattr(llm,"build_scene_contract",rebuild)
+    with pytest.raises(llm.ModelOutputError,match="formal rebuild required"):
+        gc._rebuild_h3a_h3b_on_convert(row)
+    assert len(called)==1

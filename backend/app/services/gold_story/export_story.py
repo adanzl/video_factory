@@ -9,6 +9,7 @@ from typing import Any, cast
 from app.config import Config
 from app.services.gold_story.transcript import format_transcript_display
 from app.services.gold_story.scene import format_scene_block
+from app.services.gold_story.review_outcome import review_outcome
 
 
 def story_export_dir(config: Config | None = None) -> Path:
@@ -210,6 +211,7 @@ def export_story_files(
         "dialogue_confidence": payload.get("dialogue_confidence"),
         "status": row.get("status"),
         "audit": payload.get("audit"),
+        "review_outcome": review_outcome(payload) if row.get("status") == "rejected" else None,
     }
     out_dir = story_export_dir(config)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -237,6 +239,9 @@ def export_story_files(
         f"- 弹幕笑密度: {export.get('danmaku_laugh_ratio')}",
         f"- 热评笑反应: {export.get('comment_laugh_ratio')}",
     ]
+    outcome = export.get("review_outcome")
+    if isinstance(outcome, dict):
+        md_lines.append("- 未入选类型: " + str(outcome.get("label") or "审核未通过"))
     generation_state = payload.get("candidate_generation_state")
     if generation_state in {"previous_attempt", "not_generated"}:
         md_lines.append("- 候选稿：本轮未生成新候选；已有结构和种子仅作历史参考。")

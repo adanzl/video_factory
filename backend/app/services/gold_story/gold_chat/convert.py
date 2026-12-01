@@ -1920,6 +1920,7 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
     # 只有契约缺失/校验不过时才重建。
     existing_contract = payload.get("scene_contract")
     if (isinstance(existing_contract, dict) and existing_contract.get("beat_chain")
+            and existing_contract.get("material_plan") is not True
             and not row.get("_gold_chat_rebuild_contract")):
         from app.services.gold_story.scene import (
             enforce_two_kid_cast,

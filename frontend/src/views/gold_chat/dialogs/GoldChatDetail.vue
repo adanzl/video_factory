@@ -490,7 +490,7 @@ const auditBlock = computed<GoldStoryAudit | null>(() => {
 
 const auditTitle = computed(() => {
   if (detail.value?.status === "archived") return "已归档";
-  if (detail.value?.status === "rejected") return "已驳回";
+  if (detail.value?.status === "rejected") return auditBlock.value?.reason_label || "审核未通过";
   if (auditBlock.value?.pass === false) return "机审未通过";
   return "机审";
 });

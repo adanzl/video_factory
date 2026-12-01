@@ -861,3 +861,11 @@ def test_domination_ignores_daily_da_phrases():
         assert not _RE_DOMINATION.search(text), text
     for text in ("他打了我", "两个人打起来了", "一巴掌", "压制住他"):
         assert _RE_DOMINATION.search(text), text
+
+
+def test_fixed_source_fact_row_keeps_semantic_classification_and_confidence():
+    from app.services.gold_story.structure_resolve import resolve_structure_row
+    row={"mechanism":"M14","structure_type":"P","payload":{"source_flow_version":"source_facts_v1",
+         "story_raw":"语义已由完整原片事实审定，不要求命中特定整蛊词。","structure_confidence":.82}}
+    result,notes=resolve_structure_row(row)
+    assert result==row and notes==[]

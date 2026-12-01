@@ -394,6 +394,7 @@ def process_candidate(
                 source_transcript=transcript_for_h2,
                 source_grounded=True,
                 source_role_ledger=role_ledger,
+                material_plan=True,
             )
             h3, sync_notes = sync_h3_from_scene_contract(
                 h3, h3a, story_raw=str(h2.get("story_raw") or "")
@@ -473,7 +474,7 @@ def process_candidate(
             config=cfg,
         )
         core_review = audit.get("llm") or {}
-        if (not audit.get("pass") and core_review.get("source_age_compatible") is True
+        if (not audit.get("pass")
                 and (core_review.get("core_event_supported") is False
                      or core_review.get("mapped_roles_age_compatible") is False)):
             core_feedback = str(core_review.get("core_event_reason") or "核心事实与来源不符")

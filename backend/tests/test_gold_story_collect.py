@@ -1491,7 +1491,7 @@ def test_collection_exhausted_retry_distinguishes_content_from_execution(monkeyp
 
 
 @pytest.mark.parametrize('repair_scope', ['structure', 'contract', 'seed'])
-@pytest.mark.parametrize('recover,age_ok', [(True, True), (False, True), (True, False)])
+@pytest.mark.parametrize('recover,age_ok', [(True, True), (False, True), (True, False), (False, False)])
 @pytest.mark.parametrize('core_ok,mapped_ok', [(False, True), (True, False), (False, False)])
 def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_path, monkeypatch, recover, age_ok, core_ok, mapped_ok, repair_scope):
     from app.config import Config
@@ -1531,7 +1531,7 @@ def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_pa
         audits.append(kwargs)
         passed = len(audits) == 2 and recover
         return {'pass': passed, 'llm': {'core_event_supported': passed or core_ok,
-            'repair_scope': repair_scope, 'core_event_reason': '把承诺收书写成已经收完' + '长事实说明' * 600, 'source_age_compatible': age_ok,
+            'repair_scope': repair_scope, 'core_event_reason': '把承诺收书写成已经收完' + '长事实说明' * 600, 'source_age_compatible': passed or age_ok,
             'mapped_roles_age_compatible': passed or mapped_ok,
             'age_reason': '父母训导不应转给孩子', 'source_age_evidence': '爸爸：先写完题',
             'mapped_age_evidence': '灿灿：先写完题'}}
@@ -1547,18 +1547,17 @@ def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_pa
     _set_source(monkeypatch, source)
     result = p.process_candidate(candidate, config=cfg, skip_transcript=True, overwrite_existing=True,
         existing_row={'id': 123, 'payload': {}}, clip_transcript={'transcript_path': str(path), 'source_clip': {}})
-    assert len(audits) == (2 if age_ok else 1)
+    assert len(audits) == 2
     effective_scope = 'contract' if not mapped_ok and repair_scope == 'seed' else repair_scope
-    assert len(feedback) == (2 if age_ok and effective_scope == 'structure' else 1)
+    assert len(feedback) == (2 if effective_scope == 'structure' else 1)
     assert feedback[0] == ''
-    assert len(contract_feedback) == (2 if age_ok and effective_scope != 'seed' else 1)
-    assert len(seed_feedback) == (2 if age_ok else 1)
-    if age_ok:
-        assert '把承诺收书写成已经收完' in seed_feedback[1]
-        if not mapped_ok:
-            assert '爸爸：先写完题' in seed_feedback[1][:2000] and '灿灿：先写完题' in seed_feedback[1][:2000]
-    assert result['action'] == ('ok' if recover and age_ok else 'reject')
-    assert len(saved) == int(recover and age_ok)
+    assert len(contract_feedback) == (2 if effective_scope != 'seed' else 1)
+    assert len(seed_feedback) == 2
+    assert '把承诺收书写成已经收完' in seed_feedback[1]
+    if not mapped_ok:
+        assert '爸爸：先写完题' in seed_feedback[1][:2000] and '灿灿：先写完题' in seed_feedback[1][:2000]
+    assert result['action'] == ('ok' if recover else 'reject')
+    assert len(saved) == int(recover)
 
 
 @pytest.mark.parametrize('first_failure', [

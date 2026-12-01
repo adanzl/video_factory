@@ -393,6 +393,9 @@ def _row_to_list_item(row: dict[str, Any], *, config: Config) -> dict[str, Any]:
     if collect_error is not None:
         out["collect_error"] = collect_error
     out["gold_chat_converting"] = gold_chat_converting_from_payload(payload)
+    if row.get("status") == "rejected":
+        from .review_outcome import review_outcome
+        out["review_outcome"] = review_outcome(payload)
     return out
 
 
@@ -448,6 +451,11 @@ def _row_to_audit_summary(payload: dict[str, Any] | None) -> dict[str, Any] | No
     if passed is None and not reasons and not note and not stage:
         return None
     summary: dict[str, Any] = {}
+    from .review_outcome import review_outcome
+    outcome = review_outcome(payload)
+    if outcome:
+        summary["reason_category"] = outcome["kind"]
+        summary["reason_label"] = outcome["label"]
     if passed is not None:
         summary["pass"] = bool(passed)
     if stage:

@@ -379,6 +379,7 @@ def test_single_child_dialogue_split_keeps_source_identity_and_original_facts(pr
     assert [row["actor"] for row in result["candidate"]["dialogue_seed"]]==["S2","S2","S1"]
     assert result["adaptation_actors"]==[]
     assert result["child_dialogue_split"]["actor_aliases"]=={"昭昭":"S2","灿灿":"S2"}
+    assert result["actor_cast"]["S2"]==["昭昭","灿灿"]
     assert ledger==before
     assert result["candidate"]["dialogue_seed"][0]["intent_or_action"]=="妈妈你考了多少分？"
 
@@ -398,3 +399,33 @@ def test_child_dialogue_split_never_merges_another_owner_or_changes_legacy(case)
     elif case=="second_actor_already_cast":ledger["roles"]["S3"]={"kind":"adult_other"};cast["S3"]="灿灿"
     else:ledger["source_actor_registry"]=False
     assert source.child_dialogue_aliases(ledger,cast)=={}
+
+
+def test_single_child_units_are_only_redistributed_never_added_or_parent_rebound():
+    ledger=source.compile_ledger(record());cast={"S1":"妈妈","S2":"昭昭"}
+    rows=[{"speaker":"妈妈","intent":"我考了16分"},
+          {"speaker":"昭昭","intent":"妈妈多少分","source_refs":[1]},
+          {"speaker":"昭昭","intent":"原来是16分","source_refs":[1]},
+          {"speaker":"妈妈","intent":"我进房间了"}]
+    before=copy.deepcopy(rows);result,changed=source.split_existing_child_units(rows,ledger,cast)
+    assert changed==[2] and result[2]["speaker"]=="灿灿"
+    assert [r["intent"] for r in result]==[r["intent"] for r in before]
+    assert result[0]==before[0] and result[3]==before[3] and len(result)==len(before) and rows==before
+
+
+def test_child_split_does_not_move_explicit_action_units_or_self_address():
+    ledger=source.compile_ledger(record());cast={"S1":"妈妈","S2":"昭昭"}
+    rows=[{"speaker":"昭昭","intent":"一句原话"},
+          {"speaker":"昭昭","intent":"跑开","material_kind":"action"},
+          {"speaker":"昭昭","intent":"一句原话"},
+          {"speaker":"昭昭","intent":"另一句","addressee":"灿灿"}]
+    result,changed=source.split_existing_child_units(rows,ledger,cast)
+    assert changed==[] and result==rows
+
+
+def test_single_child_material_has_no_ghost_shared_cast():
+    ledger=source.compile_ledger(record())
+    result=source.audit_payload({"dialogue_seed":[{"speaker":"昭昭","intent":"妈妈多少分"}]},
+        {"source_role_ledger":ledger,"source_role_cast":{"S1":"妈妈","S2":"昭昭"}})
+    assert result["child_dialogue_split"]=={}
+    assert result["actor_cast"]["S2"]=="昭昭" and "灿灿" not in result["actor_aliases"]

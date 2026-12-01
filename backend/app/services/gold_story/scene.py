@@ -4255,6 +4255,7 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
     errors: list[str] = []
     if not isinstance(contract, dict):
         return ["scene_contract_missing"]
+    material_plan = contract.get("material_plan") is True and (contract.get("source_role_ledger") or {}).get("source_actor_registry") is True
     chars = contract.get("characters") or []
     if not isinstance(chars, list) or not chars:
         errors.append("scene_contract_characters_empty")
@@ -4291,7 +4292,7 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
                 else:
                     declared_turns.append(turn)
         # 归一化后每拍都带 min_turns；此时校验契约能否撑起正文最少句数。
-        if len(declared_turns) == len(chain):
+        if not material_plan and len(declared_turns) == len(chain):
             total_turns = sum(declared_turns)
             if total_turns < DIALOGUE_TURNS_MIN:
                 errors.append(
@@ -4308,7 +4309,7 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
         last = chain[-1] if chain else None
         if isinstance(last, dict):
             last_intent = str(last.get("intent") or last.get("beat") or "").strip()
-            if is_terminal_no_reply_intent(last_intent):
+            if not material_plan and is_terminal_no_reply_intent(last_intent):
                 errors.append("beat_chain_terminal_no_reply_not_dialogue")
     source_type = str(contract.get("source_type") or "").strip().lower()
     if source_type == "tutorial":

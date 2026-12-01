@@ -244,13 +244,40 @@ def child_dialogue_aliases(ledger: dict[str, Any], cast: dict[str, str]) -> dict
     return {"昭昭": owner, "灿灿": owner}
 
 
+def split_existing_child_units(rows: list[Any], ledger: dict[str, Any], cast: dict[str, str]) -> tuple[list[Any], list[int]]:
+    """Distribute existing child units; never invent text, duplicate a unit or move a parent."""
+    aliases = child_dialogue_aliases(ledger, cast)
+    if not aliases:
+        return rows, []
+    owned = [i for i, row in enumerate(rows) if isinstance(row, dict) and row.get("speaker") in aliases]
+    speakers = {rows[i]["speaker"] for i in owned}
+    if len(owned) < 2 or len(speakers) != 1:
+        return rows, []
+    primary = next(iter(speakers))
+    other = "灿灿" if primary == "昭昭" else "昭昭"
+    result = list(rows); changed = []
+    for index in owned[1::2]:
+        row = rows[index]
+        if row.get("addressee") == other or row.get("material_kind") == "action":
+            continue
+        result[index] = {**row, "speaker": other}
+        changed.append(index)
+    return result, changed
+
+
 def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str, Any]:
     """Canonical source IDs make actor ownership directly comparable, without a new inference."""
     ledger = contract["source_role_ledger"]
     source_cast = contract.get("source_role_cast") or {}
     inverse = {actor: owner for owner, actor in source_cast.items()}
     child_aliases = child_dialogue_aliases(ledger, source_cast)
+    present_children = {row.get("speaker") for row in payload.get("dialogue_seed", []) if isinstance(row, dict)}
+    if not {"昭昭", "灿灿"}.issubset(present_children):
+        child_aliases = {}
     inverse.update(child_aliases)
+    effective_cast: dict[str, Any] = dict(source_cast)
+    for owner in set(child_aliases.values()):
+        effective_cast[owner] = [name for name, source in child_aliases.items() if source == owner]
     adaptation=[]
     for name in ("昭昭","灿灿"):
         rows=[row for row in payload.get("dialogue_seed",[]) if isinstance(row,dict) and row.get("speaker")==name]
@@ -284,7 +311,7 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
                               "actor_ids":row.get("fact_actor_ids", [])} for row in ledger["turns"]],
             "required_fact_ids":ledger["required_source_lines"], "closing_fact_ids":ledger["closing_turn_ids"],
             "candidate":canonical({key:value for key,value in payload.items() if key not in {"transcript", "story_raw"}}),
-            "actor_cast":source_cast}
+            "actor_cast":effective_cast}
 
 
 def repair_scope(findings: dict[str, Any]) -> str:

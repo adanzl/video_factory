@@ -1067,3 +1067,28 @@ def test_unarchive_rejected_source_does_not_make_it_active(app_ctx):
     assert body["restored"] == 1
     row = repo_gold_story.get_story(gid)
     assert row["status"] == "rejected" and row["payload"]["audit"] == audit
+
+
+@pytest.mark.parametrize("reason,label,kind", [
+    ("H3a source_mapping_unavailable: source_contract_two_kids_missing", "改编未完成", "adaptation_incomplete"),
+    ("auto_score_below_threshold:0.49<0.51", "未达选用分", "below_selection_score"),
+    ("source_video_provider_blocked: unavailable", "模型服务拦截", "supplier_blocked"),
+    ("H3 rejected structure_confidence=0.35", "结构匹配未通过", "structure_unmatched"),
+])
+def test_review_outcome_matches_list_detail_json_and_markdown(app_ctx,tmp_path,reason,label,kind):
+    import json
+    from app.config import Config
+    from app.services.gold_story.export_story import export_story_files
+    gid=int(_insert_sample(app_ctx)["id"])
+    repo_gold_story.update_story_status(gid,status="rejected",audit={"pass":False,"reject_reasons":[reason]})
+    client=app_ctx.test_client()
+    detail=client.get(f"/v_factory/api/gold_chat/get?id={gid}").get_json()
+    items=client.get("/v_factory/api/gold_chat/list").get_json()["items"]
+    item=next(r for r in items if r["id"]==gid)
+    assert item["review_outcome"]=={"kind":kind,"label":label}
+    assert detail["audit"]["reason_category"]==kind and detail["audit"]["reason_label"]==label
+    cfg=Config();cfg.gold_story_transcript_dir=tmp_path/"transcripts"
+    row=repo_gold_story.get_story(gid)
+    paths=export_story_files(source_id=row["source_id"],row=row,config=cfg)
+    assert json.loads(__import__('pathlib').Path(paths["json"]).read_text())["review_outcome"]==item["review_outcome"]
+    assert label in __import__('pathlib').Path(paths["markdown"]).read_text()
