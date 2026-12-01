@@ -75,3 +75,40 @@ def test_persistent_rate_limit_is_bounded_to_three_requests(monkeypatch):
     monkeypatch.setattr(go.time,"sleep",waits.append)
     assert go._post_with_connect_retry("https://example.test") is limited
     assert len(calls)==3 and waits==[15.0,15.0]
+
+
+def test_chat_read_timeout_retries_identical_request_without_replaying_upstream(monkeypatch):
+    calls=[];waits=[];success=object()
+    body={"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"same source stage"}]}
+    def post(url,**kwargs):
+        calls.append((url,kwargs))
+        if len(calls)<3:raise requests.ReadTimeout("transient read timeout")
+        return success
+    monkeypatch.setattr(go,"llm_http_post",post);monkeypatch.setattr(go,"llm_request_timeout",lambda:(10,60))
+    monkeypatch.setattr(go,"remaining_llm_time",lambda **kw:180);monkeypatch.setattr(go.time,"sleep",waits.append)
+    assert go._post_with_connect_retry("https://example.test/chat/completions",json=body,headers={"x-opencode-session":"same"}) is success
+    assert len(calls)==3 and waits==[2,4]
+    assert all(call[1]["json"]==body and call[1]["headers"]=={"x-opencode-session":"same"} for call in calls)
+    assert [call[1]["retry_reason"] for call in calls]==[None,"read_timeout_retry","read_timeout_retry"]
+
+
+def test_persistent_chat_read_timeout_is_bounded_and_keeps_original_exception(monkeypatch):
+    calls=[];waits=[];error=requests.ReadTimeout("still offline")
+    def post(*args,**kwargs):calls.append(1);raise error
+    monkeypatch.setattr(go,"llm_http_post",post);monkeypatch.setattr(go,"llm_request_timeout",lambda:(10,60))
+    monkeypatch.setattr(go,"remaining_llm_time",lambda **kw:180);monkeypatch.setattr(go.time,"sleep",waits.append)
+    with pytest.raises(requests.ReadTimeout) as caught:
+        go._post_with_connect_retry("https://example.test/chat/completions",json={"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"same"}]})
+    assert caught.value is error and len(calls)==3 and waits==[2,4]
+
+
+def test_chat_read_timeout_cannot_extend_existing_deadline(monkeypatch):
+    from app.services.llm.llm_mgr import LLMTimeBudgetExceeded
+    calls=[]
+    def post(*args,**kwargs):calls.append(1);raise requests.ReadTimeout("transient")
+    def expired(**kwargs):raise LLMTimeBudgetExceeded("deadline")
+    monkeypatch.setattr(go,"llm_http_post",post);monkeypatch.setattr(go,"llm_request_timeout",lambda:(1,2))
+    monkeypatch.setattr(go,"remaining_llm_time",expired);monkeypatch.setattr(go.time,"sleep",lambda _:pytest.fail("must not wait beyond deadline"))
+    with pytest.raises(LLMTimeBudgetExceeded):
+        go._post_with_connect_retry("https://example.test/chat/completions",json={"model":"deepseek-v4.1-flash","messages":["same"]})
+    assert calls==[1]

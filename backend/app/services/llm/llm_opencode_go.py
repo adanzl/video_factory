@@ -20,7 +20,7 @@ _opencode_client_cls: type | None = None
 
 
 def _post_with_connect_retry(url: str, **kwargs: Any):
-    """Retry connection failures and provider rate limits within the original deadline."""
+    """Retry transient transport failures for chat within the original deadline."""
     import requests
     from app.services.llm.llm_mgr import LLMTimeBudgetExceeded, LLMDeadlineExpired
 
@@ -29,13 +29,19 @@ def _post_with_connect_retry(url: str, **kwargs: Any):
         options = {**kwargs, "timeout": llm_request_timeout()}
         try:
             response = llm_http_post(url, attempt=attempt, retry_reason=retry_reason, **options)
-        except (requests.ConnectTimeout, requests.ConnectionError) as exc:
+        except (requests.ConnectTimeout, requests.ReadTimeout, requests.ConnectionError) as exc:
+            payload = kwargs.get("json")
+            if isinstance(exc, requests.ReadTimeout) and not (
+                isinstance(payload, dict) and isinstance(payload.get("model"), str)
+                and isinstance(payload.get("messages"), list) and payload["messages"]
+            ):
+                raise
             if attempt == 3:
                 raise
             delay = 2 * attempt
             remaining_llm_time(reserve=delay + 1)
-            logger.warning("OpenCode Go connection failed; retry=%s/3 error_type=%s", attempt + 1, type(exc).__name__)
-            retry_reason = "connection_retry"
+            logger.warning("OpenCode Go transport failed; retry=%s/3 error_type=%s", attempt + 1, type(exc).__name__)
+            retry_reason = "read_timeout_retry" if isinstance(exc, requests.ReadTimeout) else "connection_retry"
         else:
             if getattr(response, "status_code", None) != 429 or attempt == 3:
                 return response
