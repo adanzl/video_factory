@@ -5901,8 +5901,11 @@ def _generate_perbeat_candidate(
             )
         except Exception:  # noqa: BLE001 调试落盘失败不影响主流程
             pass
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
+
+    data = prepare_source_structure_review(_normalize_chat_speakers(data), row)
     return _validate_expand_chat(
-        _normalize_chat_speakers(data),
+        data,
         banned_literals=list(banned_literals or []),
         source_type=source_type,
         mom_lines_max=mom_lines_max,

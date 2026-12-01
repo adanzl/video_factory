@@ -81,3 +81,15 @@ def ensure_source_structure_review(chat: dict[str, Any], record: dict[str, Any])
             raise llm.ModelOutputError("source structure review protocol or actual dialogue evidence invalid")
         feedback = "\n仅纠正JSON字段与实际引文协议，不修改原稿、不预设通过；没有足够证据应为false。"
     raise AssertionError("unreachable")
+
+
+def prepare_source_structure_review(chat: dict[str, Any], row: dict[str, Any] | None) -> dict[str, Any]:
+    """Run the same bound review before lexical checks; later scoring reuses it."""
+    payload = (row or {}).get("payload") or {}
+    if not isinstance(payload, dict) or not is_source_grounded_dialogue(chat):
+        return chat
+    record = payload.get("source_fact_record")
+    audit = payload.get("audit")
+    if not isinstance(record, dict) or not isinstance(audit, dict) or audit.get("pass") is not True:
+        return chat
+    return ensure_source_structure_review(chat, record)

@@ -3118,6 +3118,13 @@ def collect_opening_causality_issues(
     opening = entries[: min(3, len(entries))]
     source_spans = _source_opening_spans(story, rows, entries)
     if source_spans is not None:
+        from app.services.gold_story.gold_chat.source_structure import source_structure_evidence
+        evidence = source_structure_evidence(story)
+        if evidence and evidence["progression_complete"]:
+            # The actual body and immutable source already have semantic progression
+            # evidence. Do not override it with word overlap against a derived plan.
+            # Fact ownership, full source audit and publication checks still run.
+            return []
         opening = source_spans[0]
     if len(opening) < 2:
         return []

@@ -78,3 +78,45 @@ def test_source_story_never_gets_invented_m5_rules_or_reconciliation():
     assert not any(x["kind"] in {"保真-M5立规","保真-M5加码","保真-H调解","对齐-类型契约"} for x in issues)
     legacy=copy.deepcopy(story);legacy.pop("gold_source_grounded")
     assert any(x["kind"]=="保真-M5立规" for x in collect_align_issues(legacy,structure_type="H",mechanism="M5"))
+
+
+
+def test_audited_source_review_runs_early_and_scoring_reuses_same_evidence(monkeypatch):
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
+    record,chat,result=fixture_data();chat['gold_source_line_plan']=[{'line':i} for i in range(1,4)]
+    row={'payload':{'source_fact_record':record,'audit':{'pass':True}}};calls=[]
+    monkeypatch.setattr(llm,'_fact_text_model',lambda:'deepseek-test')
+    def respond(*a,**k):calls.append(1);return copy.deepcopy(result)
+    monkeypatch.setattr(llm,'_chat_json',respond)
+    reviewed=prepare_source_structure_review(chat,row)
+    assert source_structure_evidence(reviewed) and len(calls)==1
+    assert prepare_source_structure_review(reviewed,row)==reviewed and len(calls)==1
+    for unreviewed in [{'payload':{'source_fact_record':record,'audit':{'pass':False}}}, {'payload':{}}]:
+        assert prepare_source_structure_review(chat,unreviewed)==chat and len(calls)==1
+
+
+def test_bound_semantic_progression_is_not_overruled_by_numeric_spelling(monkeypatch):
+    from app.services.gold_story.gold_chat.validate import collect_opening_causality_issues
+    record,chat,_=fixture_data()
+    chat.update(story_type='C',source_raw='妈妈向店主还价50元，店主不同意后她决定离开。',
+        dialogue=[{'speaker':'妈妈','line':'老板，一百八太贵了，五十元卖不卖？'},
+                  {'speaker':'爸爸','line':'五十元我真进不到货呀。'},
+                  {'speaker':'妈妈','line':'那我去别家看看好了。'}])
+    beats=[{'speaker':'妈妈','intent':'向店主还价50元'},{'speaker':'爸爸','intent':'表示进不到货'},
+           {'speaker':'妈妈','intent':'决定离开去别家看看'}]
+    chat['gold_source_line_plan']=[{'line':i,'speaker':r['speaker'],'beat':i,'role':'content','intent':b['intent'],'source_seed_ids':[i]}
+                                  for i,(r,b) in enumerate(zip(chat['dialogue'],beats),1)]
+    assert collect_opening_causality_issues(chat,beats)
+    record['source']['source_story']=chat['source_raw'];record['record_hash']=source_record._content_hash(record)
+    result={'progression_complete':True,'closing_complete':True,
+            'progression_evidence':[{'line':1,'quote':'五十元卖不卖'},{'line':2,'quote':'进不到货'}],
+            'closing_evidence':[{'line':3,'quote':'去别家看看'}],'reason':'还价、回应、离场构成原片实际推进'}
+    monkeypatch.setattr(llm,'_fact_text_model',lambda:'deepseek-test');monkeypatch.setattr(llm,'_chat_json',lambda *a,**k:copy.deepcopy(result))
+    reviewed=ensure_source_structure_review(chat,record)
+    assert not collect_opening_causality_issues(reviewed,beats)
+    for mode in ['changed_body','negative_review','invalid_quotes']:
+        changed=copy.deepcopy(reviewed)
+        if mode=='changed_body':changed['dialogue'][0]['line']='妈妈今天不想说话呢。'
+        elif mode=='negative_review':changed['gold_source_structure_review']['progression_complete']=False
+        else:changed['gold_source_structure_review']['progression_evidence'][0]['quote']='未说过的内容'
+        assert collect_opening_causality_issues(changed,beats)

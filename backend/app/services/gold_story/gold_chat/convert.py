@@ -1617,10 +1617,8 @@ def _attach_gold_chat_structure_score(
         _audit_source_g_structure(out)
     # 按正文一体计分：勿把前 2 句 sync 成 discovery_opening 再扣开场分
     out.pop("discovery_opening", None)
-    source_record = payload.get("source_fact_record")
-    if isinstance(source_record, dict) and (payload.get("audit") or {}).get("pass") is True:
-        from app.services.gold_story.gold_chat.source_structure import ensure_source_structure_review
-        out = ensure_source_structure_review(out, source_record)
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review
+    out = prepare_source_structure_review(out, row)
     attach_daily_story_quality(out, theme=theme, finalize=True, skip_relevancy=True)
     sync_discovery_opening_from_dialogue(out)
     return out
@@ -2263,8 +2261,9 @@ def _recover_source_shape_candidate(row: dict[str, Any]) -> dict[str, Any] | Non
                     candidate.pop("fill_failures", None)
                     logger.info("[GOLD_CHAT] clarify planned addressee id=%s line=%s chars=%s", row.get("id"), slot.get("line"), dialogue_total_chars(candidate))
                     return candidate
-            choices = sorted((i for i in range(1, len(candidate["dialogue"]) + 1) if i not in protected_lines),
-                             key=lambda i: len(candidate["dialogue"][i-1]["line"]))[:_REVISE_MAX_LINES]
+            spoken_rows = candidate["dialogue"]
+            choices = sorted((i for i in range(1, len(spoken_rows) + 1) if i not in protected_lines),
+                             key=lambda i: len(spoken_rows[i-1]["line"]))[:_REVISE_MAX_LINES]
             if sum(24-len(candidate["dialogue"][i-1]["line"]) for i in choices) < deficit:
                 return None
             message = ("第[" + ",".join(map(str, choices)) + f"]句合计补足{deficit}字，总字数须≥{floor}；"
