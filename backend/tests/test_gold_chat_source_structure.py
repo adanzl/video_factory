@@ -473,3 +473,41 @@ def test_complete_original_structure_does_not_remove_f_independent_stage_audit(m
     assert _validate_source_audit({},chat)
     _,user=build_review_prompts("原片",chat)
     assert "【F来源结构独立终审】" in user
+
+
+def test_shared_child_dialogue_review_rule_is_scoped_and_keeps_specific_event_ownership():
+    from app.services.daily_story.review import build_review_prompts
+    story={"gold_source_grounded":True,"source_raw":"父亲问孩子为何吃饭不学习，孩子说刚下课。",
+        "source_role_mapping":"双孩对白来源映射：昭昭→S2，灿灿→S2。",
+        "gold_source_line_plan":[{"line":1,"speaker":"灿灿","role":"content","source_seed_ids":[1]}],
+        "dialogue":[{"speaker":"灿灿","line":"我刚下课，现在先吃晚饭。"}]}
+    system,_=build_review_prompts("原片",story)
+    assert "本篇已核准的单孩对白分配" in system
+    assert "不能把所有第一人称都判成私有经历" in system
+    assert "同一被责备、被打、受伤、认错、持物等具体事件" in system
+    assert "不能把问昭昭的问题无交代换给灿灿认错" in system
+    story["source_role_mapping"]="原片有两个不同的儿童。"
+    system,_=build_review_prompts("原片",story)
+    assert "本篇已核准的单孩对白分配" not in system
+
+
+def test_source_dialogue_alias_note_is_derived_only_from_verified_current_record(monkeypatch):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    record={"version":source_record.VERSION,"model":"qwen3.8-omni-flash","input_video_sha256":"a"*64,"event_window":None,
+        "source":{"has_complete_event":True,"confidence":.9,"critical_uncertainties":[],"reason":"完整问答","source_story":"父亲问孩子为何吃饭不学习，孩子说刚下课。",
+            "actors":[{"id":"S1","kind":"child","label":"孩子"},{"id":"S2","kind":"adult_other","label":"父亲"}],
+            "facts":[{"actor_ids":["S2","S1"],"text":"父亲问孩子为何吃饭不学习。","kind":"spoken","required":True,"evidence_time_sec":0},
+                     {"actor_ids":["S1"],"text":"孩子说刚下课。","kind":"spoken","required":True,"evidence_time_sec":1}],"closing_fact_indices":[2]}}
+    record["record_hash"]=source_record._content_hash(record)
+    ledger=source_record.compile_ledger(record)
+    row={"payload":{"source_fact_record":record,"audit":{"pass":True},"scene_contract":{
+        "source_role_ledger":ledger,"source_role_cast":{"S1":"昭昭","S2":"爸爸"}}}}
+    chat={"gold_source_grounded":True,"source_raw":record["source"]["source_story"],"source_role_mapping":"旧主绑定标签",
+          "gold_source_line_plan":[{"line":1,"speaker":"灿灿","role":"content","source_seed_ids":[1]}],
+          "dialogue":[{"speaker":"灿灿","line":"我刚下课，现在先吃晚饭。"}]}
+    monkeypatch.setattr(structure,"ensure_source_structure_review",lambda candidate,record:candidate)
+    result=structure.prepare_source_structure_review(chat,row)
+    assert "昭昭→S1" in result["source_role_mapping"] and "灿灿→S1" in result["source_role_mapping"]
+    assert chat["source_role_mapping"]=="旧主绑定标签"
+    row["payload"]["scene_contract"]["source_role_ledger"]["source_hash"]="stale"
+    assert structure.prepare_source_structure_review(chat,row)["source_role_mapping"]=="旧主绑定标签"

@@ -300,8 +300,12 @@ def cast_note(ledger: dict[str, Any], cast: dict[str, str]) -> str:
         age = "成年演员" if actor in {"爸爸", "妈妈"} else "儿童演员"
         rows.append(f"{owner}（{role.get('description') or role.get('appearance') or role['kind']}）由{actor}（{age}）承接")
     note = "实际演员绑定：" + "；".join(rows) + "。演员标签不改变来源身份及亲属权限，不另加站外演员或原片未发生的发言。"
-    if child_dialogue_aliases(ledger, cast):
+    aliases = child_dialogue_aliases(ledger, cast)
+    if aliases:
         note += "单一儿童功能角色的已有不同对白可在正式生成时按原序分给两孩，不增加新问答；素材阶段可保留单孩。"
+        note += "双孩对白来源映射（仅共享一个原儿童功能角色）：" + "，".join(
+            actor + "→" + owner for actor, owner in aliases.items()) + "。"
+        note += "同一具体事件的行动者、受问者、责任、伤情及物权仍须在成稿中前后一致，不能扩成两人各有一段私有经历。"
     return note
 
 

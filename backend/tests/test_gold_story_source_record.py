@@ -691,3 +691,13 @@ def test_source_numeric_confidence_is_finite_and_bool_is_not_number(value):
     data=sample();data["confidence"]=value
     with pytest.raises(ModelOutputError,match="confidence invalid"):
         source.validate(data,10)
+
+
+def test_shared_child_cast_note_explicitly_names_both_allowed_dialogue_owners():
+    ledger=source.compile_ledger(record());note=source.cast_note(ledger,{"S1":"妈妈","S2":"昭昭"})
+    assert "双孩对白来源映射" in note and "昭昭→S2" in note and "灿灿→S2" in note
+    assert "不能扩成两人各有一段私有经历" in note
+    data=record();data["source"]["actors"].append({"id":"S3","kind":"child","label":"另一个独立孩子"})
+    data["source"]["facts"][0]["actor_ids"].append("S3")
+    ledger=source.compile_ledger(data);note=source.cast_note(ledger,{"S1":"妈妈","S2":"昭昭","S3":"灿灿"})
+    assert "双孩对白来源映射" not in note
