@@ -550,7 +550,7 @@ def test_material_contract_uses_reviewed_cast_without_editing_model_beats(monkey
     data["review"]={"casting":{"source_record_hash":data["record_hash"],"cast":cast,"source_age_compatible":False}}
     ledger=source.compile_ledger(data)
     proposal={"source_role_cast":{"S1":"妈妈","S2":"昭昭","S999":"灿灿"},
-        "characters":["妈妈","昭昭"],"location":"客厅","object":["成绩"],"conflict":"读成绩", "mechanism":"误会",
+        "characters":["妈妈","昭昭","只提及的餐碗主人"],"location":"客厅","object":["成绩"],"conflict":"读成绩", "mechanism":"误会",
         "facts":[],"contract_confidence":confidence,"closing_intent":"妈妈回房间",
         "beat_chain":[{"speaker":"昭昭","intent":"妈妈16分","material_kind":"dialogue","source_refs":[1]},
                       {"speaker":"妈妈","intent":"回房间","material_kind":"action","source_refs":[2]}]}
@@ -560,6 +560,7 @@ def test_material_contract_uses_reviewed_cast_without_editing_model_beats(monkey
     result=llm.build_scene_contract(story_raw=source.story_text(data),h3={"structure_type":"G"},
         source_grounded=True,source_role_ledger=ledger,material_plan=True)
     assert len(calls)==1 and result["source_role_cast"]==cast
+    assert result["characters"]==["妈妈","昭昭"] and result["model_proposed_characters"]==proposal["characters"]
     assert result["model_proposed_source_role_cast"]==proposal["source_role_cast"]
     assert result["source_role_ledger"]["source_cast_review"]["source_age_compatible"] is False
     assert [(x["speaker"],x["intent"]) for x in result["beat_chain"]]==[(x["speaker"],x["intent"]) for x in proposal["beat_chain"]]

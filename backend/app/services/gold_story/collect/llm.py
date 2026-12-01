@@ -1870,6 +1870,10 @@ def build_scene_contract(
                     proposed_cast = data.get("source_role_cast")
                     data["source_role_cast"] = validate_cast(locked_cast, source_role_ledger)
                     data["source_cast_assignment_basis"] = "reviewed_source_input"
+                    proposed_characters = data.get("characters")
+                    data["characters"] = list(dict.fromkeys(data["source_role_cast"].values()))
+                    if proposed_characters != data["characters"]:
+                        data["model_proposed_characters"] = proposed_characters
                     if proposed_cast != data["source_role_cast"]:
                         data["model_proposed_source_role_cast"] = proposed_cast
                 else:
