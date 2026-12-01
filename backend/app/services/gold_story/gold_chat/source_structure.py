@@ -20,6 +20,19 @@ def _fingerprint(chat: dict[str, Any], source_hash: str) -> str:
         body["source_visual_actions"] = actions["items"]
     return hashlib.sha256(json.dumps(body, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
+def _selected_visual_action(actions: list[dict[str, Any]], item: dict[str, Any]) -> dict[str, Any] | None:
+    """Legacy line/fact selectors work only when unambiguous; fragments use IDs."""
+    if type(item.get("line")) is not int or type(item.get("source_fact")) is not int:
+        return None
+    selected = [action for action in actions if action["line"] == item["line"]
+                and action["source_fact"] == item["source_fact"]]
+    if "action_id" in item:
+        if type(item["action_id"]) is not int:
+            return None
+        selected = [action for action in selected if action.get("action_id") == item["action_id"]]
+    return selected[0] if len(selected) == 1 else None
+
+
 def source_structure_evidence(chat: dict[str, Any]) -> dict[str, Any] | None:
     evidence = chat.get("gold_source_structure_review")
     if not isinstance(evidence, dict) or chat.get("gold_source_grounded") is not True:
@@ -47,8 +60,7 @@ def source_structure_evidence(chat: dict[str, Any]) -> dict[str, Any] | None:
             if channel == "visual":
                 actions = source_visual_action_evidence(chat)
                 fact = item.get("source_fact")
-                matched = next((action for action in (actions or {}).get("items", [])
-                                if action["line"] == index and action["source_fact"] == fact), None)
+                matched = _selected_visual_action((actions or {}).get("items", []), item)
                 if type(fact) is not int or matched is None or quote not in matched["text"]:
                     return None
             elif channel != "dialogue" or quote not in str(lines[index - 1].get("line") or ""):
@@ -96,8 +108,7 @@ def _resolve_structure_evidence(result: dict[str, Any], chat: dict[str, Any]) ->
             if item.get("channel", "dialogue") == "dialogue":
                 item["quote"] = str(rows[no - 1].get("line") or "")
             elif item.get("channel") == "visual" and type(item.get("source_fact")) is int:
-                matched = next((action for action in actions
-                                if action["line"] == no and action["source_fact"] == item["source_fact"]), None)
+                matched = _selected_visual_action(actions, item)
                 if matched is not None:
                     item["quote"] = matched["text"]
     return result
@@ -119,18 +130,24 @@ def ensure_source_structure_review(chat: dict[str, Any], record: dict[str, Any])
         "closing_complete：正文末三句确已落实所选原片的实际收束；不要求额外编赢家、对方语塞、回旋镖或愣住。"
         "不能用契约中有、成稿没落实的剧情替正文通过。candidate.source_visual_actions是程序从已审核原片观察事实提取、绑定具体对白行的画面动作，属于实际成稿画面指令，不是配音。"
         "这些动作可在对应行通过画面落实，不要求角色朗读操作步骤；仍核对人物、顺序、因果及动作结果。复合事实中的原有发言不能用动作替代。"
+        "before/during/after分别表示该句之前、同时或之后；末句之后的after动作也是成稿实际结尾，"
+        "不要求另加一句对白宣布自己笑、吃东西或离开；不能只因末句仍是原有问题就否定其后实际发生的收束动作。"
+        "仍须完整核对原片实际收束的全部关键动作、人物及顺序，缺失不能通过。"
         "每个true必须选择evidence_catalog中的实际成稿证据：对白写line与channel=dialogue；画面动作写line、channel=visual、source_fact。"
         "不要抄写quote，程序按明确编号取回实际文本，不能把画面动作冒充口播。"
         "推进引用至少两条不同对白行时点，收束引用末三句时点；可以引用该时点已绑定的画面动作。"
         "不确定或缺失就false，不得预设通过。返回JSON：progression_complete布尔、closing_complete布尔、"
         "progression_evidence/closing_evidence数组、reason字符串。证据项只返回line整数与channel，"
-        "对白channel=dialogue；画面channel=visual并给source_fact整数。不输出quote字段，程序只按目录编号读取原始证据。"
+        "对白channel=dialogue；画面channel=visual并给source_fact整数。"
+        "同一行同一事实的多个不同动作有action_id，引用时必须同时给该action_id整数，不能靠fact编号猜片段。"
+        "不输出quote字段，程序只按目录编号读取原始证据。"
     )
     feedback = ""
     for attempt in range(2):
         catalog = [{"line": i, "channel": "dialogue", "text": row.get("line")}
                    for i, row in enumerate(chat.get("dialogue") or [], 1)]
-        catalog.extend({"line": action["line"], "channel": "visual", "source_fact": action["source_fact"], "text": action["text"]}
+        catalog.extend({"line": action["line"], "channel": "visual", "source_fact": action["source_fact"], "text": action["text"],
+                        **({"action_id": action["action_id"]} if "action_id" in action else {})}
                        for action in (source_visual_action_evidence(chat) or {}).get("items", []))
         result = llm._chat_json(system, json.dumps({"source": record["source"], "evidence_catalog": catalog,
             "candidate": {"story_type": chat.get("story_type"), "dialogue": chat.get("dialogue"),
@@ -250,7 +267,7 @@ def source_visual_actions_for_plan(plan: list[dict[str, Any]], row: dict[str, An
             "after" if any(fact_id in (beat.get("source_visual_after_refs") or []) for beat in chain) else "during")
         items.append({"line": min(anchors), "source_fact": fact_id, "text": fact["text"], "timing": timing,
                       "source_actor_ids": list(owners), "actors": [cast[owner] for owner in owners]})
-    for action in projected:
+    for action in sorted(projected, key=lambda item: item["seed_id"]):
         content = [slot for slot in plan if slot.get("role") == "content"
                    and type(slot.get("line")) is int and slot["line"] > 0
                    and isinstance(slot.get("source_seed_ids"), list) and slot["source_seed_ids"]
@@ -266,15 +283,23 @@ def source_visual_actions_for_plan(plan: list[dict[str, Any]], row: dict[str, An
             anchors = [min(following)] if following else [max(slot["line"] for slot in plan)]
             timing = "before" if following else "after"
         no = min(anchors)
-        # Keep the existing (line, fact) evidence identity unambiguous.
-        if any(item["line"] == no and item["source_fact"] == action["source_fact"] for item in items):
+        # Only exact duplicate events may be dropped. Distinct fragments of
+        # one source fact can share the same line and even the same timing.
+        if any(item["line"] == no and item["source_fact"] == action["source_fact"]
+               and item.get("timing", "during") == timing and item["text"] == action["text"]
+               and item["source_actor_ids"] == action["source_actor_ids"] for item in items):
             continue
         items.append({key: action[key] for key in ("source_fact", "text", "source_actor_ids", "actors")}
                      | {"line": no, "timing": timing})
     if not items:
         return None
-    return {"version": VISUAL_VERSION, "source_record_hash": record["record_hash"],
-            "items": sorted(items, key=lambda item: (item["line"], item["source_fact"]))}
+    from collections import Counter
+    items = sorted(items, key=lambda item: (item["line"], item["source_fact"]))
+    identities = Counter((item["line"], item["source_fact"]) for item in items)
+    for action_id, item in enumerate(items, 1):
+        if identities[(item["line"], item["source_fact"])] > 1:
+            item["action_id"] = action_id
+    return {"version": VISUAL_VERSION, "source_record_hash": record["record_hash"], "items": items}
 
 
 def _visual_action_binding(chat: dict[str, Any], evidence: dict[str, Any]) -> str:
@@ -293,6 +318,7 @@ def source_visual_action_evidence(chat: dict[str, Any]) -> dict[str, Any] | None
             or evidence.get("binding") != _visual_action_binding(chat, evidence)):
         return None
     rows = chat.get("dialogue") or []
+    seen_action_ids: set[int] = set()
     for item in items:
         if (not isinstance(item, dict) or type(item.get("line")) is not int or not 1 <= item["line"] <= len(rows)
                 or type(item.get("source_fact")) is not int or item["source_fact"] <= 0
@@ -301,6 +327,11 @@ def source_visual_action_evidence(chat: dict[str, Any]) -> dict[str, Any] | None
                 or item.get("timing", "during") not in {"before", "during", "after"}
                 or any(actor not in {"昭昭", "灿灿", "妈妈", "爸爸"} for actor in item["actors"])):
             return None
+        if "action_id" in item:
+            action_id = item["action_id"]
+            if type(action_id) is not int or action_id <= 0 or action_id in seen_action_ids:
+                return None
+            seen_action_ids.add(action_id)
     return evidence
 
 

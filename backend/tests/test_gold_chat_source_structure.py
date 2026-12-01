@@ -949,3 +949,82 @@ def test_long_source_compaction_cannot_cross_a_verified_visual_event():
     for row in plan:
         row["source_seed_ids"]=[no+1 if no>=4 else no for no in row["source_seed_ids"]]
     assert expand._compact_source_skeleton(plan,sc,source_units=seed,visual_seed_ids={4})==plan
+
+
+
+def split_visual_closing_fixture(monkeypatch, *, across_speech=False):
+    from app.services.gold_story.gold_chat import source_actions,source_structure as structure
+    row,chat=visual_fixture_data();record=row["payload"]["source_fact_record"]
+    record["source"]["facts"][0].update(kind="spoken",text="S1问S2是不是生气了。")
+    record["source"]["facts"][2].update(actor_ids=["S1"],kind="observed",text="S1收起皱眉，自己笑出声来，低头搅动碗里的食物。")
+    record["record_hash"]=source_record._content_hash(record)
+    row["payload"]["scene_contract"]["source_role_ledger"]=source_record.compile_ledger(record)
+    row["payload"]["scene_contract"]["beat_chain"]=[{"speaker":x["speaker"],"source_refs":[1 if i!=2 else 2]} for i,x in enumerate(chat["dialogue"],1)]
+    row["payload"]["dialogue_seed"]=[{"speaker":"昭昭"},{"speaker":"妈妈"},{"speaker":"昭昭"},
+        {"speaker":"昭昭","material_kind":"action"},{"speaker":"昭昭","material_kind":"action"}]
+    projected=[{"seed_id":4,"source_fact":3,"text":"S1收起皱眉，自己笑出声来，","source_actor_ids":["S1"],"actors":["昭昭"],"pure_action":True},
+               {"seed_id":5,"source_fact":3,"text":"低头搅动碗里的食物。","source_actor_ids":["S1"],"actors":["昭昭"],"pure_action":True}]
+    if across_speech:
+        projected[0]["seed_id"]=3
+        chat["gold_source_line_plan"][-1]["source_seed_ids"]=[4]
+    # Deliberately reverse approved input order; actual seed chronology wins.
+    monkeypatch.setattr(source_actions,"cached_source_action_projection",lambda unused:list(reversed(projected)))
+    chat["source_raw"]=source_record.story_text(record)
+    return row,structure.prepare_source_visual_actions(chat,row)
+
+
+@pytest.mark.parametrize("across_speech",[False,True])
+def test_distinct_fragments_of_one_fact_keep_both_events_and_their_time(monkeypatch,across_speech):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    row,chat=split_visual_closing_fixture(monkeypatch,across_speech=across_speech)
+    proof=structure.source_visual_action_evidence(chat);assert proof
+    assert [item["text"] for item in proof["items"]]==["S1收起皱眉，自己笑出声来，","低头搅动碗里的食物。"]
+    assert [item["action_id"] for item in proof["items"]]==[1,2]
+    assert [item["timing"] for item in proof["items"]]==(["before","after"] if across_speech else ["after","after"])
+    assert all(item["line"]==3 and item["source_fact"]==3 for item in proof["items"])
+    segments=[{"segment_index":1,"text":"".join(item["line"] for item in chat["dialogue"])}]
+    mapped=structure.source_visual_actions_for_segments(chat,segments)
+    assert [item["action_id"] for item in mapped]==[1,2] and all(item["segment_index"]==1 for item in mapped)
+
+
+def test_structure_catalog_selects_the_exact_second_fragment_and_preserves_verdict(monkeypatch):
+    import json
+    from app.services.gold_story.gold_chat import source_structure as structure
+    row,chat=split_visual_closing_fixture(monkeypatch)
+    def review(system,user,**options):
+        data=json.loads(user);visual=[x for x in data["evidence_catalog"] if x["channel"]=="visual"]
+        assert [x["action_id"] for x in visual]==[1,2]
+        return {"progression_complete":True,"closing_complete":False,
+            "progression_evidence":[{"line":1},{"line":2}],
+            "closing_evidence":[{"line":3,"channel":"visual","source_fact":3,"action_id":2}],
+            "reason":"明确选择第二个动作片段，但完整收束仍由独立结论决定"}
+    monkeypatch.setattr(llm,"_chat_json",review);monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
+    value=structure.ensure_source_structure_review(chat,row["payload"]["source_fact_record"])
+    evidence=structure.source_structure_evidence(value);assert evidence and evidence["closing_complete"] is False
+    assert evidence["closing_evidence"][0]["quote"]=="低头搅动碗里的食物。"
+
+
+@pytest.mark.parametrize("mutation",["missing_id","boolean_id","unknown_id","wrong_quote"])
+def test_fragment_reference_cannot_guess_first_action_or_quote_another_fragment(monkeypatch,mutation):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    row,chat=split_visual_closing_fixture(monkeypatch)
+    item={"line":3,"channel":"visual","source_fact":3,"action_id":2}
+    if mutation=="missing_id":item.pop("action_id")
+    elif mutation=="boolean_id":item["action_id"]=True
+    elif mutation=="unknown_id":item["action_id"]=999
+    else:item["quote"]="S1收起皱眉"
+    result=structure._resolve_structure_evidence({"progression_complete":True,"closing_complete":True,
+        "progression_evidence":[{"line":1},{"line":2}],"closing_evidence":[item],"reason":"检验真实片段身份"},chat)
+    chat["gold_source_structure_review"]={**result,"version":structure.VERSION,
+        "source_record_hash":row["payload"]["source_fact_record"]["record_hash"],
+        "content_hash":structure._fingerprint(chat,row["payload"]["source_fact_record"]["record_hash"])}
+    assert structure.source_structure_evidence(chat) is None
+
+
+@pytest.mark.parametrize("invalid_id",[True,0,1])
+def test_fragment_action_ids_must_be_positive_distinct_integers(monkeypatch,invalid_id):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    row,chat=split_visual_closing_fixture(monkeypatch)
+    evidence=chat["gold_source_visual_actions"];evidence["items"][1]["action_id"]=invalid_id
+    evidence["binding"]=structure._visual_action_binding(chat,evidence)
+    assert structure.source_visual_action_evidence(chat) is None
