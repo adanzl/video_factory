@@ -5118,6 +5118,7 @@ def _audit_source_f_structure(story: dict[str, Any]) -> None:
 def _audit_source_g_structure(story: dict[str, Any]) -> None:
     from app.services.daily_story.story_types.g.validate import (
         G_SOURCE_AUDIT_RULES, source_g_audit_error, source_g_binding,
+        source_g_evidence_catalog, resolve_source_g_evidence,
     )
 
     if not (story.get("story_type") == "G" and story.get("source_link_review") and story.get("source_raw")):
@@ -5128,7 +5129,7 @@ def _audit_source_g_structure(story: dict[str, Any]) -> None:
     old = story.get("gold_g_source_structure")
     if isinstance(old, dict) and old.get("binding") == binding:
         return
-    user = json.dumps({"source_text": story["source_raw"],
+    user = json.dumps({"evidence_catalog": source_g_evidence_catalog(story), "source_text": story["source_raw"],
         "role_mapping": story.get("source_role_mapping"),
         "dialogue": [{"line": i, "speaker": r.get("speaker"), "text": r.get("line")}
                      for i, r in enumerate(story.get("dialogue") or [], 1)]}, ensure_ascii=False)
@@ -5136,12 +5137,12 @@ def _audit_source_g_structure(story: dict[str, Any]) -> None:
     for _ in range(2):
         data = _chat_json(G_SOURCE_AUDIT_RULES + "只输出JSON，不改稿。", user + feedback,
                           temperature=0.0, max_tokens=2200)
-        items = data.get("g_structure_audit") if isinstance(data, dict) else None
+        items = resolve_source_g_evidence(story, data.get("g_structure_audit") if isinstance(data, dict) else None)
         error = source_g_audit_error(story, items)
         if not error:
             story["gold_g_source_structure"] = {"binding": binding, "items": items}
             return
-        feedback = "\n证据格式无效：" + error + "。保持语义判定标准，重新逐字引用并输出完整审核。"
+        feedback = "\n证据格式无效：" + error + "。保持语义判定标准，重新选择实际分句编号并输出完整审核。上次输出：" + json.dumps(data, ensure_ascii=False)
     raise ValueError("G来源结构审核证据无法核验：" + error)
 
 

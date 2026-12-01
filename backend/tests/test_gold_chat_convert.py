@@ -7093,3 +7093,61 @@ def test_source_grounded_shape_accepts_complete_ordered_grouped_refs_and_rejects
                                     {"line":2,"role":"content","speaker":"灿灿","source_seed_ids":[3]}]}
     if bad:story["gold_source_line_plan"][1]["source_seed_ids"]=[2,3]
     assert source_grounded_plan_valid(story) is (not bad)
+
+
+def _indexed_g_evidence_story():
+    return {"story_type": "G", "source_link_review": True,
+            "source_raw": "妈妈先说不想理会。妈妈随后愿意帮孩子。孩子答应不再争吵。",
+            "dialogue": [{"speaker": "妈妈", "line": "我现在不想理你。"},
+                         {"speaker": "妈妈", "line": "好吧我来帮你，咱们说好了。"},
+                         {"speaker": "灿灿", "line": "谢谢妈妈我不争了。"}]}
+
+
+def _indexed_g_evidence_items():
+    return [{"aspect": aspect, "line": line, "clause": clause, "source_clause": source,
+             "pass": True, "reason": "对应的原始情节与当前态度变化一致"}
+            for aspect, line, clause, source in [("resistance",1,1,1),("pivot",2,1,2),("closing",2,2,2)]]
+
+
+def test_indexed_g_quotes_resolve_exact_text_without_changing_decision():
+    from copy import deepcopy
+    from app.services.daily_story.story_types.g.validate import resolve_source_g_evidence, source_g_audit_error
+    story=_indexed_g_evidence_story();items=_indexed_g_evidence_items();original=deepcopy(items)
+    resolved=resolve_source_g_evidence(story,items)
+    assert source_g_audit_error(story,items)==""
+    assert resolved[1]["quote"]=="好吧我来帮你，"
+    assert resolved[2]["quote"]=="咱们说好了。"
+    assert resolved[1]["source_quote"]=="妈妈随后愿意帮孩子。"
+    assert items==original
+    items[1]["pass"]=False
+    assert resolve_source_g_evidence(story,items)[1]["pass"] is False
+
+
+@pytest.mark.parametrize("field,value", [("clause",0),("clause",99),("clause",True),
+                                         ("source_clause",99),("source_clause",True),
+                                         ("quote","不存在的改写"),("source_quote","不是原始素材")])
+def test_indexed_g_invalid_or_conflicting_evidence_is_rejected(field,value):
+    from app.services.daily_story.story_types.g.validate import source_g_audit_error
+    story=_indexed_g_evidence_story();items=_indexed_g_evidence_items();items[1][field]=value
+    assert source_g_audit_error(story,items)
+
+
+def test_indexed_g_keeps_same_person_and_order_gates():
+    from app.services.daily_story.story_types.g.validate import source_g_audit_error
+    story=_indexed_g_evidence_story();items=_indexed_g_evidence_items()
+    items[2]["clause"]=1
+    assert "不同且不重叠" in source_g_audit_error(story,items)
+    items=_indexed_g_evidence_items();story["dialogue"][1]["speaker"]="爸爸"
+    assert "同一个人" in source_g_audit_error(story,items)
+
+
+def test_native_g_audit_accepts_indexed_proof_with_actual_quotes(monkeypatch):
+    story=_indexed_g_evidence_story()
+    calls=[]
+    def review(system,user,**kwargs):
+        calls.append(user)
+        return {"g_structure_audit":_indexed_g_evidence_items()}
+    monkeypatch.setattr(gex,"_chat_json",review)
+    gex._audit_source_g_structure(story)
+    assert len(calls)==1 and "evidence_catalog" in calls[0]
+    assert story["gold_g_source_structure"]["items"][1]["quote"]=="好吧我来帮你，"

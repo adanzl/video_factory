@@ -184,7 +184,58 @@ G_SOURCE_AUDIT_RULES = (
     '三项须分别说明语义依据，不能把同一句同一承诺重复算成转折和收束。'
     '输出g_structure_audit数组，每项含aspect、line(从1起整数)、pass(布尔)、'
     'quote(该行连续引文)、source_quote(原始素材逐字引文，不改称谓)、reason。缺阶段须明确判false。'
+    '提供evidence_catalog时，优先用clause(所选行分句整数编号)及source_clause(来源分句编号)代替quote和source_quote，'
+    '程序会按编号提取原文，不必重新抄写；不可改写引文或选择不支持判断的分句。'
 )
+
+
+
+def source_g_evidence_catalog(story: dict) -> dict:
+    """Number exact text spans; identifiers never imply semantic approval."""
+    import re
+
+    def clauses(text: str) -> list[str]:
+        return [part.strip() for part in re.findall(r"[^，,。！？!?；;\n]+[，,。！？!?；;]?", text)
+                if len(part.strip()) >= 2]
+
+    return {
+        "dialogue": [{"line": no, "clauses": [{"clause": index, "quote": text}
+                     for index, text in enumerate(clauses(str(row.get("line") or "")), 1)]}
+                     for no, row in enumerate(story.get("dialogue") or [], 1)],
+        "source": [{"source_clause": index, "quote": text}
+                   for index, text in enumerate(clauses(str(story.get("source_raw") or "")), 1)
+                   if len(text) >= 4],
+    }
+
+
+def resolve_source_g_evidence(story: dict, items: object) -> object:
+    """Resolve only explicit valid indices; conflicting literal evidence stays invalid."""
+    from copy import deepcopy
+
+    if not isinstance(items, list):
+        return items
+    result = deepcopy(items)
+    catalog = source_g_evidence_catalog(story)
+    dialogue = {(row["line"], part["clause"]): part["quote"]
+                for row in catalog["dialogue"] for part in row["clauses"]}
+    source = {part["source_clause"]: part["quote"] for part in catalog["source"]}
+    for item in result:
+        if not isinstance(item, dict):
+            continue
+        for key, literal in (
+            ("clause", "quote"),
+            ("source_clause", "source_quote"),
+        ):
+            if key not in item:
+                continue
+            valid = type(item[key]) is int and (key != "clause" or type(item.get("line")) is int)
+            text = (dialogue.get((item.get("line"), item[key])) if key == "clause"
+                    else source.get(item[key])) if valid else None
+            if text is None or (literal in item and item[literal] != text):
+                item[literal] = ""  # Explicit invalid or contradictory IDs cannot fall back to a quote.
+            else:
+                item[literal] = text
+    return result
 
 
 def source_g_binding(story: dict) -> str:
@@ -199,6 +250,7 @@ def source_g_binding(story: dict) -> str:
 def source_g_audit_error(story: dict, items: object) -> str:
     rows = story.get('dialogue') or []
     source = str(story.get('source_raw') or '')
+    items = resolve_source_g_evidence(story, items)
     if not isinstance(items, list) or len(items) != len(G_SOURCE_ASPECTS):
         return 'G来源结构审核须完整给出数落拒绝、态度转折、暖收三项'
     previous = 0

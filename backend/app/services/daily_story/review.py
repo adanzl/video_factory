@@ -1552,8 +1552,9 @@ def _validate_source_audit(raw: dict[str, Any], story: dict[str, Any]) -> str:
             return error
     if (story.get("source_link_review") and story.get("story_type") == "G"
             and "gold_g_source_structure" in story and story.get("closing_mode") != "authority_punchline"):
-        from app.services.daily_story.story_types.g.validate import source_g_audit_error
+        from app.services.daily_story.story_types.g.validate import source_g_audit_error, resolve_source_g_evidence
 
+        raw["g_structure_audit"] = resolve_source_g_evidence(story, raw.get("g_structure_audit"))
         error = source_g_audit_error(story, raw.get("g_structure_audit"))
         if error:
             return error
@@ -2312,10 +2313,11 @@ def build_review_prompts(
         )
     if (story.get("source_link_review") and story.get("story_type") == "G"
             and "gold_g_source_structure" in story and story.get("closing_mode") != "authority_punchline"):
-        from app.services.daily_story.story_types.g.validate import G_SOURCE_AUDIT_RULES
+        from app.services.daily_story.story_types.g.validate import G_SOURCE_AUDIT_RULES, source_g_evidence_catalog
 
         source_block += (
             "\n【G来源结构独立终审】" + G_SOURCE_AUDIT_RULES
+            + "\nevidence_catalog=" + json.dumps(source_g_evidence_catalog(story), ensure_ascii=False)
             + "\n【原始素材原文，source_quote只能逐字取自这里】\n" + str(story.get("source_raw") or "")
             + "\n角色映射只用于理解，source_quote不得改称谓、同义替换或补字；不是引用当前成稿。\n"
         )
