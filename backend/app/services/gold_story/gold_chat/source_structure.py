@@ -182,7 +182,9 @@ def source_visual_actions_for_plan(plan: list[dict[str, Any]], row: dict[str, An
         owners = fact.get("performer_ids", fact.get("actor_ids"))
         if not anchors or not isinstance(owners, list) or not owners or any(owner not in cast for owner in owners):
             continue
-        items.append({"line": min(anchors), "source_fact": fact_id, "text": fact["text"],
+        timing = "before" if any(fact_id in (beat.get("source_visual_before_refs") or []) for beat in chain) else (
+            "after" if any(fact_id in (beat.get("source_visual_after_refs") or []) for beat in chain) else "during")
+        items.append({"line": min(anchors), "source_fact": fact_id, "text": fact["text"], "timing": timing,
                       "source_actor_ids": list(owners), "actors": [cast[owner] for owner in owners]})
     if not items:
         return None
@@ -211,6 +213,7 @@ def source_visual_action_evidence(chat: dict[str, Any]) -> dict[str, Any] | None
                 or type(item.get("source_fact")) is not int or item["source_fact"] <= 0
                 or not isinstance(item.get("text"), str) or not item["text"].strip()
                 or not isinstance(item.get("actors"), list) or not item["actors"]
+                or item.get("timing", "during") not in {"before", "during", "after"}
                 or any(actor not in {"昭昭", "灿灿", "妈妈", "爸爸"} for actor in item["actors"])):
             return None
     return evidence
@@ -255,4 +258,47 @@ def source_visual_actions_for_segments(chat: dict[str, Any], segments: list[dict
         if index is None:
             raise ValueError("来源动作对应对白为空，无法绑定分镜")
         result.append({**item, "segment_index": segments[index]["segment_index"]})
+    return result
+
+
+def project_source_dialogue_material(row: dict[str, Any]) -> dict[str, Any]:
+    """Pure, currently unhooked projection; no repository or production writes."""
+    from copy import deepcopy
+    from app.services.gold_story.collect import source_record
+    payload=row['payload'];record=payload.get('source_fact_record') or {};contract=payload.get('scene_contract') or {}
+    ledger=contract.get('source_role_ledger') or {}
+    if (contract.get('source_grounded') is not True or (payload.get('audit') or {}).get('pass') is not True
+            or record.get('version')!=source_record.VERSION
+            or record.get('record_hash')!=source_record._content_hash(record)
+            or ledger.get('source_actor_registry') is not True or ledger.get('source_hash')!=record['record_hash']):
+        return deepcopy(row)
+    facts=record.get('source',{}).get('facts',[]);seed=payload.get('dialogue_seed') or []
+    moved=[];spoken=[]
+    for unit in seed:
+        refs=unit.get('source_refs') or []
+        action=unit.get('material_kind')=='action' and refs and all(type(ref) is int and 1<=ref<=len(facts) and facts[ref-1].get('kind')=='observed' for ref in refs)
+        (moved if action else spoken).append(deepcopy(unit))
+    if not moved or not spoken:return deepcopy(row)
+    from app.services.gold_story.collect import source_roles
+    source_roles.validate_cast(contract.get("source_role_cast") or {},source_record.compile_ledger(record))
+    chain=contract.get('beat_chain') or [];kept=[];removed=[]
+    for index,beat in enumerate(chain):
+        refs=set(beat.get('source_refs') or []);owner=beat.get('speaker')
+        has_spoken=any(unit.get('speaker')==owner and refs.intersection(unit.get('source_refs') or []) for unit in spoken)
+        has_action=any(unit.get('speaker')==owner and refs.intersection(unit.get('source_refs') or []) for unit in moved)
+        (removed if refs and has_action and not has_spoken else kept).append(index)
+    if not kept:return deepcopy(row)
+    result=deepcopy(row);sc=result['payload']['scene_contract'];new=[deepcopy(chain[index]) for index in kept]
+    for index in removed:
+        following=next((i for i,original in enumerate(kept) if original>index),None)
+        target=following if following is not None else len(new)-1
+        refs=chain[index].get('source_refs') or []
+        new[target]['source_refs']=sorted(set((new[target].get('source_refs') or [])+refs))
+        key='source_visual_before_refs' if following is not None else 'source_visual_after_refs'
+        new[target][key]=sorted(set((new[target].get(key) or [])+refs))
+    for index,beat in enumerate(new,1):beat['beat']=index
+    sc['beat_chain']=new
+    sc['source_visual_original_chain']=deepcopy(chain)
+    sc['source_visual_material_units']=moved
+    result['payload']['dialogue_seed']=spoken
     return result

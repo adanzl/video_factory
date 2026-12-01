@@ -2503,6 +2503,7 @@ def build_visual_brief_prompts(
     if profile_style == CONTENT_STYLE_DAILY_STORY and script.get("source_visual_actions"):
         source_visual_context += (
             "\n【逐镜原片动作】以下按segment_index仅在对应分镜发生，不得提前演后续事件；"
+            "timing=before/during/after分别表示对应对白之前、同时、之后发生。"
             "text是原片画面事实，不得混入对白、字幕或TTS。保持演员、动作方向与结果。\n"
             + json.dumps(script["source_visual_actions"], ensure_ascii=False)
         )

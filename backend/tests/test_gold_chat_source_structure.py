@@ -290,3 +290,45 @@ def test_visual_source_repair_gets_exact_actions_without_prior_review_verdicts(m
     result=expand._fix_chat_with_llm(value,'第1句别念抹胶步骤',banned_literals=[])
     assert result['dialogue'][0]['line']=='妈妈，鞋底现在有点黏呀。'
     assert result['dialogue'][1:]==chat['dialogue'][1:]
+
+
+
+def test_pure_visual_projection_keeps_speech_and_orders_silent_events_without_writes():
+    from app.services.gold_story.gold_chat.source_structure import project_source_dialogue_material,prepare_source_visual_actions,source_visual_action_evidence
+    row,chat=visual_fixture_data();sc=row['payload']['scene_contract']
+    sc['beat_chain']=[{'speaker':'昭昭','source_refs':[1]},{'speaker':'妈妈','source_refs':[2]},
+                      {'speaker':'昭昭','source_refs':[3]},{'speaker':'妈妈','source_refs':[3]}]
+    seed=[{'speaker':'昭昭','intent':'抹胶','material_kind':'action','source_refs':[1]},
+          {'speaker':'妈妈','intent':'要求道歉','material_kind':'speech','source_refs':[2]},
+          {'speaker':'昭昭','intent':'道歉','material_kind':'speech','source_refs':[3]},
+          {'speaker':'妈妈','intent':'拥抱','material_kind':'action','source_refs':[3]}]
+    row['payload']['dialogue_seed']=copy.deepcopy(seed);before=copy.deepcopy(row)
+    projected=project_source_dialogue_material(row)
+    assert row==before and projected['payload']['source_fact_record']==row['payload']['source_fact_record']
+    assert projected['payload']['dialogue_seed']==[seed[1],seed[2]]
+    assert projected['payload']['scene_contract']['source_visual_material_units']==[seed[0],seed[3]]
+    assert project_source_dialogue_material(projected)==projected
+    chat['dialogue']=[{'speaker':'妈妈','line':'那就先跟我说对不起呀。'},{'speaker':'昭昭','line':'妈妈对不起，我知道错了。'}]
+    chat['gold_source_line_plan']=[{'line':i,'beat':i,'speaker':r['speaker'],'role':'content','source_seed_ids':[i]}
+                                  for i,r in enumerate(chat['dialogue'],1)]
+    proof=source_visual_action_evidence(prepare_source_visual_actions(chat,projected))
+    assert proof and [(x['source_fact'],x['line'],x['timing']) for x in proof['items']]==[(1,1,'before'),(3,2,'after')]
+
+
+
+def test_reaction_repair_receives_only_past_dialogue_and_available_visual_actions(monkeypatch):
+    import json
+    from app.services.gold_story.gold_chat import expand
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_visual_actions
+    row,chat=visual_fixture_data();value=prepare_source_visual_actions(chat,row)
+    value['gold_source_line_plan'][1]['role']='reaction'
+    value=prepare_source_visual_actions(value,row)
+    def respond(system,user,**kwargs):
+        data=json.loads(user);task=data['edit_tasks'][0]
+        assert task['no']==2 and [item['no'] for item in task['heard_dialogue']]==[1]
+        assert [item['source_fact'] for item in task['available_visual_actions']]==[1]
+        assert '彻底撤掉' in system and '尚未发生' in system
+        return {'fixes':[{'no':2,'line':'那就先跟妈妈说对不起呀。'}]}
+    monkeypatch.setattr(expand,'_chat_json',respond)
+    fixed=expand._fix_chat_with_llm(value,'第[2]句抢说后续事件',banned_literals=[])
+    assert fixed['dialogue'][2]==value['dialogue'][2]

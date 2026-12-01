@@ -601,6 +601,13 @@ def _fix_chat_with_llm(
         )
         shape_targets.extend({"no": no, "current_chars": len(str(original[no - 1].get("line") or "")),
                               "suggested_chars": size} for no, size in growth.items())
+        targets = {int(no) for group in re.findall(r"第\[?([0-9,，、 ]+)\]?句", errors) for no in re.findall(r"\d+", group)}
+        targets.update(item["no"] for item in shape_targets)
+        edit_tasks = [{"no": no, "role": plan_rows[no - 1].get("role"),
+                       "heard_dialogue": [{"no": i, **original[i - 1]} for i in range(max(1, no - 3), no)],
+                       "available_visual_actions": [action for action in visual_actions
+                           if action["line"] < no or (action["line"] == no and action.get("timing", "during") != "after")]}
+                      for no in sorted(targets) if 1 <= no <= len(original)]
         feedback = ""
         for revision_attempt in range(2):
             draft = _chat_json(
@@ -610,9 +617,12 @@ def _fix_chat_with_llm(
                 "不能返回原句冒充已修好。旧素材计划是派生安排，原文source_raw才是事实依据。"
                 "visual_actions是程序已绑定到对应行的原片画面动作，动作由画面落实，不能再让台词念操作步骤。"
                 "这些行可写该时点对现场人的自然评价、请求或回应；不新增事件、伤势、承诺和前情，原有发言语义仍保留。"
+                "edit_tasks给出该句已听到的近邻对白和当时已发生的画面；后续对白、后续画面与原文后半段尚未发生，不能抢先声称发生。"
+                "被指出无依据的断言必须彻底撤掉，不能换词继续暗示同一件不存在的事；reaction.intent同样可能有错，不是原片事实。"
+                "错误reaction可以改为仅对已说内容作出的陈述，不须保留原来错误的反问形式；不要再增加追问或迫使后一句改答案。"
                 '仅输出JSON：{"fixes":[{"no":从1开始的行号,"line":"修改后的台词"}]}。',
                 json.dumps({"errors": errors + feedback, "story": prompt_story, "scene_contract": scene_contract,
-                            "shape_targets": shape_targets, "visual_actions": visual_actions,
+                            "shape_targets": shape_targets, "visual_actions": visual_actions, "edit_tasks": edit_tasks,
                             "banned_literals": banned_literals, "mom_lines_max": mom_lines_max}, ensure_ascii=False),
                 temperature=0.55, model=_source_plan_model(), json_mode=False, max_tokens=4096,
             )
