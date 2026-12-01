@@ -252,6 +252,24 @@ def numbered_dialogue(story: dict) -> str:
     return "\n".join(out)
 
 
+def _review_script_with_visuals(story: dict, visual_actions: dict[str, Any] | None) -> str:
+    """Keep dialogue numbering fixed; present verified pictures at their actual time."""
+    text = numbered_dialogue(story)
+    if visual_actions is None:
+        return text
+    result: list[str] = []
+    for no, line in enumerate(text.splitlines(), 1):
+        items = [item for item in visual_actions["items"] if item["line"] == no]
+        def picture(item: dict[str, Any]) -> str:
+            timing = {"before": "之前", "during": "同时", "after": "之后"}[item.get("timing", "during")]
+            actors = "、".join(item["actors"])
+            return f"【已绑定画面，非配音；第{no}句{timing}；执行角色{actors}；来源事实{item['source_fact']}】{item['text']}"
+        result.extend(picture(item) for item in items if item.get("timing", "during") != "after")
+        result.append(line)
+        result.extend(picture(item) for item in items if item.get("timing", "during") == "after")
+    return "\n".join(result)
+
+
 def _norm(line: str) -> str:
     return _RE_PUNCT.sub("", line)
 
@@ -2028,12 +2046,24 @@ def build_review_prompts(
     beat_chain: list[Any] | None = None,
 ) -> tuple[str, str]:
     """审读提示：读者视角挑硬伤与口语感（书面/绕口/旁白腔）。"""
+    from app.services.gold_story.gold_chat.source_structure import source_visual_action_evidence
+    visual_actions = source_visual_action_evidence(story)
+    premise_context = "前面对白或对应时点已经成立的绑定画面" if visual_actions is not None else "前面对白"
+    reading_task = ("你的唯一任务是像观众一样审读带已绑定画面动作的对白成稿，挑出「读着出戏」的硬伤。\n"
+                    if visual_actions is not None else
+                    "你的唯一任务是像观众一样逐句读这段对白，挑出「读着出戏」的硬伤。\n")
+    event_premise_rule = (
+        "D 事件前提：后文结果、损坏、分割、输赢、拿到某物等若依赖前文事件，"
+        "须先在对白或对应时点已经成立的绑定画面中有依据；"
+        if visual_actions is not None else
+        "D 事件前提：后文结果、损坏、分割、输赢、拿到某物等若依赖前文事件，须先有文本依据；"
+    )
     export_beat_block = ""
     if beat_chain:
         export_beat_block = (
             "\n\n【gold_chat 终检 · beat 契约】\n"
             "除逐句读对白外，须对照 beat_chain 核对：\n"
-            "13 缺前提：回应/解围依赖的触发事件在前面对白中未成立"
+            f"13 缺前提：回应/解围依赖的触发事件在{premise_context}中未成立"
             "（setting/conflict_core 不算已交代）；"
             "issues 须带 missing_beat（契约 intent/beat），"
             "evidence 只引**现有**依赖句 quote，禁止伪造缺失句引文。\n"
@@ -2045,7 +2075,7 @@ def build_review_prompts(
     system = (
         "你是儿童短视频文案的审稿人，不是作者。"
         f"{DAILY_STORY_RELATION_RULE}\n"
-        "你的唯一任务是像观众一样逐句读这段对白，挑出「读着出戏」的硬伤。\n"
+        f"{reading_task}"
         "issues只列判定确实成立的问题；已排除的疑点不得放入issues。"
         "每项kind、desc与证据结论须一致，不能标成旁白/错位却在desc解释它是自然交际、不构成错误。\n"
         "判错前先区分客观事实、人物辩解、规则提议和引用，不能混为一层："
@@ -2069,7 +2099,7 @@ def build_review_prompts(
         "多个物件同时存在完全正常，只有后文依赖了一个未经交代的替换/状态变化才报。\n"
         "C 规则：谁宣布什么规则、按什么判输赢、谁赢、赢了得到什么须前后一致；"
         "允许角色明确提出加赛/改规则，但不能无对白依据地从一种玩法跳到另一种。\n"
-        "D 事件前提：后文结果、损坏、分割、输赢、拿到某物等若依赖前文事件，须先有文本依据；"
+        f"{event_premise_rule}"
         "若缺失，kind=缺前提，并写 missing_relation 说明『缺什么关系/事件 → 后文哪句依赖它』。\n"
         "E 重复推进：同一质问组按“质问对象 + 依据/后果 slot”比较；"
         "只有某句与同组任一句在对象、依据、后果、时间或条件上新增 slot 数为 0 才报重复。"
@@ -2361,8 +2391,6 @@ def build_review_prompts(
             "逐行source_audit及重复审核仍完整输出，不输出创作模板的f_structure_audit或g_structure_audit；"
             "不要为满足模板建议新增拒绝、道歉、帮助或不同结局。\n"
         )
-    from app.services.gold_story.gold_chat.source_structure import source_visual_action_evidence
-    visual_actions = source_visual_action_evidence(story)
     if visual_actions is not None:
         system += (
             "\n【本篇实际成稿的画面与对白依据】本次审核的实际成稿包含已绑定的原片画面动作和配音对白。"
@@ -2427,7 +2455,8 @@ def build_review_prompts(
         f"矛盾内核：{story.get('conflict_core') or ''}\n\n"
         f"{beat_text + chr(10) + chr(10) if beat_text else ''}"
         f"{source_block}"
-        f"对白：\n{numbered_dialogue(story)}\n\n"
+        f"{'实际成稿（画面行非配音，编号仅指对白）' if visual_actions is not None else '对白'}：\n"
+        f"{_review_script_with_visuals(story, visual_actions)}\n\n"
         "逐句读一遍，按上面类别输出 JSON。"
     )
     return system, user

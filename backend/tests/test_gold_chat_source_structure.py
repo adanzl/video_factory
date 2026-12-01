@@ -456,7 +456,7 @@ def test_verified_source_visual_context_also_reaches_system_premise_rules(monkey
     from app.services.gold_story.gold_chat import source_structure
     story={"dialogue":[{"speaker":"灿灿","line":"我这边怎么走都不动呢？"}]}
     monkeypatch.setattr(source_structure,"source_visual_action_evidence",lambda chat:{"items":[
-        {"line":1,"timing":"during","text":"两孩分向行走，转轮停滞。","actors":["昭昭","灿灿"]}]})
+        {"line":1,"timing":"during","source_fact":"source-fact-1","text":"两孩分向行走，转轮停滞。","actors":["昭昭","灿灿"]}]})
     system,user=review.build_review_prompts("原片",story)
     assert "本篇实际成稿的画面与对白依据" in system
     assert "during动作可与该行对白同时成立" in system
@@ -1070,3 +1070,60 @@ def test_pure_action_gap_anchoring_preserves_original_speech_boundaries(monkeypa
         assert proof and len(proof["items"])==1
         item=proof["items"][0]
         assert (item["line"],item["timing"])==((1,"before") if position=="opening" else (2,"after"))
+
+
+
+def test_visual_story_premise_rules_consistently_include_verified_current_picture():
+    from app.services.gold_story.gold_chat import source_structure as structure
+    from app.services.daily_story.review import build_review_prompts
+    row,chat=visual_fixture_data();chat=structure.prepare_source_visual_actions(chat,row)
+    assert structure.source_visual_action_evidence(chat)
+    system,user=build_review_prompts("动作前提",chat,beat_chain=row["payload"]["scene_contract"]["beat_chain"])
+    assert "13 缺前提：回应/解围依赖的触发事件在前面对白或对应时点已经成立的绑定画面中未成立" in system
+    assert "须先在对白或对应时点已经成立的绑定画面中有依据" in system
+    assert "须先有文本依据" not in system
+    assert "触发事件在前面对白中未成立" not in system
+    assert "S1给鞋底涂抹胶水" in user and "after动作不能当作该行对白已经听到或看到的前提" in system
+
+
+@pytest.mark.parametrize("invalid",["missing","stale","unbound"])
+def test_text_only_or_invalid_visual_evidence_keeps_existing_dialogue_premise_rules(invalid):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    from app.services.daily_story.review import build_review_prompts
+    row,chat=visual_fixture_data()
+    if invalid=="stale":
+        chat=structure.prepare_source_visual_actions(chat,row);chat["dialogue"][0]["line"]="正文已改，不能再用旧画面绑定。"
+    elif invalid=="unbound":chat["gold_source_visual_actions"]={"items":[{"line":1,"text":"任意动作"}]}
+    assert structure.source_visual_action_evidence(chat) is None
+    system,user=build_review_prompts("动作前提",chat,beat_chain=row["payload"]["scene_contract"]["beat_chain"])
+    assert "触发事件在前面对白中未成立" in system and "须先有文本依据" in system
+    assert "你的唯一任务是像观众一样逐句读这段对白" in system
+    assert "本篇实际成稿的画面与对白依据" not in system
+
+
+
+def test_bound_pictures_are_interleaved_without_creating_dialogue_numbers():
+    import re
+    from app.services.gold_story.gold_chat import source_structure as structure
+    from app.services.daily_story.review import build_review_prompts
+    row,chat=visual_fixture_data()
+    row["payload"]["scene_contract"]["beat_chain"][0]["source_visual_before_refs"]=[1]
+    row["payload"]["scene_contract"]["beat_chain"][-1]["source_visual_after_refs"]=[3]
+    chat=structure.prepare_source_visual_actions(chat,row)
+    _,user=build_review_prompts("动作顺序",chat)
+    script=user.rsplit("实际成稿（画面行非配音，编号仅指对白）：",1)[1]
+    assert script.index("S1给鞋底涂抹胶水")<script.index("1. 昭昭")
+    assert script.index("S1和S2实际拥抱")>script.index("3. 昭昭")
+    assert "第1句之前" in script and "第3句之后" in script
+    assert re.findall(r"^(\d+)\. ",script,re.M)==["1","2","3"]
+    assert script.count("S1给鞋底涂抹胶水")==script.count("S1和S2实际拥抱")==1
+
+
+def test_stale_picture_cannot_enter_inline_actual_script():
+    from app.services.gold_story.gold_chat import source_structure as structure
+    from app.services.daily_story.review import build_review_prompts,numbered_dialogue
+    row,chat=visual_fixture_data();chat=structure.prepare_source_visual_actions(chat,row)
+    chat["dialogue"][0]["line"]="正文已变化，旧画面不能充当证据。"
+    _,user=build_review_prompts("失效画面",chat)
+    assert "实际成稿（画面行非配音" not in user
+    assert "对白：\n"+numbered_dialogue(chat) in user and "【已绑定画面，非配音；" not in user
