@@ -45,6 +45,13 @@ def parent_line_looks_preachy(line: str) -> bool:
     speech = re.sub(r"告诉(?:我(?:们)?|妈妈|爸爸|大家)", "", text)
     if any(word in speech for word in MOM_BANNED_IN_LINE):
         return True
+    # A parent asking how the other person will teach the parent is the
+    # learner, not the instructor. Remove only that question; keep markers
+    # in adjacent clauses, including rhetorical instructions ending in ?.
+    speech = re.sub(
+        r"(?:你(?:们)?(?:要|想|打算|准备)?)?(?:怎么|如何|怎样)教我(?:们)?[^，,。！？?!]{0,16}[？?]",
+        "", speech,
+    )
     return bool(MOM_PREACH_JIAO_RE.search(speech))
 
 # 身份自称归属：孩子标签（逐字稿/seed 都可能用）与家长标签。

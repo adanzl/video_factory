@@ -2866,3 +2866,25 @@ def test_foreign_question_fulfills_its_own_source_beat(line,speaker,expected):
     from app.services.gold_story.gold_chat.validate import _line_fulfills_beat
     entry={"speaker":"灿灿","intent":"用英文再问一遍「What's your name?」"}
     assert _line_fulfills_beat(speaker,line,entry) is expected
+
+
+def test_parent_learning_question_is_not_preaching():
+    from app.services.gold_story.scene import parent_line_looks_preachy
+
+    for line in ["那你说说，你要怎么教我做爸爸？", "你准备怎样教我们做这道题？",
+                 "如何教我做饭？", "你打算怎么教我呀?"]:
+        assert not parent_line_looks_preachy(line), line
+    for line in ["我来教你写作业。", "我教你的还少吗？", "你应该怎么做？",
+                 "你怎么教我？记住下次要早睡。", "你怎么教我？我来教你。",
+                 "你怎么教我孩子做作业，这样不对。"]:
+        assert parent_line_looks_preachy(line), line
+
+
+def test_parent_learning_question_passes_hard_preaching_check():
+    from app.services.gold_story.gold_chat.validate import validate_chat_hard
+
+    story = {"story_type": "I", "dialogue": [
+        {"speaker": "爸爸", "line": "那你说说，你要怎么教我做爸爸？"},
+        {"speaker": "昭昭", "line": "我先说说好爸爸的标准。"},
+    ]}
+    assert not [e for e in validate_chat_hard(story, mom_lines_max=4) if "像说教" in e]
