@@ -52,6 +52,13 @@ def parent_line_looks_preachy(line: str) -> bool:
         r"(?:你(?:们)?(?:要|想|打算|准备)?)?(?:怎么|如何|怎样)教我(?:们)?[^，,。！？?!]{0,16}[？?]",
         "", speech,
     )
+    # Requests to learn and an explicit inability to teach do not instruct
+    # the child. Other clauses still go through the same preaching check.
+    speech = re.sub(
+        r"(?:你(?:们)?(?:来|能不能|可不可以)?|请(?:你)?|能不能|可不可以)教我(?:们)?|"
+        r"(?:不会|不能|没法|无法|不想)教|教(?:不了|不会|不动)",
+        "", speech,
+    )
     return bool(MOM_PREACH_JIAO_RE.search(speech))
 
 # 身份自称归属：孩子标签（逐字稿/seed 都可能用）与家长标签。

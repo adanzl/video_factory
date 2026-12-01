@@ -1544,6 +1544,37 @@ def _try_local_premise_align(
     return patched
 
 
+def _missing_seed_voice_rows(
+    chat: dict[str, Any], row: dict[str, Any], dialogue_seed: list[Any] | None,
+) -> list[tuple[str, str]]:
+    """A verified silent action lands in pictures; spoken seed still needs voice."""
+    from app.services.gold_story.gold_chat.patch import missing_seed_rows
+    from app.services.gold_story.gold_chat.source_actions import (
+        cached_source_action_projection, pure_action_seed_ids,
+    )
+    from app.services.gold_story.gold_chat.source_structure import source_visual_action_evidence
+
+    seed = dialogue_seed or []
+    visual = source_visual_action_evidence(chat)
+    if visual is None or seed != (row.get("payload") or {}).get("dialogue_seed"):
+        return missing_seed_rows(chat.get("dialogue"), seed)
+    projection = cached_source_action_projection(row)
+    pure_ids = pure_action_seed_ids(projection)
+    covered: set[int] = set()
+    for action in projection:
+        if any(
+            picture.get("source_fact") == action.get("source_fact")
+            and picture.get("text") == action.get("text")
+            and set(action.get("actors") or []).issubset(picture.get("actors") or [])
+            for picture in visual["items"]
+        ):
+            covered.update(({action["seed_id"]} | set(action.get("pure_action_seed_ids") or [])) & pure_ids)
+    voice_seed = [item for seed_id, item in enumerate(seed, 1)
+                  if not (seed_id in covered and isinstance(item, dict)
+                          and item.get("material_kind") == "action")]
+    return missing_seed_rows(chat.get("dialogue"), voice_seed)
+
+
 def run_gold_chat_final_acceptance_with_semantic_repair(
     chat: dict[str, Any],
     row: dict[str, Any],
@@ -1563,7 +1594,6 @@ def run_gold_chat_final_acceptance_with_semantic_repair(
     repair_budget: Any | None = None,
 ) -> tuple[dict[str, Any], int]:
     """导出前统一修稿；共享预算耗尽后，纯重复终检仅额外救援一次。"""
-    from app.services.gold_story.gold_chat.patch import missing_seed_rows
     from app.services.gold_story.gold_chat.repair import (
         GoldChatRepairBudget,
         GoldChatRepairExhausted,
@@ -1596,7 +1626,7 @@ def run_gold_chat_final_acceptance_with_semantic_repair(
     # 「缺前提」，也没有后继锚点，会在终检静默丢失。这里不等引用，按 seed 覆盖
     # 确定性补回一次；补不动就不动（不占语义预算，也不插必挂的行）。
     if dialogue_seed:
-        if missing_seed_rows(current.get("dialogue"), dialogue_seed):
+        if _missing_seed_voice_rows(current, row, dialogue_seed):
             covered = _try_local_premise_align(current, dialogue_seed, validate_chat)
             if covered is not None:
                 current = covered
@@ -1623,8 +1653,8 @@ def run_gold_chat_final_acceptance_with_semantic_repair(
             # 拍落地覆盖（专家裁决层①/②）：整场缺席的角色拍必须当硬伤处理，
             # 否则无人引用的收尾拍（家长反应）会在终检静默通过。缺口进结构化
             # 反馈走重掷，而不是无声丢掉。
-            missing_coverage = missing_seed_rows(
-                current.get("dialogue"), dialogue_seed
+            missing_coverage = _missing_seed_voice_rows(
+                current, row, dialogue_seed
             ) if dialogue_seed else []
             if missing_coverage:
                 raise GoldChatSemanticBlocked(
@@ -1693,8 +1723,8 @@ def run_gold_chat_final_acceptance_with_semantic_repair(
                 absent = (
                     {
                         sp
-                        for sp, _text in missing_seed_rows(
-                            current.get("dialogue"), dialogue_seed
+                        for sp, _text in _missing_seed_voice_rows(
+                            current, row, dialogue_seed
                         )
                     }
                     if dialogue_seed

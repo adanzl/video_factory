@@ -1127,3 +1127,39 @@ def test_stale_picture_cannot_enter_inline_actual_script():
     _,user=build_review_prompts("失效画面",chat)
     assert "实际成稿（画面行非配音" not in user
     assert "对白：\n"+numbered_dialogue(chat) in user and "【已绑定画面，非配音；" not in user
+
+
+def test_silent_seed_voice_coverage_requires_independent_bound_picture(monkeypatch):
+    from app.services.gold_story.gold_chat import finalize, source_actions, source_structure
+    seed=[{"speaker":"爸爸","intent":"带妈妈去做家务。","material_kind":"action","source_refs":[6]}]
+    row={"payload":{"dialogue_seed":seed}}
+    chat={"dialogue":[{"speaker":"昭昭","line":"妈妈，你先教我这道题吧。"}]}
+    action={"seed_id":1,"source_fact":6,"text":"S4带S3离开。","actors":["爸爸"],"pure_action":True}
+    monkeypatch.setattr(source_actions,"cached_source_action_projection",lambda row:[action])
+    picture={"source_fact":6,"text":"S4带S3离开。","actors":["爸爸","妈妈"]}
+    monkeypatch.setattr(source_structure,"source_visual_action_evidence",lambda chat:{"items":[picture]})
+    assert finalize._missing_seed_voice_rows(chat,row,seed)==[]
+    picture["actors"]=["妈妈"]
+    assert finalize._missing_seed_voice_rows(chat,row,seed)==[("爸爸","带妈妈去做家务。")]
+    picture["actors"]=["爸爸"];picture["text"]="S4留在屋内。"
+    assert finalize._missing_seed_voice_rows(chat,row,seed)
+    picture["text"]="S4带S3离开。";action.pop("pure_action")
+    assert finalize._missing_seed_voice_rows(chat,row,seed)
+    action["pure_action"]=True;seed[0]["material_kind"]="speech"
+    assert finalize._missing_seed_voice_rows(chat,row,seed)
+    seed[0]["material_kind"]="action"
+    monkeypatch.setattr(source_structure,"source_visual_action_evidence",lambda chat:None)
+    assert finalize._missing_seed_voice_rows(chat,row,seed)
+
+
+def test_silent_seed_does_not_cover_same_actor_spoken_seed(monkeypatch):
+    from app.services.gold_story.gold_chat import finalize, source_actions, source_structure
+    seed=[{"speaker":"爸爸","intent":"带妈妈去做家务。","material_kind":"action"},
+          {"speaker":"爸爸","intent":"我答应帮你。","material_kind":"speech"}]
+    row={"payload":{"dialogue_seed":seed}}
+    chat={"dialogue":[{"speaker":"昭昭","line":"妈妈，你先教我这道题吧。"}]}
+    action={"seed_id":1,"source_fact":6,"text":"S4带S3离开。","actors":["爸爸"],"pure_action":True}
+    monkeypatch.setattr(source_actions,"cached_source_action_projection",lambda row:[action])
+    monkeypatch.setattr(source_structure,"source_visual_action_evidence",lambda chat:{"items":[dict(action)]})
+    assert finalize._missing_seed_voice_rows(chat,row,seed)==[("爸爸","我答应帮你。")]
+    assert finalize._missing_seed_voice_rows(chat,row,seed[:1])==[("爸爸","带妈妈去做家务。")]

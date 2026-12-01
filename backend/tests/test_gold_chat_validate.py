@@ -2888,3 +2888,13 @@ def test_parent_learning_question_passes_hard_preaching_check():
         {"speaker": "昭昭", "line": "我先说说好爸爸的标准。"},
     ]}
     assert not [e for e in validate_chat_hard(story, mom_lines_max=4) if "像说教" in e]
+
+
+def test_parent_request_to_learn_and_teaching_inability_are_not_preaching():
+    from app.services.gold_story.scene import parent_line_looks_preachy
+    for line in ["拜拜妈，你来教我吧！", "我这儿忙着呢，还得做饭洗衣拖地，教不了。",
+                 "请你教我做饭。", "我不会教这道题，你能不能教我？", "我教不动了。"]:
+        assert not parent_line_looks_preachy(line), line
+    for line in ["你来教我吧，我再教你。", "我教不了，你应该先看书。",
+                 "我不会教，你记住不要再犯。", "我教你怎么做，你来跟着学。"]:
+        assert parent_line_looks_preachy(line), line
