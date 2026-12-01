@@ -1844,6 +1844,8 @@ def build_scene_contract(
             "有source_cast_review时演员分工固定，source_role_cast原样返回；未知标签不等于可以合并不同S编号。"
             "原有单孩可只保留单孩，父母原有功能不得转移；可选旁观角色没有素材时不补话。"
             "动作与对白可以分别作为素材单元，普通看向/笑/哭不是新资格；事实与非关键旁观区分。"
+            "required=false且不是收束的旁观或插话可以不编入契约；不能为覆盖全部原句把非核心成人职业身份迁给孩子。"
+            "背景/仅提及的人物保留其事实身份和涉及数量，不强塞到source_role_cast；无动作的受分配者可只拍命名餐碗，不能改变人数或轮次。"
             "characters列实际所需演员；location保留车内、路边、商店等真实功能场景。"
             "只输出完整JSON：source_role_cast、story_type、source_type、location、characters、object、conflict、mechanism、facts空数组、"
             "beat_chain数组（speaker、intent、addressee、material_kind、source_refs整数列表）、closing_intent、contract_confidence数字0到1。"
@@ -1862,7 +1864,16 @@ def build_scene_contract(
         if source_role_ledger:
             from .source_roles import validate_cast, SourceCastMappingError
             try:
-                data["source_role_cast"] = validate_cast(data.get("source_role_cast"), source_role_ledger)
+                if locked_cast and material_plan:
+                    # The reviewed input owns casting; the LLM still owns every beat and
+                    # its actual speaker/action remains subject to independent H4 review.
+                    proposed_cast = data.get("source_role_cast")
+                    data["source_role_cast"] = validate_cast(locked_cast, source_role_ledger)
+                    data["source_cast_assignment_basis"] = "reviewed_source_input"
+                    if proposed_cast != data["source_role_cast"]:
+                        data["model_proposed_source_role_cast"] = proposed_cast
+                else:
+                    data["source_role_cast"] = validate_cast(data.get("source_role_cast"), source_role_ledger)
                 if locked_cast and data["source_role_cast"] != locked_cast:
                     raise SourceCastMappingError("source reviewed cast changed; expected=" + json.dumps(locked_cast, ensure_ascii=False))
             except ModelOutputError as exc:
@@ -2059,11 +2070,14 @@ def build_scene_contract(
             data["remap_note"] = scrubbed
     confidence = _response_score(data, "contract_confidence", "H3a")
     if confidence < 0.35:
-        if source_role_ledger and source_role_ledger.get("source_actor_registry") is True:
+        if material_plan and source_role_ledger and source_role_ledger.get("source_actor_registry") is True:
+            data["contract_review_required"] = True
+        elif source_role_ledger and source_role_ledger.get("source_actor_registry") is True:
             raise SourceRejected(
                 f"H3a source_mapping_unavailable: contract_confidence={confidence:.2f}，未得到可靠的来源改编契约",
                 diagnostics={"stage": "H3a", "candidate_contract": data, "contract_confidence": confidence})
-        raise ModelOutputError(f"H3a low contract_confidence={confidence:.2f}")
+        else:
+            raise ModelOutputError(f"H3a low contract_confidence={confidence:.2f}")
     if source_grounded:
         data["source_grounded"] = True
     if source_role_ledger:
@@ -2138,6 +2152,9 @@ def build_dialogue_seed(
                  "最后一条真实来源台词必须落实closing_turn_ids中的原文收束，不能只在closing_intent或beat_chain里写。"
                  "只有契约明确全组witness_only的旁观孩子可作无新事实短反应并不引用原文，其余台词不可虚贴synthetic绕过。")
     seed_system = (_FACT_MATERIAL_SEED_SYSTEM if material_plan and role_ledger and role_ledger.get("source_actor_registry") is True else _H3B_SYSTEM)
+    if material_plan and role_ledger and role_ledger.get("source_actor_registry") is True:
+        user += ("\n只把契约中保留的关键素材组织成种子。required=false且非收束的旁观或插话可省略，"
+                 "不要额外从来源全文捞出非核心成人职业身份、年龄或资格给儿童念；不得改变已保留事实或删掉必要原因与收束。")
     data = chat(seed_system, user)
     if role_ledger and contract.get("source_role_cast"):
         from .source_roles import align_seed_cast
@@ -2722,6 +2739,8 @@ _FACT_FIT_SYSTEM = (
     "不强求立规、回旋镖、问倒或某个结构公式，不因单孩、家长原有台词数量、无对白动作或原演员成年扣分。"
     "来源不必原本就是父母两孩家庭，允许用四名固定演员的子集承接合法角色；素材阶段不强凑双孩。"
     "普通追问、陈述眼前事实、表达不解、投诉或要求报警都不是成人专属资格，不能因原发声者成年人便禁止儿童说同样的普通内容。"
+    "儿童转述父母争吵、帮助拨号、介绍当事人或澄清误会，不等于儿童自己具有婚姻身份或处理婚姻的成人权力；必须按实际S编号分工检查。"
+    "成年演员饰电话祖父而源父亲只被提及时，二者仍是不同来源身份，不能因目标演员标签叫爸爸就自行认定合并祖父与父亲。"
     "亲吻、笑、哭、板脸、转头、停止笑是普通情绪与动作，不需要婴儿生理条件；不能要求学龄孩子必须新增语言或动机才能做这些表情。"
     "只有明确月龄/发育技能、襁褓产房、奶嘴或婴儿喂养等决定戏核的条件才按婴儿依赖核对。"
     "婴儿喂养/成长、成人婚姻孕产等核心不能硬迁学龄儿童；家长唯一主角且儿童无戏仍不适配。"

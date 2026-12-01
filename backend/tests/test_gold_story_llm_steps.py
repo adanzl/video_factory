@@ -2259,8 +2259,8 @@ def test_material_plan_does_not_apply_final_turn_budget_but_keeps_actor_validati
     assert any("turns_exceed" in e for e in validate_scene(contract))
 
 
-@pytest.mark.parametrize("confidence,expected",[(.2,llm_steps.SourceRejected),(None,llm_steps.ModelOutputError)])
-def test_low_confidence_fact_plan_is_adaptation_rejection_but_missing_score_is_model_error(monkeypatch,confidence,expected):
+@pytest.mark.parametrize("confidence,expected",[(.2,None),(None,llm_steps.ModelOutputError)])
+def test_low_confidence_material_plan_reaches_review_but_missing_score_is_model_error(monkeypatch,confidence,expected):
     import copy
     monkeypatch.setattr(llm_steps,"_fact_text_model",lambda:"deepseek-test")
     ledger={"source_actor_registry":True,"roles":{"S1":{"kind":"child"},"S2":{"kind":"parent"}},
@@ -2279,12 +2279,14 @@ def test_low_confidence_fact_plan_is_adaptation_rejection_but_missing_score_is_m
     def chat(*a,**k):calls.append(1);return copy.deepcopy(contract)
     monkeypatch.setattr(llm_steps,"_chat_json",chat)
     contract["contract_confidence"]=confidence
-    with pytest.raises(expected) as caught:
-        llm_steps.build_scene_contract(story_raw="妈妈拿走课本，孩子问何时还，妈妈答应后归还。",
-            h3={"structure_type":"G"},source_grounded=True,source_transcript="固定事实",source_role_ledger=ledger,material_plan=True)
+    args=dict(story_raw="妈妈拿走课本，孩子问何时还，妈妈答应后归还。",
+        h3={"structure_type":"G"},source_grounded=True,source_transcript="固定事实",source_role_ledger=ledger,material_plan=True)
+    if expected:
+        with pytest.raises(expected):llm_steps.build_scene_contract(**args)
+    else:
+        result=llm_steps.build_scene_contract(**args)
+        assert result["contract_confidence"]==confidence and result["contract_review_required"] is True
     assert len(calls)==1
-    if confidence is not None:
-        assert caught.value.diagnostics["candidate_contract"]["contract_confidence"]==confidence
 
 
 def test_material_plan_three_units_reach_semantic_audit_without_film_padding():

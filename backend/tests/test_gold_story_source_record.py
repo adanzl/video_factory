@@ -541,3 +541,26 @@ def test_reviewed_cast_never_approves_new_factual_errors(monkeypatch):
         mechanism="M1",structure_type="A",speaker_map_note="固定分工",dialogue_seed=[{"speaker":"昭昭","intent":"我考了16分"}],beat=[],scene_contract=contract)
     assert len(calls)==2 and result["pass"] is False and result["core_event_supported"] is False
     assert result["age_check_basis"]["kind"]=="source_reviewed_cast" and result["core_event_issues"]
+
+
+@pytest.mark.parametrize("confidence", [.2, .9])
+def test_material_contract_uses_reviewed_cast_without_editing_model_beats(monkeypatch, confidence):
+    from app.services.gold_story.collect import llm
+    data=record();cast={"S1":"妈妈","S2":"昭昭"}
+    data["review"]={"casting":{"source_record_hash":data["record_hash"],"cast":cast,"source_age_compatible":False}}
+    ledger=source.compile_ledger(data)
+    proposal={"source_role_cast":{"S1":"妈妈","S2":"昭昭","S999":"灿灿"},
+        "characters":["妈妈","昭昭"],"location":"客厅","object":["成绩"],"conflict":"读成绩", "mechanism":"误会",
+        "facts":[],"contract_confidence":confidence,"closing_intent":"妈妈回房间",
+        "beat_chain":[{"speaker":"昭昭","intent":"妈妈16分","material_kind":"dialogue","source_refs":[1]},
+                      {"speaker":"妈妈","intent":"回房间","material_kind":"action","source_refs":[2]}]}
+    calls=[]
+    def chat(*a,**k):calls.append(a);return copy.deepcopy(proposal)
+    monkeypatch.setattr(llm,"_chat_json",chat)
+    result=llm.build_scene_contract(story_raw=source.story_text(data),h3={"structure_type":"G"},
+        source_grounded=True,source_role_ledger=ledger,material_plan=True)
+    assert len(calls)==1 and result["source_role_cast"]==cast
+    assert result["model_proposed_source_role_cast"]==proposal["source_role_cast"]
+    assert result["source_role_ledger"]["source_cast_review"]["source_age_compatible"] is False
+    assert [(x["speaker"],x["intent"]) for x in result["beat_chain"]]==[(x["speaker"],x["intent"]) for x in proposal["beat_chain"]]
+    assert result.get("contract_review_required",False) is (confidence<.35)
