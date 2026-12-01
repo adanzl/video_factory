@@ -360,13 +360,13 @@ def test_final_review_prompt_actually_includes_cast_mapping_for_source_plan():
     assert '实际台词称谓、事件主人和物权归属' in user
 
 
-def complete_g_source_fixture(monkeypatch):
+def complete_g_source_fixture(monkeypatch, story_type="G"):
     record, chat, result = fixture_data()
     text = ["老板，这个东西要多少钱呀？", "这个五块钱，你要买吗？", "可我今天只带了两块钱呀。",
             "我看看你到底想说什么。", "老板，你的肌肉真好看呀。", "你这是在夸我的肌肉吗？",
             "还有你的头发，也特别好看。", "那好吧，两块钱卖给你了。", "我也带了两块，能买水吗？",
             "可以，这瓶水你拿着吧。", "老板，你今天看起来真帅。", "那这颗糖也送给你拿着。"]
-    chat.update(story_type="G", punchline_explain="G类嘴硬心软", source_link_review=True,
+    chat.update(story_type=story_type, punchline_explain=story_type + "类原片改编", source_link_review=True,
                 dialogue=[{"speaker":"灿灿" if i % 2 == 0 else "爸爸", "line":line} for i,line in enumerate(text)])
     chat["gold_source_line_plan"] = [{"line":i,"speaker":row["speaker"],"role":"content","source_seed_ids":[i],"intent":row["line"]}
                                     for i,row in enumerate(chat["dialogue"],1)]
@@ -424,9 +424,10 @@ def test_original_structure_scope_rejects_stale_negative_or_unbound_candidates(m
     errors=[];append_g_body_errors(chat,errors);assert errors
 
 
-def test_bound_original_g_closing_is_not_penalized_for_missing_creative_collapse(monkeypatch):
+@pytest.mark.parametrize("story_type", ["F", "G", "H"])
+def test_bound_original_closing_is_not_penalized_for_missing_creative_collapse(monkeypatch, story_type):
     from app.services.daily_story.quality import attach_daily_story_quality
-    chat=complete_g_source_fixture(monkeypatch)
+    chat=complete_g_source_fixture(monkeypatch, story_type=story_type)
     attach_daily_story_quality(chat,theme="原片",finalize=True,skip_relevancy=True)
     assert "无破功软收" not in chat["quality"]["structure_cons"]
     chat["gold_source_structure_review"]["closing_complete"]=False
@@ -448,3 +449,27 @@ def test_source_cast_identity_rule_reaches_system_prompt_without_exempting_actua
     story.pop("gold_source_grounded")
     system,_=build_review_prompts("创作",story)
     assert "【本篇来源演员与角色身份的适用规则】" not in system
+
+
+def test_verified_source_visual_context_also_reaches_system_premise_rules(monkeypatch):
+    from app.services.daily_story import review
+    from app.services.gold_story.gold_chat import source_structure
+    story={"dialogue":[{"speaker":"灿灿","line":"我这边怎么走都不动呢？"}]}
+    monkeypatch.setattr(source_structure,"source_visual_action_evidence",lambda chat:{"items":[
+        {"line":1,"timing":"during","text":"两孩分向行走，转轮停滞。","actors":["昭昭","灿灿"]}]})
+    system,user=review.build_review_prompts("原片",story)
+    assert "本篇实际成稿的画面与对白依据" in system
+    assert "during动作可与该行对白同时成立" in system
+    assert "after动作不能当作该行对白" in system
+    assert "不能证明未列出的动作" in system
+    monkeypatch.setattr(source_structure,"source_visual_action_evidence",lambda chat:None)
+    system,_=review.build_review_prompts("普通创作",story)
+    assert "本篇实际成稿的画面与对白依据" not in system
+
+
+def test_complete_original_structure_does_not_remove_f_independent_stage_audit(monkeypatch):
+    from app.services.daily_story.review import _validate_source_audit, build_review_prompts
+    chat=complete_g_source_fixture(monkeypatch, story_type="F")
+    assert _validate_source_audit({},chat)
+    _,user=build_review_prompts("原片",chat)
+    assert "【F来源结构独立终审】" in user

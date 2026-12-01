@@ -2343,6 +2343,15 @@ def build_review_prompts(
     from app.services.gold_story.gold_chat.source_structure import source_visual_action_evidence
     visual_actions = source_visual_action_evidence(story)
     if visual_actions is not None:
+        system += (
+            "\n【本篇实际成稿的画面与对白依据】本次审核的实际成稿包含已绑定的原片画面动作和配音对白。"
+            "下面source_visual_actions是程序验证过演员、原片事实及具体行时点的画面指令。"
+            "前述事件前提、状态、位置的核验须同时依据这些画面与对白，不能限定为必须先有另一句台词交代。"
+            "before动作在该行对白前成立，during动作可与该行对白同时成立，after动作不能当作该行对白已经听到或看到的前提。"
+            "已绑定的具体动作可直接支持同一时点当事人的自然询问、惊呼或提醒；不能仅因其第一次由该行画面呈现就报缺前提。"
+            "这些指令不能证明未列出的动作，也不能替代原有发言或改变行动者、归属、顺序和结果；"
+            "过去的转述不自动算当前发生，原片中的伴随动作也不允许机械念成口播。\n"
+        )
         source_block += (
             "\n【成稿已绑定原片画面动作，不是配音】"
             + json.dumps(visual_actions["items"], ensure_ascii=False)
