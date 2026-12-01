@@ -191,6 +191,18 @@ def verified_source_role_mapping(row: dict[str, Any] | None) -> str | None:
 def prepare_source_structure_review(chat: dict[str, Any], row: dict[str, Any] | None) -> dict[str, Any]:
     """Run the same bound review before lexical checks; later scoring reuses it."""
     payload = (row or {}).get("payload") or {}
+    approval = payload.get("audit") if isinstance(payload, dict) else None
+    if isinstance(payload, dict) and chat.get("gold_source_grounded") is True and isinstance(approval, dict) and approval.get("pass") is True:
+        from app.services.gold_story.collect import source_record
+        if payload.get("source_fact_record") is not None or payload.get("source_flow_version") == source_record.VERSION:
+            from app.services.gold_story.gold_chat.status import gold_chat_source_text
+            actual_source = gold_chat_source_text(row or {})
+            if chat.get("source_raw") != actual_source:
+                quality = {**(chat.get("quality") or {}), "semantic_pass": None, "semantic_pending": True,
+                           "humor_pending": True, "review_status": "review_pending"}
+                quality.pop("reviewed_content_hash", None)
+                quality.pop("semantic_reviewed_at", None)
+                chat = {**chat, "source_raw": actual_source, "quality": quality}
     if not isinstance(payload, dict) or not is_source_grounded_dialogue(chat):
         return prepare_source_visual_actions(chat, row)
     record = payload.get("source_fact_record")

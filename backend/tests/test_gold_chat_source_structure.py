@@ -5,7 +5,11 @@ from app.services.gold_story.collect import source_record, llm
 
 def fixture_data():
     record={"version":source_record.VERSION,"model":"qwen3.8-omni-flash","input_video_sha256":"a"*64,"event_window":None,
-        "source":{"source_story":"孩子争执后母亲要求道歉拥抱，两人实际和好"}}
+        "source":{"source_story":"孩子争执后母亲要求道歉拥抱，两人实际和好",
+            "has_complete_event":True,"confidence":.9,"source_type":"field","critical_uncertainties":[],"reason":"完整来源测试夹具",
+            "actors":[{"id":"S1","kind":"parent","label":"母亲"},{"id":"S2","kind":"child","label":"弟弟"},{"id":"S3","kind":"child","label":"姐姐"}],
+            "facts":[{"actor_ids":["S1","S2","S3"],"text":"孩子争执后母亲要求道歉拥抱，两人实际和好","kind":"observed","required":True,"evidence_time_sec":0}],
+            "closing_fact_indices":[1]}}
     record["record_hash"]=source_record._content_hash(record)
     chat={"gold_source_grounded":True,"story_type":"H","source_raw":record["source"]["source_story"],"source_role_mapping":"母亲饰妈妈，两孩保留",
         "dialogue":[{"speaker":"昭昭","line":"我不想跟姐姐握手。"},{"speaker":"妈妈","line":"你们互相道歉，再抱一下。"},
@@ -1287,3 +1291,19 @@ def test_final_review_keeps_public_split_separate_from_private_ownership():
     assert '原当事人认错、另一孩承接已有的保工作要求' in system
     assert '私有经历' in system and '不能借拆台词换身体' in system
     assert '不能拿计划里正确的演员覆盖成稿中的错绑' in system
+
+
+def test_source_error_answers_do_not_require_fabricated_objective_premises():
+    from app.services.daily_story.review import build_review_prompts
+    _, chat = visual_fixture_data()
+    _, user = build_review_prompts('原片知识误答', chat)
+    assert '原片确实说过，不等于发言内容客观为真' in user
+    assert '不能要求额外画面证明错误答案正确' in user
+    assert '取出一件不代表整个容器已空' in user
+    assert '仍拿在谁手里不等于仍在容器内' in user
+    assert '允许提问者自己知道答案或正展示物体' in user
+    assert '原片没有的新问题仍不得添加' in user
+    assert '不要求在更早行重复预告同一名词' in user
+    assert '不能因此新增原片没有的物品' in user
+    assert '未执行计划不能变成已执行' in user
+    assert '纯舞台步骤口播仍须修改' in user

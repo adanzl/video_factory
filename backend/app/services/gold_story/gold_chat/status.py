@@ -26,11 +26,31 @@ _GOLD_CHAT_ERROR_CLEAR_KEYS = (
 
 
 def gold_chat_source_text(row: dict[str, Any]) -> str:
-    """仅为显式授权、且仍绑定当前原文的重构提供生成依据；不改原始素材。"""
+    """Use the canonical facts everywhere; explicit reconstruction remains bound to the stored original."""
     payload = row.get("payload") or {}
     original = str(row.get("story_raw") or payload.get("story_raw") or "")
     adaptation = payload.get("gold_chat_adaptation")
     if adaptation is None:
+        from app.services.gold_story.collect import source_record
+        record = payload.get("source_fact_record")
+        if record is not None or payload.get("source_flow_version") == source_record.VERSION:
+            try:
+                valid = (isinstance(record, dict) and record.get("version") == source_record.VERSION
+                         and record.get("record_hash") == source_record._content_hash(record))
+            except (KeyError, TypeError):
+                valid = False
+            if not valid or not isinstance(record, dict):
+                from app.services.gold_story.collect.llm import ModelOutputError
+                raise ModelOutputError("规范来源记录缺失或校验失败，不能回退旧摘要")
+            try:
+                text = source_record.story_text(record)
+            except (KeyError, TypeError) as exc:
+                from app.services.gold_story.collect.llm import ModelOutputError
+                raise ModelOutputError("规范来源字段不完整，不能回退旧摘要") from exc
+            if not text.strip():
+                from app.services.gold_story.collect.llm import ModelOutputError
+                raise ModelOutputError("规范来源事实为空，不能回退旧摘要")
+            return text
         return original
     if not isinstance(adaptation, dict):
         raise ValueError("授权重构记录格式无效")
@@ -65,7 +85,15 @@ def gold_chat_recovery(row: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(candidate, dict) or not candidate.get("dialogue"):
         return None
     contract = payload.get("gold_chat_candidate_contract")
-    if not isinstance(contract, dict) or contract != gold_chat_candidate_contract(row):
+    if not isinstance(contract, dict):
+        return {"candidate": candidate, "revision": None,
+                "reason": "候选缺少来源快照或来源契约已变化，请重新转换"}
+    try:
+        current_contract = gold_chat_candidate_contract(row)
+    except (ValueError, TypeError, KeyError) as exc:
+        # A damaged row must remain unrecoverable without breaking the entire list API.
+        return {"candidate": candidate, "revision": None, "reason": "候选来源无效：" + str(exc)}
+    if contract != current_contract:
         return {"candidate": candidate, "revision": None,
                 "reason": "候选缺少来源快照或来源契约已变化，请重新转换"}
     encoded = json.dumps({"version": 1, "candidate": candidate, "contract": contract},

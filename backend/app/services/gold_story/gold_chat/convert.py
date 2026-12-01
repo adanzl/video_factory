@@ -1913,7 +1913,10 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
     role_errors = collect_character_address_errors(role_rows)
     if role_errors:
         row = {**row, "_gold_chat_rebuild_contract": "角色关系不合格：" + "；".join(role_errors)}
-    if len(story_raw) < 40:
+    from app.services.gold_story.collect.source_record import VERSION as SOURCE_FACTS_VERSION
+    canonical = payload.get("source_fact_record")
+    has_canonical_source = isinstance(canonical, dict) and canonical.get("version") == SOURCE_FACTS_VERSION
+    if len(story_raw) < 40 and not has_canonical_source:
         if role_errors:
             raise ValueError("角色关系不合格且原始素材不足，无法重建：" + "；".join(role_errors))
         logger.warning(

@@ -977,3 +977,68 @@ def test_new_canonical_seed_updates_execution_contract_before_h4(monkeypatch):
     source.validate_execution_plan(contract, result['dialogue_seed'])
     assert result['source_execution_plan_alignment']['previous_beat_chain'] == old_outline
     assert 'previous_beat_chain' not in json.dumps(contract)
+
+
+def test_chat_source_text_uses_verified_facts_instead_of_stale_row_summary():
+    from app.services.gold_story.gold_chat.status import gold_chat_source_text
+    data = record()
+    data['record_hash'] = source._content_hash(data)
+    row = {'story_raw': '旧摘要错误地声称袋里没有糖', 'payload': {'story_raw': '另一个旧摘要', 'source_fact_record': data}}
+    assert gold_chat_source_text(row) == source.story_text(data)
+    assert row['story_raw'] == '旧摘要错误地声称袋里没有糖'
+
+
+@pytest.mark.parametrize('data', [None, {}, {'version': source.VERSION, 'record_hash': 'wrong'}])
+def test_chat_source_text_never_falls_back_for_claimed_but_invalid_canonical_source(data):
+    from app.services.gold_story.gold_chat.status import gold_chat_source_text
+    with pytest.raises(ModelOutputError, match='不能回退旧摘要'):
+        gold_chat_source_text({'story_raw': '旧摘要不能救场', 'payload': {'source_flow_version': source.VERSION, 'source_fact_record': data}})
+
+
+def test_chat_source_text_keeps_explicit_reconstruction_bound_to_original_summary():
+    import hashlib
+    from app.services.gold_story.gold_chat.status import gold_chat_source_text
+    data = record()
+    data['record_hash'] = source._content_hash(data)
+    original = '这是保留在数据库里的原始素材正文。' * 3
+    adapted = '这是用户明确授权后重新创作的素材正文。' * 3
+    row = {'source_id': 'original', 'story_raw': original, 'payload': {'source_fact_record': data,
+        'gold_chat_adaptation': {'mode': 'authorized_reconstruction', 'approved': True, 'source_id': 'original',
+            'approved_at': '2026-12-02', 'approval_note': '明确授权', 'original_sha256': hashlib.sha256(original.encode()).hexdigest(), 'story_raw': adapted}}}
+    assert gold_chat_source_text(row) == adapted
+
+
+def test_preparing_review_rebinds_stale_source_and_invalidates_old_pass(monkeypatch):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    data = record()
+    data['record_hash'] = source._content_hash(data)
+    row = {'story_raw': '旧摘要', 'payload': {'source_fact_record': data, 'audit': {'pass': True}}}
+    chat = {'gold_source_grounded': True, 'source_raw': '旧摘要',
+        'dialogue': [{'speaker': '昭昭', 'line': '妈妈的成绩是十六分。'}],
+        'gold_source_line_plan': [{'line': 1, 'role': 'content', 'speaker': '昭昭', 'source_seed_ids': [1]}],
+        'quality': {'semantic_pass': True, 'reviewed_content_hash': 'old', 'semantic_reviewed_at': 'old'}}
+    before = copy.deepcopy(chat)
+    monkeypatch.setattr(structure, 'verified_source_role_mapping', lambda r: None)
+    monkeypatch.setattr(structure, 'prepare_source_visual_actions', lambda c, r: c)
+    seen = []
+    def review(candidate, record):
+        seen.append(candidate['source_raw'])
+        return candidate
+    monkeypatch.setattr(structure, 'ensure_source_structure_review', review)
+    actual = structure.prepare_source_structure_review(chat, row)
+    assert actual['source_raw'] == source.story_text(data)
+    assert actual['quality']['semantic_pass'] is None and actual['quality']['semantic_pending'] is True
+    assert actual['quality']['humor_pending'] is True and 'reviewed_content_hash' not in actual['quality']
+    assert seen == [source.story_text(data)]
+    assert chat == before
+
+
+def test_invalid_canonical_candidate_is_unrecoverable_without_breaking_status_api():
+    from app.services.gold_story.gold_chat.status import gold_chat_recovery
+    row = {'story_raw': '旧摘要不能作为回退', 'payload': {'source_flow_version': source.VERSION,
+        'source_fact_record': {}, 'gold_chat_review_status': 'review_pending',
+        'gold_chat_review_pending_candidate': {'dialogue': [{'speaker': '昭昭', 'line': '旧候选'}]},
+        'gold_chat_candidate_contract': {'source_raw': '旧摘要', 'contract': {}}}}
+    recovery = gold_chat_recovery(row)
+    assert recovery and recovery['revision'] is None
+    assert '规范来源' in recovery['reason'] and '不能回退旧摘要' in recovery['reason']

@@ -1661,6 +1661,7 @@ _FACT_MATERIAL_SEED_SYSTEM = (
     "speech单元的intent只保留原有发言语义，不夹带说完转身跑、走过去、实际拥抱等伴随动作。"
     "伴随画面动作另列material_kind=action单元，仍引用原事实source_refs，不新增发言或事件。"
     "条件、接受/拒绝、数字、物权和实际收束须完整，不为句数/拍数/交替说话补剧情。"
+    "required_source_lines之外且非closing_turn_ids的同义重复确认、寒暄或旁观可以省略，不为旧outline凑齐重复口播；不同核心问答、独立条件/承诺/拒绝和真实反转仍完整保留。"
     "speaker_map_note只描述实际source_role_cast，不能一边绑定某演员一边否认该绑定。"
     "只返回JSON：dialogue_seed数组（speaker、intent、addressee、material_kind=speech|action、source_refs整数列表），"
     "dialogue_confidence数字0到1、speaker_map_note、closing_intent、setting。"
