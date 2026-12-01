@@ -110,17 +110,16 @@ def test_core_reason_and_diff_are_semantic_aliases_not_execution_failures(monkey
     assert "缺少原片的关键回答" in result["core_event_reason"]
 
 
-@pytest.mark.parametrize("code,kind", [("data_inspection_failed", "rejected"), ("invalid_parameter", "error")])
-def test_provider_refusal_is_not_a_batch_failure_but_other_http_errors_remain_errors(transport, monkeypatch, code, kind):
+@pytest.mark.parametrize("code,kind", [("data_inspection_failed", "blocked"), ("invalid_parameter", "error")])
+def test_provider_refusal_is_nonretryable_processing_failure_not_content_rejection(transport, monkeypatch, code, kind):
     import requests
-    from app.services.gold_story.collect.llm import SourceRejected
     calls = []
     def post(*a, **kw):
         calls.append(1)
         return SimpleNamespace(status_code=400, reason="Bad Request", json=lambda: {
             "error": {"code": code, "message": "provider specific reason"}, "request_id": "request-123"})
     monkeypatch.setattr(media, "llm_http_post", post)
-    expected = SourceRejected if kind == "rejected" else requests.HTTPError
+    expected = media.SourceVideoProviderBlocked if kind == "blocked" else requests.HTTPError
     with pytest.raises(expected, match="provider specific reason") as captured:
         media.chat_json("rules", "actual source", descriptor=transport, operation="source")
     assert len(calls) == 1
@@ -130,7 +129,7 @@ def test_provider_refusal_is_not_a_batch_failure_but_other_http_errors_remain_er
     assert receipt["provider_error"] == {"http_status": 400, "code": code,
         "message": "provider specific reason", "request_id": "request-123"}
     assert "test-key" not in json.dumps(receipt)
-    if kind == "rejected":
+    if kind == "blocked":
         assert captured.value.diagnostics["source_video_provider_error"] == receipt["provider_error"]
 
 
@@ -163,3 +162,16 @@ def test_transcode_timeout_is_retryable_execution_and_cleans_partial_file(tmp_pa
     failure=_execution_failure(caught.value,"source_facts")
     assert failure["retryable"] is True and failure["failure_kind"]=="execution"
     assert not list((tmp_path/"cache/source_video").glob("*/*.mp4"))
+
+
+def test_provider_block_preserves_evidence_and_never_replays_or_rejects_content():
+    from app.services.gold_story.collect.pipeline import _execution_failure, _allows_material_replay, _stops_collection
+    from app.services.gold_story.review_outcome import review_outcome
+    details = {"source_video_provider_error": {"code": "data_inspection_failed", "request_id": "proof-1"}, "receipt_path": "original-receipt.json"}
+    exc = media.SourceVideoProviderBlocked("source_video_provider_blocked: input not evaluated", diagnostics=details)
+    outcome = _execution_failure(exc, "source_facts")
+    assert outcome["action"] == "error"
+    assert outcome["failure_kind"] == "provider_blocked" and outcome["retryable"] is False
+    assert outcome["diagnostics"] == details
+    assert not _allows_material_replay(outcome) and _stops_collection(outcome)
+    assert review_outcome({"audit": {"pass": True}, "collect_failure": outcome}) == {"kind": "supplier_blocked", "label": "模型服务拦截"}

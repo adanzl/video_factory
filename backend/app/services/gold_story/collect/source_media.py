@@ -22,6 +22,14 @@ ENDPOINT = "https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions"
 VERSION = "source_video_event_window_2fps_half_speed_v2"
 
 
+class SourceVideoProviderBlocked(RuntimeError):
+    """The provider did not evaluate this input; this is not a source-content verdict."""
+
+    def __init__(self, message: str, *, diagnostics: dict[str, Any]):
+        super().__init__(message)
+        self.diagnostics = diagnostics
+
+
 def _sha(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -209,7 +217,6 @@ def chat_json(system: str, user: str, *, descriptor: dict[str, Any], operation: 
         receipt["http_status"] = response.status_code
         if response.status_code >= 400:
             import requests
-            from .llm import SourceRejected
             try:
                 error_body = response.json()
             except (TypeError, ValueError):
@@ -225,7 +232,7 @@ def chat_json(system: str, user: str, *, descriptor: dict[str, Any], operation: 
                        "request_id": str(error_body.get("request_id") or error_body.get("id") or "")[:120]}
             receipt["provider_error"] = details
             if response.status_code == 400 and details["code"] == "data_inspection_failed":
-                raise SourceRejected(
+                raise SourceVideoProviderBlocked(
                     "source_video_provider_blocked: 阿里云内容检测拦截原片，未作剧情评判；" + details["message"],
                     diagnostics={"source_video_provider_error": details, "receipt_path": str(receipt_path)})
             raise requests.HTTPError(

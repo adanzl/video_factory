@@ -25,6 +25,9 @@ def current_content_review(payload: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def review_outcome(payload: dict[str, Any]) -> dict[str, str] | None:
+    failure = payload.get("collect_failure") or {}
+    if isinstance(failure, dict) and failure.get("failure_kind") == "provider_blocked":
+        return {"kind": "supplier_blocked", "label": "模型服务拦截"}
     audit = payload.get("audit") or {}
     if not isinstance(audit, dict) or audit.get("pass") is True:
         return None
