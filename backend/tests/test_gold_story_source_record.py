@@ -141,7 +141,7 @@ def test_comparator_uses_same_source_ids_without_reassigning_fact_owner():
     payload={"transcript":"not a second source", "story_raw":"not a second source",
              "dialogue_seed":[{"speaker":"昭昭","intent":"妈妈得16分","source_refs":[1]}],"scene_contract":contract}
     canonical=source.audit_payload(payload,contract)
-    assert canonical["candidate"]["dialogue_seed"][0]=={"actor":"S2","intent_or_action":"妈妈得16分","source_refs":[1]}
+    assert canonical["candidate"]["dialogue_seed"][0]=={"actor":"S2","target_actor":"昭昭","intent_or_action":"妈妈得16分","source_refs":[1]}
     assert canonical["source_facts"][0]["text"]=="S2读出S1的16分。"
     assert "story_raw" not in canonical["candidate"] and "transcript" not in canonical["candidate"]
     assert "source_role_ledger" not in canonical["candidate"]["scene_contract"]
@@ -160,7 +160,7 @@ def test_fixed_kinship_address_is_canonicalized_to_existing_source_actor():
     ledger=source.compile_ledger(record())
     contract={"source_role_ledger":ledger,"source_role_cast":{"S1":"灿灿","S2":"昭昭"}}
     value=source.audit_payload({"dialogue_seed":[{"speaker":"昭昭","intent":"姐姐给我"}]},contract)
-    assert value["candidate"]["dialogue_seed"][0]=={"actor":"S2","intent_or_action":"姐姐给我"}
+    assert value["candidate"]["dialogue_seed"][0]=={"actor":"S2","target_actor":"昭昭","intent_or_action":"姐姐给我"}
     assert value["actor_aliases"]["姐姐"]=="S1"
 
 
@@ -445,3 +445,65 @@ def test_three_material_seed_units_are_preserved_without_beat_fallback(monkeypat
     monkeypatch.setattr(llm,"seed_from_beat_chain",lambda *a,**k:pytest.fail("不能用拍意图替换真实短素材"))
     result=llm.build_dialogue_seed(story_raw=source.story_text(record()),h3={},scene_contract=contract)
     assert [(r["speaker"],r["intent"]) for r in result["dialogue_seed"]]==[(r["speaker"],r["intent"]) for r in rows]
+
+
+def test_only_active_human_performers_require_cast_and_legacy_remains_conservative():
+    data=record();data["source"]["actors"] += [
+        {"id":"S3","kind":"unknown","label":"鳖","entity_type":"animal"},
+        {"id":"S4","kind":"parent","label":"仅提及的奶奶","participation":"mentioned"}]
+    for fact in data["source"]["facts"]:
+        fact["actor_ids"] += ["S3","S4"]
+        fact["performer_ids"]=["S1"]
+    ledger=source.compile_ledger(data)
+    assert ledger["required_source_actor_ids"]==["S1"]
+    assert ledger["turns"][0]["fact_actor_ids"]==["S1","S2","S3","S4"]
+    assert source_roles.validate_cast({"S1":"妈妈"},ledger)=={"S1":"妈妈"}
+    with pytest.raises(source_roles.SourceCastMappingError):
+        source_roles.validate_cast({"S1":"妈妈","S3":"昭昭"},ledger)
+    assert source.compile_ledger(record())["required_source_actor_ids"]==["S1","S2"]
+
+
+def test_shared_source_child_retains_distinct_target_speaker_and_listener():
+    ledger=source.compile_ledger(record())
+    value=source.audit_payload({"dialogue_seed":[{"speaker":"昭昭","addressee":"灿灿","intent":"包被妈妈拿走了"},
+        {"speaker":"灿灿","addressee":"妈妈","intent":"给你拜年"}]},
+        {"source_role_ledger":ledger,"source_role_cast":{"S1":"妈妈","S2":"灿灿"}})
+    row=value["candidate"]["dialogue_seed"][0]
+    assert row["actor"]==row["addressee"]=="S2"
+    assert row["target_actor"]=="昭昭" and row["target_addressee"]=="灿灿"
+
+
+@pytest.mark.parametrize("performers",[["S999"],"S1",[True]])
+def test_source_performer_ids_must_reference_fact_entities(performers):
+    data=sample();data["facts"][0]["performer_ids"]=performers
+    with pytest.raises(ModelOutputError,match="performer_ids"):
+        source.validate(data,10)
+
+
+def test_single_functional_child_can_share_dialogue_without_merging_other_source_roles():
+    ledger=source.compile_ledger(record());ledger["roles"]["S2"]["kind"]="unknown"
+    assert source.child_dialogue_aliases(ledger,{"S1":"妈妈","S2":"昭昭"})=={"昭昭":"S2","灿灿":"S2"}
+    ledger["roles"]["S3"]={"kind":"unknown"}
+    assert source.child_dialogue_aliases(ledger,{"S1":"妈妈","S2":"昭昭","S3":"灿灿"})=={}
+
+
+def test_content_review_labels_require_matching_source_audit_and_actual_candidate():
+    from app.services.gold_story.review_outcome import audit_signature, candidate_signature, review_outcome, current_content_review
+    payload={"audit":{"pass":False,"reject_reasons":["source_cast_capacity_unavailable"]},
+        "source_fact_record":{"record_hash":"original"},"dialogue_seed":[{"speaker":"昭昭","intent":"原话"}]}
+    payload["content_review"]={"final_group":"insufficient_to_decide_source","source_record_hash":"original",
+        "audit_signature":audit_signature(payload),"candidate_signature":candidate_signature(payload)}
+    assert review_outcome(payload)=={"kind":"source_review_pending","label":"来源待复核"}
+    for change in [lambda p:p["audit"].update(reject_reasons=["new audit"]),
+        lambda p:p["source_fact_record"].update(record_hash="new"),
+        lambda p:p["dialogue_seed"][0].update(intent="新稿")]:
+        value=copy.deepcopy(payload);change(value);assert current_content_review(value) is None
+    payload["audit"]["pass"]=True
+    assert review_outcome(payload) is None
+
+
+def test_binding_note_is_a_projection_of_cast_not_a_second_role_catalog():
+    ledger=source.compile_ledger(record())
+    note=source.cast_note(ledger,{"S1":"妈妈","S2":"昭昭"})
+    assert "S1" in note and "妈妈（成年演员）" in note and "昭昭（儿童演员）" in note
+    assert "不增加新问答" in note

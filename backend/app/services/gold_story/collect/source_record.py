@@ -22,6 +22,8 @@ _PROMPT = (
     "原始作者标题只用于辨认原片已经存在的关系；夸张标题或人物的指控不等于已证实事实。"
     "角色用S1/S2匿名编号，kind为parent/child/adult_other/unknown。只列所选事件关键事实必需的人物，"
     "同义旁观追问者不需逐人列出，不能为凑人数引入照片或叙述中未真实出现的新人物。"
+    "每个实体补entity_type=human/animal/object、participation=active/mentioned/background。动物与物品不是人类演员；仅被提及或无独立言行者不得强行出场。"
+    "每个事实补performer_ids，明确真正说话或执行的主体，不把物主、受影响者及仅提及对象全部当执行者；电话两端实际不同的发声者必须分别登记。"
     "source_story与facts都用S编号指代人物，保留各自亲属/功能关系；不要依影视剧记忆猜名字。"
     "事实写事件含义和可核实的角色分工，不凭语式推断主动揭示、试探或此前不知等心理结论；提问后回应或确认可归纳为同一问答确认事实，不把可改写的句式变成新的硬事实。事实的actor_ids表示事情涉及或属于谁，不等于每个字是谁念的。孩子报母亲分数不等于孩子得该分数；"
     "普通转述可归纳为事实，不能混淆请求者与拒绝者、提问者与被问者、物主与索取者。"
@@ -36,8 +38,8 @@ _PROMPT = (
     "输出一个完整JSON对象，字段不得省略："
     '{"has_complete_event":true,"confidence":0.9,"source_type":"field|tutorial|mixed",'
     '"source_story":"按原人物S编号写清完整事件，不凑字数",'
-    '"actors":[{"id":"S1","kind":"child","label":"原片可见外观或原声明确的身份"}],'
-    '"facts":[{"actor_ids":["S1"],"text":"原片的具体事实，明确主语、对象及是要求/答应/已发生/指控/否认",'
+    '"actors":[{"id":"S1","kind":"child","entity_type":"human","participation":"active","label":"原片可见外观或原声明确的身份"}],'
+    '"facts":[{"actor_ids":["S1"],"performer_ids":["S1"],"text":"原片的具体事实，明确主语、对象及是要求/答应/已发生/指控/否认",'
     '"kind":"spoken|observed|reported_narration|allegation|denial","required":true,"evidence_time_sec":0}],'
     '"closing_fact_indices":[1],"critical_uncertainties":[],"reason":"完整性与来源依据"}。'
 )
@@ -70,6 +72,10 @@ def validate(data: Any, duration_sec: float) -> dict[str, Any]:
                 or actor.get("kind") not in {"parent","child","adult_other","unknown"}
                 or not isinstance(actor.get("label"),str) or not actor["label"].strip()):
             raise ModelOutputError("source record actor invalid")
+        if actor.get("entity_type", "human") not in {"human", "animal", "object"}:
+            raise ModelOutputError("source record entity_type invalid")
+        if actor.get("participation", "active") not in {"active", "mentioned", "background"}:
+            raise ModelOutputError("source record participation invalid")
         known.add(actor["id"])
     facts=data.get("facts")
     if not isinstance(facts,list):
@@ -80,6 +86,9 @@ def validate(data: Any, duration_sec: float) -> dict[str, Any]:
                 or type(fact.get("required")) is not bool or not isinstance(fact.get("actor_ids"),list)
                 or any(not isinstance(v,str) or v not in known for v in fact["actor_ids"])):
             raise ModelOutputError("source record fact invalid")
+        performers = fact.get("performer_ids", fact["actor_ids"])
+        if (not isinstance(performers, list) or any(not isinstance(v, str) or v not in fact["actor_ids"] for v in performers)):
+            raise ModelOutputError("source record performer_ids invalid")
         at=fact.get("evidence_time_sec")
         if at is None and fact.get("evidence_time_status") == "unverified":
             continue
@@ -172,15 +181,22 @@ def require_usable(record: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
+def castable_role(role: dict[str, Any]) -> bool:
+    return role.get("entity_type", "human") == "human" and role.get("participation", "active") == "active"
+
+
 def compile_ledger(record: dict[str, Any]) -> dict[str, Any]:
     data=require_usable(record)
-    roles={row["id"]:{"id":row["id"],"kind":row["kind"],"description":row["label"],"appearance":row["label"]}
+    roles={row["id"]:{"id":row["id"],"kind":row["kind"],"description":row["label"],"appearance":row["label"],
+                      "entity_type":row.get("entity_type", "human"), "participation":row.get("participation", "active")}
            for row in data["actors"]}
     turns=[{"id":i,"source_line":i,"quote":row["text"],"role":"unknown","kind":"narration",
             "literal_only":False,"source_fact_kind":row["kind"],"fact_actor_ids":row["actor_ids"],
-            "evidence_time_sec":row["evidence_time_sec"]} for i,row in enumerate(data["facts"],1)]
+            "evidence_time_sec":row["evidence_time_sec"], "performer_ids":row.get("performer_ids",row["actor_ids"])} for i,row in enumerate(data["facts"],1)]
     required=sorted({i for i,row in enumerate(data["facts"],1) if row["required"]} | set(data["closing_fact_indices"]))
-    required_actors=sorted({actor for i in required for actor in data["facts"][i-1]["actor_ids"]})
+    required_actors=sorted({actor for i in required
+        for actor in data["facts"][i-1].get("performer_ids", data["facts"][i-1]["actor_ids"])
+        if castable_role(roles[actor])})
     kinds=[roles[actor]["kind"] for actor in required_actors]
     if len(required_actors)>4 or kinds.count("parent")>2 or kinds.count("child")>2:
         raise SourceRejected("source_cast_capacity_unavailable: 固定四人无法一一承接本事件必需人物；不能合并对立方或把家长交给孩子")
@@ -228,8 +244,11 @@ def child_dialogue_aliases(ledger: dict[str, Any], cast: dict[str, str]) -> dict
     if ledger.get("source_actor_registry") is not True:
         return {}
     roles = ledger.get("roles") or {}
-    children = [owner for owner, role in roles.items() if role.get("kind") == "child"]
-    if len(children) != 1:
+    children = [owner for owner, actor in cast.items()
+                if actor in {"昭昭", "灿灿"} and owner in roles and castable_role(roles[owner])
+                and roles[owner].get("kind") != "parent"]
+    original_children = [owner for owner, role in roles.items() if role.get("kind") == "child" and castable_role(role)]
+    if len(children) != 1 or len(original_children) > 1:
         return {}
     owner = children[0]
     primary = cast.get(owner)
@@ -265,6 +284,19 @@ def split_existing_child_units(rows: list[Any], ledger: dict[str, Any], cast: di
     return result, changed
 
 
+def cast_note(ledger: dict[str, Any], cast: dict[str, str]) -> str:
+    """Render only the validated actor assignment; prose cannot contradict the cast graph."""
+    rows = []
+    for owner, actor in cast.items():
+        role = ledger["roles"][owner]
+        age = "成年演员" if actor in {"爸爸", "妈妈"} else "儿童演员"
+        rows.append(f"{owner}（{role.get('description') or role.get('appearance') or role['kind']}）由{actor}（{age}）承接")
+    note = "实际演员绑定：" + "；".join(rows) + "。演员标签不改变来源身份及亲属权限，不另加站外演员或原片未发生的发言。"
+    if child_dialogue_aliases(ledger, cast):
+        note += "单一儿童功能角色的已有不同对白可在正式生成时按原序分给两孩，不增加新问答；素材阶段可保留单孩。"
+    return note
+
+
 def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str, Any]:
     """Canonical source IDs make actor ownership directly comparable, without a new inference."""
     ledger = contract["source_role_ledger"]
@@ -298,20 +330,28 @@ def audit_payload(payload: dict[str, Any], contract: dict[str, Any]) -> dict[str
         if isinstance(value, list):
             return [canonical(row,field) for row in value]
         if isinstance(value, dict):
-            return {("actor" if key == "speaker" else "intent_or_action" if key == "intent" else key): canonical(item,key) for key, item in value.items()
+            output = {("actor" if key == "speaker" else "intent_or_action" if key == "intent" else key): canonical(item,key) for key, item in value.items()
                     if key not in {"source_role_ledger", "source_role_cast", "source_video_evidence", "fact_ref", "claim_role", "speech_act",
                                     "mom_lines_max", "dad_lines_max", "source_parent_budget", "contract_confidence",
                                     "source_grounded", "source_type", "story_type", "banned_literals"}}
+            if "speaker" in value:
+                output["target_actor"] = value["speaker"]
+            if "addressee" in value:
+                output["target_addressee"] = value["addressee"]
+            return output
         return value
     return {"source_actors": ledger["roles"], "adaptation_actors":adaptation, "actor_aliases":inverse,
             "child_dialogue_split": {"actor_aliases": child_aliases,
-                "policy": "仅共享原孩子的已有对白意图，不是旁观者；可分担原回答和收束。不得新增事实、姐弟对立、复制物品或把家长行为交给孩子；原有动作、数量与物权仍逐项核对。"} if child_aliases else {},
+                "policy": "同一来源儿童可对应两个不同目标演员；同S编号不等于两目标演员是同一身体或在对自己说话，以target_actor/target_addressee判目标人物。只共享已有对白意图，不新增事实、姐弟对立、物品数量或转移家长行为。"} if child_aliases else {},
             "source_facts": [{"id":row["id"], "text":row["quote"],
                               "claim_status":row.get("source_fact_kind") if row.get("source_fact_kind") in {"allegation", "denial"} else "source_event",
-                              "actor_ids":row.get("fact_actor_ids", [])} for row in ledger["turns"]],
+                              "actor_ids":row.get("fact_actor_ids", []), "performer_ids":row.get("performer_ids",row.get("fact_actor_ids", []))} for row in ledger["turns"]],
             "required_fact_ids":ledger["required_source_lines"], "closing_fact_ids":ledger["closing_turn_ids"],
             "candidate":canonical({key:value for key,value in payload.items() if key not in {"transcript", "story_raw"}}),
-            "actor_cast":effective_cast}
+            "actor_cast":effective_cast,
+            "target_profiles": {"昭昭": {"age_group": "child", "age": 7}, "灿灿": {"age_group": "child", "age": 10},
+                                "妈妈": {"age_group": "adult"}, "爸爸": {"age_group": "adult"}},
+            "cast_policy": "目标名字为固定演员标签。成年演员可饰来源成人店员/裁判/长辈等角色；标签不新增源中不存在的亲属关系，来源原亲属权限仍保留。"}
 
 
 def repair_scope(findings: dict[str, Any]) -> str:

@@ -9,7 +9,7 @@ from typing import Any, cast
 from app.config import Config
 from app.services.gold_story.transcript import format_transcript_display
 from app.services.gold_story.scene import format_scene_block
-from app.services.gold_story.review_outcome import review_outcome
+from app.services.gold_story.review_outcome import review_outcome, current_content_review
 
 
 def story_export_dir(config: Config | None = None) -> Path:
@@ -208,10 +208,12 @@ def export_story_files(
         "speaker_map_note": payload.get("speaker_map_note"),
         "extract_confidence": payload.get("extract_confidence"),
         "structure_confidence": payload.get("structure_confidence"),
+        "structure_review_required": payload.get("structure_review_required", False),
         "dialogue_confidence": payload.get("dialogue_confidence"),
         "status": row.get("status"),
         "audit": payload.get("audit"),
         "review_outcome": review_outcome(payload) if row.get("status") == "rejected" else None,
+        "content_review": current_content_review(payload),
     }
     out_dir = story_export_dir(config)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -242,6 +244,11 @@ def export_story_files(
     outcome = export.get("review_outcome")
     if isinstance(outcome, dict):
         md_lines.append("- 未入选类型: " + str(outcome.get("label") or "审核未通过"))
+    content_review = export.get("content_review")
+    if isinstance(content_review, dict):
+        md_lines.extend(["", "## 内容复核", str(content_review.get("assessment") or ""),
+                         "下一步：" + str(content_review.get("next_action") or ""),
+                         "复核仅用于区分来源与候选问题，不自动改变机审分数或判为通过。", ""])
     generation_state = payload.get("candidate_generation_state")
     if generation_state in {"previous_attempt", "not_generated"}:
         md_lines.append("- 候选稿：本轮未生成新候选；已有结构和种子仅作历史参考。")

@@ -2302,3 +2302,41 @@ def test_material_plan_three_units_reach_semantic_audit_without_film_padding():
     assert not passed and "dialogue_seed_too_short:3<4" in reasons and "beat_too_short:3<4" in reasons
     contract["material_plan"]=True;units[0]["speaker"]="老板"
     assert run_rule_audit(**kwargs)[0] is False
+
+
+def test_low_classification_confidence_reaches_full_content_audit_in_fact_mode(monkeypatch):
+    monkeypatch.setattr(llm_steps,"_fact_text_model",lambda:"deepseek-test")
+    monkeypatch.setattr(llm_steps,"_chat_json",lambda *a,**k:{"mechanism":"M8","structure_type":"J",
+        "beat":["拿衣架靠近姐姐","自己害怕跑开","向妈妈求助"],"structure_confidence":.35})
+    result=llm_steps.structurize_story(title="挑战失败",story_raw="男孩想挑战姐姐，自己害怕跑向妈妈求助。",
+        source_role_ledger={"source_actor_registry":True})
+    assert result["structure_review_required"] is True and result["structure_confidence"]==.35
+
+
+@pytest.mark.parametrize("repair",[True,False])
+def test_fit_unexplained_false_requires_one_protocol_correction_not_silent_pass(monkeypatch,repair):
+    calls=[]
+    def chat(*a,**k):
+        calls.append(1)
+        return {"pass":len(calls)>1 and repair,"source_age_compatible":True,"mapped_roles_age_compatible":True,
+            "sibling_fit":.8,"age_fit":.8,"conflict_usable":.8,"mapping_fit":.8,"reject_reasons":[]}
+    monkeypatch.setattr(llm_steps,"_chat_json",chat)
+    options={k:.55 for k in ["sibling_fit","age_fit","conflict_usable","mapping_fit"]}
+    if repair:
+        assert llm_steps._fact_fit_chat_json("同一来源",thresholds=options,age_only=False)["pass"] is True
+    else:
+        with pytest.raises(llm_steps.ModelOutputError) as caught:
+            llm_steps._fact_fit_chat_json("同一来源",thresholds=options,age_only=False)
+        assert caught.value.retryable is False
+    assert len(calls)==2
+
+
+def test_source_without_usable_conflict_is_not_rescued_by_classification_change(monkeypatch):
+    calls=[]
+    def chat(*a,**k):
+        calls.append(1)
+        return {"pass":False,"source_age_compatible":True,"mapped_roles_age_compatible":True,
+            "sibling_fit":.8,"age_fit":.8,"conflict_usable":.2,"mapping_fit":.8,"reject_reasons":["仅为展示无冲突"]}
+    monkeypatch.setattr(llm_steps,"_chat_json",chat)
+    result=llm_steps._fact_fit_chat_json("真实展示",thresholds={k:.55 for k in ["sibling_fit","age_fit","conflict_usable","mapping_fit"]},age_only=False)
+    assert result["pass"] is False and len(calls)==1

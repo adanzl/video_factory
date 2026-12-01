@@ -222,8 +222,12 @@ def validate_cast(cast: Any, ledger: dict[str, Any]) -> dict[str, str]:
     required_owners = {turn["role"] for turn in ledger["turns"]
                        if turn["role"] in owners and (turn["source_line"] in required_lines or turn["id"] in required_ids)}
     if ledger.get("source_actor_registry") is True:
-        owners = set(ledger["roles"])
+        from .source_record import castable_role
+        owners = {owner for owner, role in ledger["roles"].items() if castable_role(role)}
         required_owners = set(ledger.get("required_source_actor_ids", []))
+    if ledger.get("source_actor_registry") is True and isinstance(cast, dict):
+        if any(owner in ledger["roles"] and not castable_role(ledger["roles"][owner]) for owner in cast):
+            raise SourceCastMappingError("source role cast assigned a nonperforming entity to a human actor")
     if cast is None and not owners:
         cast = {}
     if not isinstance(cast, dict) or not required_owners.issubset(cast) or not set(cast).issubset(owners):

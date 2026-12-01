@@ -476,7 +476,9 @@ def process_candidate(
         core_review = audit.get("llm") or {}
         if (not audit.get("pass")
                 and (core_review.get("core_event_supported") is False
-                     or core_review.get("mapped_roles_age_compatible") is False)):
+                     or core_review.get("mapped_roles_age_compatible") is False
+                     or (core_review.get("source_age_compatible") is True and
+                         float(core_review.get("mapping_fit", 1)) < cfg.gold_story_audit_min_mapping_fit))):
             core_feedback = str(core_review.get("core_event_reason") or "核心事实与来源不符")
             feedback = ""
             if core_review.get("mapped_roles_age_compatible") is False:
@@ -486,6 +488,7 @@ def process_candidate(
                 feedback += "\n角色映射失败：" + str(core_review.get("age_reason") or "角色行为不符合年龄身份")
                 feedback += "\n来源证据：" + str(core_review.get("source_age_evidence") or "")
             feedback += "\n" + core_feedback
+            feedback += "\n本轮需修复的适配或事实问题：" + json.dumps(audit.get("reject_reasons") or [], ensure_ascii=False)
             repair_scope = core_review.get("repair_scope")
             if core_review.get("mapped_roles_age_compatible") is False and repair_scope == "seed":
                 repair_scope = "contract"
@@ -549,6 +552,7 @@ def process_candidate(
         "structure_mapping_note": h3.get("structure_mapping_note"),
         "extract_confidence": h2.get("extract_confidence"),
         "structure_confidence": h3.get("structure_confidence"),
+        "structure_review_required": h3.get("structure_review_required", False),
         "dialogue_confidence": h3b.get("dialogue_confidence"),
         "search_keyword": candidate.keyword,
         "engagement_norm": norm,

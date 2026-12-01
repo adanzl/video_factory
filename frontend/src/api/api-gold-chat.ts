@@ -60,6 +60,7 @@ export interface GoldChatPayload {
 }
 
 export interface GoldStoryAudit {
+  content_review?: { assessment?: string; next_action?: string; source_usable?: string; final_group?: string; reviewed_at?: string };
   reason_category?: string;
   reason_label?: string;
   pass?: boolean;

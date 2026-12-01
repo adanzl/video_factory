@@ -451,7 +451,11 @@ def _row_to_audit_summary(payload: dict[str, Any] | None) -> dict[str, Any] | No
     if passed is None and not reasons and not note and not stage:
         return None
     summary: dict[str, Any] = {}
-    from .review_outcome import review_outcome
+    from .review_outcome import review_outcome, current_content_review
+    content_review = current_content_review(payload)
+    if content_review:
+        summary["content_review"] = {key: content_review.get(key) for key in
+            ("assessment", "next_action", "source_usable", "final_group", "reviewed_at")}
     outcome = review_outcome(payload)
     if outcome:
         summary["reason_category"] = outcome["kind"]

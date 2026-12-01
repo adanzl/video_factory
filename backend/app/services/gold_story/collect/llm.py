@@ -1596,7 +1596,10 @@ _SINGLE_CHILD_DIALOGUE_RULES = (
 )
 _SOURCE_ADAPTATION_RULES += _SINGLE_CHILD_DIALOGUE_RULES
 _SOURCE_ADAPTATION_RULES += (
-    "【完整绑定优先】actor_cast与actor_aliases是程序给出的完整绑定。child_dialogue_split非空时，"
+    "【完整绑定优先】actor_cast与actor_aliases是程序给出的完整绑定。target_profiles明确爸爸妈妈是成年演员，"
+    "其名字为演员标签，可饰来源的成人店员、裁判或长辈；不代表将陌生店主改成亲生父亲，也不新增原片没有的家庭关系。"
+    "成年演员保留成人职责，不能因标签叫爸爸/妈妈就判其为儿童、要求额外第五名演员或判成人辅助角色已消失。"
+    "来源亲属关系和监护权限仍依原S编号逐项保持。child_dialogue_split非空时，"
     "一个源儿童可以对应两个目标孩子，其原有对白互分不构成错归属；主映射说明不是排他限定。"
     "仍须逐项核对不同源S编号、亲属权限、物权与真实事件，不能借共享绑定转移家长发言或新增剧情。"
 )
@@ -1609,7 +1612,7 @@ _SOURCE_ADAPTATION_RULES += (
 )
 
 
-_SOURCE_FACT_RULES = '【固定来源事实模式，优先于逐字发言规则】turns是声画事实单元，不是原句台词。原片未明说是否知道或故意时，不写此前不知、故意诬陷等心理结论，只写可确认的发言与揭晓。已确认来源事实不再另建秘密/把柄角色槽位，本模式契约facts返回空数组；不要把普通答应或确认(admit)等同于承认秘密或过错，来源事实只使用账本编号。source_role_cast必须覆盖required_source_actor_ids，只能使用roles已有S编号，不能因turn.role=unknown返回空映射。fact_actor_ids是事实所属人/涉及人，不是每句话的说话人；允许别人读数、提问、转述，但事实所有人不变。例如孩子读母亲16分，仍是母亲16分，不能变成孩子16分。索取与拒绝两方不能合并，家长权限不能移给孩子。儿童姓名性别可按cast变化，普通转述可迁移；只被提及的人不要求新增其出场和台词。required_source_lines表示不同关键事实，不要求复述每条非关键问话。source_refs可引用有关turn.id辅助溯源，不用为引用数新增或重抽台词；实际意思由独立事实审核核对。所引用的quote是事实描述，应改成简洁自然的对白，不能整条照念叙述。关键条件、接受/拒绝、数字、否定和实际收束必须落实在种子。同一事实可以由多条等义短对白共同引用，不为引用数增加拍数；末条来源单元落实closing_turn_ids。允许witness_only旁观孩子作无新增事实短反应并标source_origin=synthetic；中性表演不是事件新增。intent是素材单元的对白意图或实际动作，不是定稿口播；observed事实可用动作单元落实，不发明角色声称。每个必保的可见状态须在实际种子有动作或对白依据，不可只在契约写。儿童长幼与性别称谓按固定人物关系整体映射，不因哥哥变弟弟而否决；索取/拒绝等事件分工仍保留。后续只对这份固定来源记录与实际输出，不重新识别视频人物或按影视记忆补剧情。'
+_SOURCE_FACT_RULES = '账本entity_type非human者为动物/物品实体，保留原事实但不绑定四名人类演员；participation=mentioned/background者没有新增现场发言。required_source_actor_ids仅要求真实人类执行者，performer_ids与事实涉及/所属actor_ids不同，不把受影响或被提及的人强行变成说话者。【固定来源事实模式，优先于逐字发言规则】turns是声画事实单元，不是原句台词。原片未明说是否知道或故意时，不写此前不知、故意诬陷等心理结论，只写可确认的发言与揭晓。已确认来源事实不再另建秘密/把柄角色槽位，本模式契约facts返回空数组；不要把普通答应或确认(admit)等同于承认秘密或过错，来源事实只使用账本编号。source_role_cast必须覆盖required_source_actor_ids，只能使用roles已有S编号，不能因turn.role=unknown返回空映射。fact_actor_ids是事实所属人/涉及人，不是每句话的说话人；允许别人读数、提问、转述，但事实所有人不变。例如孩子读母亲16分，仍是母亲16分，不能变成孩子16分。索取与拒绝两方不能合并，家长权限不能移给孩子。儿童姓名性别可按cast变化，普通转述可迁移；只被提及的人不要求新增其出场和台词。required_source_lines表示不同关键事实，不要求复述每条非关键问话。source_refs可引用有关turn.id辅助溯源，不用为引用数新增或重抽台词；实际意思由独立事实审核核对。所引用的quote是事实描述，应改成简洁自然的对白，不能整条照念叙述。关键条件、接受/拒绝、数字、否定和实际收束必须落实在种子。同一事实可以由多条等义短对白共同引用，不为引用数增加拍数；末条来源单元落实closing_turn_ids。允许witness_only旁观孩子作无新增事实短反应并标source_origin=synthetic；中性表演不是事件新增。intent是素材单元的对白意图或实际动作，不是定稿口播；observed事实可用动作单元落实，不发明角色声称。每个必保的可见状态须在实际种子有动作或对白依据，不可只在契约写。儿童长幼与性别称谓按固定人物关系整体映射，不因哥哥变弟弟而否决；索取/拒绝等事件分工仍保留。后续只对这份固定来源记录与实际输出，不重新识别视频人物或按影视记忆补剧情。'
 
 
 
@@ -1635,6 +1638,17 @@ def _source_transcript_context(source_transcript: str) -> str:
               "保留不同关键事实、条件和实际收束；事实索引不等于逐句台词，不为公式、字数或拍数编新事件。\n")
 
 
+_FACT_MATERIAL_SEED_SYSTEM = (
+    "你只将同一份来源事实与已验证演员绑定落实为素材单元，不写成品对话。"
+    "原片一句问题只保留原发起者，不能为对话流畅或让第二个孩子出声新增提问、回答、否认、警告、承诺或新结局。"
+    "原有单孩可保留单孩，家长原有发言仍归家长；动作直接标material_kind=action，不强写口播。"
+    "条件、接受/拒绝、数字、物权和实际收束须完整，不为句数/拍数/交替说话补剧情。"
+    "speaker_map_note只描述实际source_role_cast，不能一边绑定某演员一边否认该绑定。"
+    "只返回JSON：dialogue_seed数组（speaker、intent、addressee、material_kind=speech|action、source_refs整数列表），"
+    "dialogue_confidence数字0到1、speaker_map_note、closing_intent、setting。"
+) + _SOURCE_ADAPTATION_RULES
+
+
 def structurize_story(
     *,
     title: str,
@@ -1655,6 +1669,7 @@ def structurize_story(
         user += _source_transcript_context(source_transcript)
     if source_role_ledger and source_role_ledger.get("source_actor_registry") is True:
         user += "\n【固定原片人物与事实】\n" + json.dumps(source_role_ledger, ensure_ascii=False) + "\n" + _SOURCE_FACT_RULES
+        user += "\n本步只选最接近的分类，不为凑四拍或公式补剧情。原片已有预期落差、目标受阻、强弱反转或反应对比，可以据实列拍；分类置信度单独保留，素材是否有可拍主戏由后续独立语义审核判断。"
     elif source_role_ledger:
         user += "\n【程序保管的来源原句引用，未知身份须结合完整来源判断】\n" + json.dumps(source_role_ledger, ensure_ascii=False) + ("\n" + _SOURCE_FACT_RULES if source_role_ledger.get("source_actor_registry") is True else "")
         user += "\n原文为保真保留未知标签；已确认的功能关系见账本，不因标签未知而否定已确认的问答关系。结构是否适配仍按实际事件判断，不预设通过。"
@@ -1689,8 +1704,9 @@ def structurize_story(
             f"{note}；{align_note}".strip("；") if note else align_note
         )
     beat = data.get("beat") or []
-    if not isinstance(beat, list) or len(beat) < 4:
-        raise ModelOutputError("H3 beat must have 4–6 steps")
+    fact_mode = bool(source_role_ledger and source_role_ledger.get("source_actor_registry") is True)
+    if not isinstance(beat, list) or len(beat) < (1 if fact_mode else 4):
+        raise ModelOutputError("H3 beat must describe a nonempty source event" if fact_mode else "H3 beat must have 4–6 steps")
     data["banned_literals"] = sanitize_banned_literals(
         data.get("banned_literals") if isinstance(data.get("banned_literals"), list) else [],
         beat=data.get("beat") if isinstance(data.get("beat"), list) else [],
@@ -1705,7 +1721,11 @@ def structurize_story(
         suffix = ";".join(resolve_notes)
         data["structure_mapping_note"] = f"{note};{suffix}".strip(";") if note else suffix
     confidence = _response_score(data, "structure_confidence", "H3")
-    if confidence < 0.5:
+    if fact_mode:
+        # Classification confidence is not a semantic rejection of a complete source.
+        # Content, age, child participation and facts still pass the independent H4 gates.
+        data["structure_review_required"] = confidence < 0.5
+    elif confidence < 0.5:
         raise SourceRejected(f"H3 rejected structure_confidence={confidence:.2f}: "
                              + str(data.get("structure_mapping_note") or data.get("funny_why") or "未匹配可靠结构"),
                              diagnostics={"stage": "H3", "candidate": data, "story_raw": story_raw})
@@ -2027,6 +2047,11 @@ def build_scene_contract(
         if source_role_ledger.get("source_actor_registry") is True:
             from .source_record import without_legacy_attribution
             data = without_legacy_attribution(data)
+            from .source_record import cast_note
+            data["remap_note"] = cast_note(source_role_ledger, data.get("source_role_cast") or {})
+            data["source_cast_note_normalized"] = True
+            required_actors = [data["source_role_cast"][owner] for owner in source_role_ledger.get("required_source_actor_ids", [])]
+            data["characters"] = list(dict.fromkeys([*(data.get("characters") or []), *required_actors]))
     return data
 
 
@@ -2048,7 +2073,7 @@ def build_dialogue_seed(
     from functools import partial
     chat = _chat_json
     if role_ledger and role_ledger.get("source_actor_registry") is True:
-        chat = partial(_chat_json, model=_fact_text_model())
+        chat = partial(_chat_json, model=_fact_text_model(), thinking_enabled=False, max_tokens=4096)
     user = _H3B_USER.format(
         video_title=str(video_title or "").strip() or "（未知）",
         scene_contract_json=json.dumps(contract, ensure_ascii=False, indent=2),
@@ -2088,7 +2113,8 @@ def build_dialogue_seed(
                  "required_source_lines列出的每条原文关键发言必须有素材单元引用并保留其意思；可合并同角色连续话，不能漏掉不同事实。"
                  "最后一条真实来源台词必须落实closing_turn_ids中的原文收束，不能只在closing_intent或beat_chain里写。"
                  "只有契约明确全组witness_only的旁观孩子可作无新事实短反应并不引用原文，其余台词不可虚贴synthetic绕过。")
-    data = chat(_H3B_SYSTEM, user)
+    seed_system = (_FACT_MATERIAL_SEED_SYSTEM if material_plan and role_ledger and role_ledger.get("source_actor_registry") is True else _H3B_SYSTEM)
+    data = chat(seed_system, user)
     if role_ledger and contract.get("source_role_cast"):
         from .source_roles import align_seed_cast
         data["dialogue_seed"], changes = align_seed_cast(_seed_rows(data), role_ledger, contract["source_role_cast"])
@@ -2096,7 +2122,7 @@ def build_dialogue_seed(
     address_errors = collect_character_address_errors(_seed_rows(data))
     if address_errors:
         data = chat(
-            _H3B_SYSTEM,
+            seed_system,
             user + "\n【称谓绑定返修】" + "；".join(address_errors)
             + "。按固定人物关系重新生成完整素材种子，不能沿用错误称谓。",
         )
@@ -2154,7 +2180,7 @@ def build_dialogue_seed(
     if not material_plan and sum(isinstance(r, dict) and r.get("speaker") == "妈妈" for r in seed) > mom_max:
         # 静默裁掉最后几句会丢失收束，且让后续填词永远无法忠实覆盖契约。
         protected_tail = seed[-1]
-        retry = chat(_H3B_SYSTEM, user + "\n【家长额度返修】上一版妈妈台词超额。"
+        retry = chat(seed_system, user + "\n【家长额度返修】上一版妈妈台词超额。"
                            f"最多{mom_max}句；只压缩同拍连续发言，不能删问答或收束。"
                            "最后一个素材单元必须原样保留："
                            + json.dumps(protected_tail, ensure_ascii=False)
@@ -2269,6 +2295,9 @@ def build_dialogue_seed(
     if role_ledger and role_ledger.get("source_actor_registry") is True:
         from .source_record import without_legacy_attribution
         data = without_legacy_attribution(data)
+        from .source_record import cast_note
+        data["speaker_map_note"] = cast_note(role_ledger, contract.get("source_role_cast") or {})
+        data["source_cast_note_normalized"] = True
     return data
 
 
@@ -2656,6 +2685,52 @@ def _optional_age_evidence(data: dict[str, Any], field: str, lines: list[str]) -
     return "", {"status": "unverified", "reported_index": index, "reported_quote": quote}
 
 
+_FACT_FIT_SYSTEM = (
+    "你只审固定来源素材的年龄与用途适配，事实保真由紧接的独立审核负责。"
+    "source_age_compatible判断是否存在保留来源亲子关系/权限且有儿童实际戏份的四人家庭绑定；"
+    "mapped_roles_age_compatible只判断当前实际演员是否承担其年龄与身份允许的行为。"
+    "target_profiles是程序给定的演员年龄，爸爸妈妈是成年人，昭昭灿灿是儿童。"
+    "爸爸/妈妈为成年演员标签，可分别饰成人店主、裁判、长辈等来源辅助角色；不能把爸爸看成儿童或要求凭空加第五个成人。"
+    "演员标签不新增源中的父子、夫妻等关系，来源明确的亲属身份与权限按S编号保留。"
+    "当前演员错绑只否定mapped_roles，不能由此否定来源。"
+    "sibling_fit评姐弟或单孩与家长的实际主戏；age_fit评实际年龄行为；conflict_usable评真实目标受阻、预期落差、反转、反应对比等可拍事件；mapping_fit评角色功能自然度。"
+    "不强求立规、回旋镖、问倒或某个结构公式，不因单孩、家长原有台词数量、无对白动作或原演员成年扣分。"
+    "婴儿喂养/成长、成人婚姻孕产等核心不能硬迁学龄儿童；家长唯一主角且儿童无戏仍不适配。"
+    "本轮reject_reasons只能写年龄、用途、实际角色资格或四维低分原因；原句是否逐字相同、关键事实有无新增/遗漏、演员是否说了原片没有的同义句，交独立事实审核裁决，不重复评价。"
+    "target_actor/target_addressee是不同目标演员的真实身份，共用一个来源S编号不等于自言自语。"
+    "仅提及对象和动物不应强占人类演员。对关键关系未知不猜成婚姻、驾驶、经营资格。"
+    "pass只反映本轮两个年龄布尔与四维是否达到给定门槛，全部通过必须true，不可无失败维度却false。"
+    "只输出JSON：pass、source_age_compatible、mapped_roles_age_compatible（布尔），"
+    "sibling_fit、age_fit、conflict_usable、mapping_fit（0到1），age_reason、reject_reasons字符串数组、audit_notes；"
+    "source_age_evidence_index/mapped_age_evidence_index可引用给定证据列表的1起始整数行号。"
+) + _SOURCE_ADAPTATION_RULES
+
+
+def _fact_fit_chat_json(user: str, *, thresholds: dict[str, float], age_only: bool, **options: Any) -> dict[str, Any]:
+    feedback = ""
+    for attempt in range(2):
+        data = _chat_json(_FACT_FIT_SYSTEM, user + feedback, **options)
+        try:
+            scores = {key: _response_score(data, key, "H4a fit") for key in thresholds}
+            passed = _response_bool(data, "pass", "H4a fit")
+            source_age = _response_bool(data, "source_age_compatible", "H4a fit")
+            mapped_age = _response_bool(data, "mapped_roles_age_compatible", "H4a fit")
+            raw_reasons = data.get("reject_reasons", [])
+            if not isinstance(raw_reasons, list) or any(not isinstance(v, str) for v in raw_reasons):
+                raise ModelOutputError("H4a fit reasons must be strings")
+            if passed and any(v.strip() for v in raw_reasons):
+                raise ModelOutputError("H4a fit pass conflicts with rejection reasons")
+            if not age_only and not passed and source_age and mapped_age and all(scores[k] >= v for k, v in thresholds.items()):
+                raise ModelOutputError("H4a fit false without a failed age or score dimension")
+            return data
+        except ModelOutputError as exc:
+            if attempt:
+                exc.retryable = False
+                raise
+            feedback = ("\n仅纠正判定字段的协议矛盾：" + str(exc) + "。原来源和候选未变，不预设通过；若确有年龄或用途问题，须如实反映相应失败维度；事实差异另有专责审核。")
+    raise AssertionError("unreachable fit protocol repair")
+
+
 def _audit_story_fit_once(
     *,
     video_title: str,
@@ -2715,11 +2790,22 @@ def _audit_story_fit_once(
     if (contract.get("source_role_ledger") or {}).get("source_actor_registry") is True:
         age_options.update(model=_fact_text_model(), thinking_enabled=False, max_tokens=4096)
         from .source_record import audit_payload
-        aligned = audit_payload({"dialogue_seed": dialogue_seed}, contract)
+        aligned = audit_payload({"dialogue_seed": dialogue_seed, "scene_contract": contract}, contract)
         user += "\n【实际演员绑定：父母为成年人，只审对应角色实际承担的行为】\n" + json.dumps(
             {"source_actors": aligned["source_actors"], "actor_aliases": aligned["actor_aliases"],
              "candidate": aligned["candidate"]}, ensure_ascii=False)
-    data = _chat_json(_H4A_SYSTEM, user, **age_options)
+    fixed_facts = (contract.get("source_role_ledger") or {}).get("source_actor_registry") is True
+    if fixed_facts:
+        thresholds = {"sibling_fit": min_sibling_fit, "age_fit": min_age_fit,
+                      "conflict_usable": min_conflict_usable, "mapping_fit": min_mapping_fit}
+        # One unambiguous source/target view for both reviewers; no competing free-text actor catalog.
+        user = "父母为成年人；以下为实际演员绑定与同一份来源：\n" + json.dumps({
+            "source_and_candidate": aligned, "thresholds": thresholds, "age_only": age_only,
+            "source_evidence_index": source_lines, "role_actions": role_actions,
+        }, ensure_ascii=False)
+        data = _fact_fit_chat_json(user, thresholds=thresholds, age_only=age_only, **age_options)
+    else:
+        data = _chat_json(_H4A_SYSTEM, user, **age_options)
     sibling_fit = _response_score(data, "sibling_fit", "H4a")
     age_fit = _response_score(data, "age_fit", "H4a")
     conflict_usable = _response_score(data, "conflict_usable", "H4a")
@@ -2750,7 +2836,7 @@ def _audit_story_fit_once(
     core_issues: list[str] = []
     repair_scope = "structure"
     # 来源约束稿不能因关闭适配度评分而跳过事实保真。
-    if not age_only or contract.get("source_grounded") is True:
+    if (not age_only or contract.get("source_grounded") is True) and (not fixed_facts or (source_age and mapped_age)):
         core_data = data
         independent_core = source_age and mapped_age
         if independent_core:
@@ -2803,6 +2889,9 @@ def _audit_story_fit_once(
                     "再查候选标题、冲突、beat和契约是否新增或改变因果、物品状态、权限和结局。"
                     "关键事实、条件、接受/拒绝、数量、否定与收束必须落实在种子，不能只在计划里或只贴source_refs。"
                     "同义转述、非关键重复压缩和没有新事实的中性旁观表演允许。指控不是证实，答应不是执行。"
+                    "target_actor/target_addressee保留物理目标身份；即使两个孩子都对应S1，对不同目标演员说话也不是自言自语。"
+                    "对原片已发生状态的眼前复述不新增事实，不能只因原角色没有同句台词而判失败；仍不得首发新问题或改变结局。"
+                    "从明确事实直接可推出的简单数值错误或同义答应不要求原片再说一句认证；推断原因或动机仍须来源。"
                     "原片没通过考试不能变成没参加考试或否认成绩；有人低分不能变成现场另一张试卷。"
                     + _SOURCE_ADAPTATION_RULES
                     + '只输出JSON：{"missing_source_facts":[],"unsupported_output_facts":[],"core_event_supported":true或false,'

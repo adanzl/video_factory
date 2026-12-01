@@ -55,6 +55,11 @@
                   {{ formatAuditStage(auditBlock.stage) }}
                 </el-tag>
               </div>
+              <div v-if="auditBlock.content_review" class="mb-3 rounded bg-white p-2 text-sm leading-relaxed text-gray-700">
+                <div class="mb-1 font-medium">内容复核</div>
+                <p>{{ auditBlock.content_review.assessment }}</p>
+                <p v-if="auditBlock.content_review.next_action" class="mt-1 text-xs text-gray-500">下一步：{{ auditBlock.content_review.next_action }}</p>
+              </div>
               <ul
                 v-if="auditBlock.reject_reasons?.length"
                 class="list-disc space-y-1 pl-4 text-sm text-red-800"
