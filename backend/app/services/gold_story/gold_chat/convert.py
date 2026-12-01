@@ -1773,14 +1773,27 @@ def _failed_contract_source_conflicts(row: dict[str, Any], source: str) -> list[
     from app.services.gold_story.gold_chat.expand import _chat_json
 
     contract_text = json.dumps(contract, ensure_ascii=False)
+    contract_catalog: list[dict[str, Any]] = []
+    for key, value in contract.items():
+        if key in {"source_role_ledger", "source_video_evidence", "source_cast_review"}:
+            continue  # Source evidence is not candidate contract content.
+        values = list(enumerate(value)) if key == "beat_chain" and isinstance(value, list) else [(None, value)]
+        for index, item in values:
+            contract_catalog.append({"id": len(contract_catalog) + 1,
+                "path": f"{key}[{index}]" if index is not None else key,
+                "text": json.dumps(item, ensure_ascii=False)})
+    source_catalog = [{"id": index, "text": line} for index, line in enumerate(source.splitlines(), 1) if line.strip()]
     result = _chat_json(
         "核验旧对白契约是否忠实于原文，仅输出JSON。角色迁龄映射允许，不能合并原文相隔的问答、"
         "调换顺序、漏掉关键答话、把不同角色的话塞在同一角色一拍，或在一行24字内强塞多项独立事件。"
         "程序标witness_only的旁观占位不当作源事件。只报告影响语义的明确问题，不因措辞不同报错。"
         "沉默、听不清的嘟囔、动作描写不是必需对白；不得要求把这些补成可说的真实拍。"
-        '输出 {"compatible":true或false,"issues":[{"contract_quote":"契约连续原文",'
-        '"source_quote":"源故事连续原文","reason":"具体冲突与重建要求"}]}。有问题必须给双方引文，无问题issues为空。',
-        json.dumps({"source_text": source, "contract": contract, "seed": payload.get("dialogue_seed")}, ensure_ascii=False),
+        "contract_catalog与source_catalog是程序从真实契约与源故事取回的内容，id为明确的1起始编号，不使用数组下标。"
+        "有冲突只选双方对应id，程序按编号取回原始引文，不要抄写或改写quote；编号只定位证据，不等于语义冲突已经成立。"
+        '输出 {"compatible":true或false,"issues":[{"contract_id":整数,"source_id":整数,'
+        '"reason":"具体冲突与重建要求"}]}。无问题issues为空。',
+        json.dumps({"source_text": source, "contract_catalog": contract_catalog,
+                    "source_catalog": source_catalog, "seed": payload.get("dialogue_seed")}, ensure_ascii=False),
         temperature=0.0, max_tokens=2200)
     if not isinstance(result, dict) or type(result.get("compatible")) is not bool or not isinstance(result.get("issues"), list):
         raise ValueError("旧契约来源核验返回格式不完整")
@@ -1794,6 +1807,17 @@ def _failed_contract_source_conflicts(row: dict[str, Any], source: str) -> list[
         if not isinstance(item, dict):
             raise ValueError("旧契约来源核验缺少证据对象")
         cq, sq = str(item.get("contract_quote") or ""), str(item.get("source_quote") or "")
+        if "contract_id" in item or "source_id" in item:
+            contract_id, source_id = item.get("contract_id"), item.get("source_id")
+            selected_contract = next((entry for entry in contract_catalog if entry["id"] == contract_id), None)
+            selected_source = next((entry for entry in source_catalog if entry["id"] == source_id), None)
+            if (type(contract_id) is not int or type(source_id) is not int
+                    or selected_contract is None or selected_source is None):
+                raise ValueError("旧契约来源核验的证据引用编号无效")
+            expected_cq, expected_sq = selected_contract["text"], selected_source["text"]
+            if ("contract_quote" in item and cq != expected_cq) or ("source_quote" in item and sq != expected_sq):
+                raise ValueError("旧契约来源核验的冲突证据无法核验：引文与目录冲突")
+            cq, sq = expected_cq, expected_sq
         reason = str(item.get("reason") or "").strip()
         if len(cq) < 4 or cq not in contract_text or len(sq) < 4 or sq not in source or not reason:
             raise ValueError("旧契约来源核验的冲突证据无法核验")

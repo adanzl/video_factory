@@ -7352,3 +7352,39 @@ def test_source_reaction_pair_cannot_invent_a_missing_second_child():
     seed=[{**beats[0],"source_origin":"source"}]
     with pytest.raises(GoldChatContractError,match="无法排满12句"):
         gex._source_plan_skeleton(contract,beats,seed)
+
+
+
+def test_contract_source_conflict_uses_program_evidence_catalog_without_quote_transcription(monkeypatch):
+    from copy import deepcopy
+    source="爸爸先问作业，孩子回答写完了。\n爸爸后来才问书包。"
+    row={"payload":{"gold_chat_convert_stats":{"last_stage":"draft","failures":2},
+        "scene_contract":{"beat_chain":[{"speaker":"爸爸","intent":'先问“作业和书包”，再让孩子回答'}],
+            "source_role_ledger":{"evidence":"不能把来源证据当候选契约"}}}}
+    before=deepcopy(row)
+    def chat(system,user,**kwargs):
+        request=json.loads(user)
+        assert "不能把来源证据当候选契约" not in user
+        entry=next(item for item in request["contract_catalog"] if item["path"]=="beat_chain[0]")
+        assert json.loads(entry["text"])["intent"]==row["payload"]["scene_contract"]["beat_chain"][0]["intent"]
+        return {"compatible":False,"issues":[{"contract_id":entry["id"],"source_id":2,"reason":"合并了隔着回答的两次追问"}]}
+    monkeypatch.setattr(gex,"_chat_json",chat)
+    assert gc._failed_contract_source_conflicts(row,source)==["合并了隔着回答的两次追问"]
+    assert row==before
+
+
+@pytest.mark.parametrize("field,value",[("contract_id",True),("source_id",True),("contract_id",0),("source_id",0),("contract_id",999),("source_id","1")])
+def test_contract_conflict_catalog_rejects_boolean_zero_missing_or_non_integer_ids(monkeypatch,field,value):
+    row={"payload":{"gold_chat_convert_stats":{"last_stage":"draft","failures":2},
+        "scene_contract":{"beat_chain":[{"intent":"先问两个不同问题"}]}}}
+    issue={"contract_id":1,"source_id":1,"reason":"顺序冲突"};issue[field]=value
+    monkeypatch.setattr(gex,"_chat_json",lambda *a,**k:{"compatible":False,"issues":[issue]})
+    with pytest.raises(ValueError,match="引用编号无效"):gc._failed_contract_source_conflicts(row,"爸爸先问作业，稍后才问书包。")
+
+
+def test_contract_conflict_catalog_cannot_override_literal_provenance(monkeypatch):
+    row={"payload":{"gold_chat_convert_stats":{"last_stage":"draft","failures":2},
+        "scene_contract":{"beat_chain":[{"intent":"原有问答内容"}]}}}
+    reply={"compatible":False,"issues":[{"contract_id":1,"source_id":1,"source_quote":"原文没有的内容","reason":"不能伪造引文"}]}
+    monkeypatch.setattr(gex,"_chat_json",lambda *a,**k:reply)
+    with pytest.raises(ValueError,match="引文与目录冲突"):gc._failed_contract_source_conflicts(row,"这是完整的原有来源事实。")
