@@ -568,11 +568,12 @@ def _source_repeat_needs_semantic_review(story: dict, issue: dict) -> bool:
         ids = item.get("source_seed_ids") if isinstance(item, dict) else None
         if (not isinstance(item, dict) or item.get("line") != no or item.get("role") != "content"
                 or item.get("speaker") != rows[no - 1].get("speaker")
-                or not isinstance(ids, list) or len(ids) != 1 or type(ids[0]) is not int):
+                or not isinstance(ids, list) or not ids or any(type(ref) is not int or ref <= 0 for ref in ids)
+                or ids != sorted(set(ids))):
             return False
         refs.extend(ids)
         selected.append(item)
-    if refs[0] == refs[1] or selected[0].get("speaker") != selected[1].get("speaker"):
+    if len(set(refs)) != len(refs) or selected[0].get("speaker") != selected[1].get("speaker"):
         return False
     if any(sum(ref in (p.get("source_seed_ids") or []) for p in plan if isinstance(p, dict)) != 1 for ref in refs):
         return False

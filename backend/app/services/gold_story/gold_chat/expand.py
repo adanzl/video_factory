@@ -1964,6 +1964,57 @@ def _source_beat_is_synthetic(beat: dict[str, Any], seed: list[dict[str, Any]]) 
     return True
 
 
+def _compact_source_skeleton(plan: list[dict[str, Any]], scene_contract: dict[str, Any]) -> list[dict[str, Any]]:
+    """Merge only adjacent same-party short units when a real production limit is exceeded."""
+    from collections import Counter
+    from app.services.gold_story.scene import chat_line_cap, resolve_parent_lines_budget, CHAT_MAX_LINE_CHARS
+
+    out = copy.deepcopy(plan)
+    mom_max, dad_max, parent_max = resolve_parent_lines_budget(scene_contract)
+    cap = chat_line_cap(str(scene_contract.get("story_type") or ""))
+    while True:
+        counts = Counter(str(row.get("speaker") or "") for row in out)
+        excess = {who for who, limit in (("妈妈", mom_max), ("爸爸", dad_max)) if counts[who] > limit}
+        if counts["妈妈"] + counts["爸爸"] > parent_max:
+            excess.update(("妈妈", "爸爸"))
+        long = len(out) > cap
+        if not excess and not long:
+            break
+        choices = []
+        for i, first in enumerate(out):
+            if first.get("role") != "content":
+                continue
+            who = first.get("speaker")
+            if not long and who not in excess:
+                continue
+            j = i + 1
+            if j < len(out) and out[j].get("role") == "reaction":
+                j += 1
+            if j >= len(out):
+                continue
+            second = out[j]
+            if (second.get("role") != "content" or second.get("speaker") != who
+                    or second.get("beat") != first.get("beat")
+                    or str(second.get("addressee") or "") != str(first.get("addressee") or "")):
+                continue
+            combined = "；".join(str(row.get("intent") or "").rstrip("。！？!?，,；; ") for row in (first, second))
+            if len(combined) + 1 > CHAT_MAX_LINE_CHARS:
+                continue
+            after = counts.copy()
+            for dropped in out[i + 1:j + 1]:
+                after[str(dropped.get("speaker") or "")] -= 1
+            if any(after[kid] < min(2, counts[kid]) for kid in _KID_NAMES):
+                continue
+            merged = {**first, "intent": combined,
+                      "source_seed_ids": [*first["source_seed_ids"], *second["source_seed_ids"]]}
+            choices.append((who not in excess, len(combined), i, j, merged))
+        if not choices:
+            break
+        _, _, i, j, merged = min(choices, key=lambda item: item[:3])
+        out[i:j + 1] = [merged]
+    return out
+
+
 def _source_plan_skeleton(
     scene_contract: dict[str, Any], beat_chain: list[Any], seed: list[dict[str, Any]],
     *, source_beats: list[int] | None = None,
@@ -2049,6 +2100,7 @@ def _source_plan_skeleton(
                 plan.append(reaction(int(plan[-1]["beat"]), other))
             plan.append(row)
         si += count
+    plan = _compact_source_skeleton(plan, scene_contract)
     # 不增加任何事实单元；仅在不同说话人之间有第三位在场孩子时补一个接话位。
     while len(plan) < CHAT_LINE_COUNT_MIN:
         # 接话分散到不同来源拍，不能每次逆序插在结尾，把收束挤成反复追问。
@@ -2103,14 +2155,17 @@ def _validate_source_line_plan(
         if not isinstance(refs, list) or role not in {"content", "reaction"}:
             return [], [f"第{i}行须声明 role 与 source_seed_ids"]
         if role == "content":
-            if len(refs) != 1 or type(refs[0]) is not int or not 1 <= refs[0] <= len(seed):
-                return [], [f"第{i}行内容必须独占一个有效 seed 单元，不能合并多段回答"]
-            ref = refs[0]
-            if seed[ref - 1].get("source_origin") == "synthetic":
-                errors.append(f"第{i}行程序补充反应不得冒充来源素材")
-            if speaker != str(seed[ref - 1].get("speaker") or ""):
-                errors.append(f"第{i}行不得改变 seed{ref} 的事实说话人")
-            used.append(ref)
+            if (not refs or any(type(ref) is not int or not 1 <= ref <= len(seed) for ref in refs)
+                    or refs != sorted(set(refs))):
+                return [], [f"第{i}行内容必须引用有序且不重复的有效seed单元"]
+            for ref in refs:
+                if seed[ref - 1].get("source_origin") == "synthetic":
+                    errors.append(f"第{i}行程序补充反应不得冒充来源素材")
+                if speaker != str(seed[ref - 1].get("speaker") or ""):
+                    errors.append(f"第{i}行不得改变 seed{ref} 的事实说话人")
+            if len({str(seed[ref - 1].get("addressee") or "") for ref in refs}) > 1:
+                errors.append(f"第{i}行合并素材的受话人必须一致")
+            used.extend(refs)
         elif refs:
             errors.append(f"第{i}行接话不得冒充素材单元")
         plan.append({
@@ -2123,7 +2178,7 @@ def _validate_source_line_plan(
         })
     if sorted(used) != [i for i, row in enumerate(seed, 1) if row.get("source_origin") != "synthetic"]:
         errors.append("每个 seed 必须且只能分配给一个内容句，不能丢失或复述素材")
-    content_order = [r["source_seed_ids"][0] for r in plan if r["role"] == "content"]
+    content_order = [ref for r in plan if r["role"] == "content" for ref in r["source_seed_ids"]]
     if content_order != sorted(content_order):
         errors.append("素材先后顺序须与 seed 一致")
     for bid, beat in enumerate(beats, 1):

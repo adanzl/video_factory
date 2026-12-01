@@ -149,7 +149,8 @@ def source_grounded_plan_valid(story: dict) -> bool:
         if slot.get("role") == "reaction" and ids == []:
             continue
         if (slot.get("role") != "content" or not isinstance(ids, list)
-                or len(ids) != 1 or type(ids[0]) is not int or ids[0] <= 0):
+                or not ids or any(type(ref) is not int or ref <= 0 for ref in ids)
+                or ids != sorted(set(ids))):
             return False
         refs.extend(ids)
     return len(refs) >= 2 and refs == sorted(set(refs))

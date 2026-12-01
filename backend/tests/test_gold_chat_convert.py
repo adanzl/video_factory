@@ -7051,3 +7051,45 @@ def test_source_targeted_edit_never_returns_unchanged_draft_as_repaired(monkeypa
     monkeypatch.setattr(gex,"_chat_json",chat)
     with pytest.raises(ValueError,match="修稿未生效"):gex._fix_chat_with_llm(story,"主语错位",banned_literals=[])
     assert len(calls)==2
+
+
+def test_source_parent_short_units_compact_without_losing_ownership_or_source_ids():
+    from copy import deepcopy
+    contract,seed,_=_source_plan_fixture();seed.insert(1,{"speaker":"妈妈","intent":"补充同一事实短句"})
+    before=deepcopy(seed)
+    plan=gex._source_plan_skeleton(contract,contract["beat_chain"],seed)
+    merged=[row for row in plan if len(row["source_seed_ids"])>1]
+    assert len(merged)==1 and merged[0]["speaker"]=="妈妈" and merged[0]["source_seed_ids"]==[1,2]
+    assert sum(row["speaker"]=="妈妈" for row in plan)==2
+    assert [ref for row in plan for ref in row["source_seed_ids"]]==list(range(1,len(seed)+1))
+    assert seed==before and len(plan)>=12
+    declared={str(b):[ref for row in plan if row["beat"]==b for ref in row["source_seed_ids"]] for b in range(1,8)}
+    _,errors=gex._validate_source_line_plan({"lines":plan,"beat_sources":declared},scene_contract=contract,beat_chain=contract["beat_chain"],seed=seed,validate_intents=False)
+    assert not errors
+
+
+@pytest.mark.parametrize("mutation",["speaker","addressee","long","different_beat"])
+def test_source_compaction_never_merges_different_people_recipients_events_or_long_units(mutation):
+    plan=[{"beat":1,"speaker":"妈妈","role":"content","source_seed_ids":[1],"intent":"这是原片的第一句事实。","addressee":"昭昭"},
+          {"beat":1,"speaker":"灿灿","role":"reaction","source_seed_ids":[],"intent":"当场反应"},
+          {"beat":1,"speaker":"妈妈","role":"content","source_seed_ids":[2],"intent":"这是第二句事实。","addressee":"昭昭"}]
+    # Preserve both children's existing presence so only the intended constraint controls eligibility.
+    plan.extend({"beat":2,"speaker":sp,"role":"reaction","source_seed_ids":[],"intent":"当场反应"} for sp in ["昭昭","灿灿","昭昭","灿灿"])
+    if mutation=="speaker":plan[2]["speaker"]="爸爸"
+    if mutation=="addressee":plan[2]["addressee"]="灿灿"
+    if mutation=="long":plan[2]["intent"]="这个原片事实很长而且不能简单和前面一句挤在一起表达。"
+    if mutation=="different_beat":plan[2]["beat"]=2
+    contract={"story_type":"N","characters":["妈妈","爸爸","昭昭","灿灿"],"mom_lines_max":1,"dad_lines_max":0,"parent_lines_max":1}
+    result=gex._compact_source_skeleton(plan,contract)
+    assert all(len(row["source_seed_ids"])<=1 for row in result)
+
+
+@pytest.mark.parametrize("bad",[False,True])
+def test_source_grounded_shape_accepts_complete_ordered_grouped_refs_and_rejects_duplicates(bad):
+    from app.services.daily_story.story_types.n.validate import source_grounded_plan_valid
+    story={"gold_source_grounded":True,"source_raw":"两个独立事实和一句回应。",
+           "dialogue":[{"speaker":"昭昭","line":"这两个事实都是真的。"},{"speaker":"灿灿","line":"我听明白你说的意思了。"}],
+           "gold_source_line_plan":[{"line":1,"role":"content","speaker":"昭昭","source_seed_ids":[1,2]},
+                                    {"line":2,"role":"content","speaker":"灿灿","source_seed_ids":[3]}]}
+    if bad:story["gold_source_line_plan"][1]["source_seed_ids"]=[2,3]
+    assert source_grounded_plan_valid(story) is (not bad)

@@ -579,3 +579,51 @@ def test_fit_boolean_can_only_follow_unanimous_positive_gate_dimensions(monkeypa
     assert len(calls)==1
     assert result["pass"] is (age and not reasons and score>=.55)
     if result["pass"]:assert result["model_reported_pass"] is False
+
+
+def test_formal_source_seed_uses_fact_material_protocol_and_preserves_action_type(monkeypatch):
+    from app.services.gold_story.collect import llm
+    ledger=source.compile_ledger(record())
+    rows=[{"speaker":"昭昭","intent":"妈妈，原来你考了16分。","material_kind":"speech","source_refs":[1]},
+          {"speaker":"昭昭","intent":"我知道了，是16分。","material_kind":"speech","source_refs":[1]},
+          {"speaker":"妈妈","intent":"对，确认是16分。","material_kind":"speech","source_refs":[2]},
+          {"speaker":"妈妈","intent":"躲进房间","material_kind":"action","source_refs":[2]}]
+    contract={"material_plan":False,"source_grounded":True,"source_role_ledger":ledger,
+              "source_role_cast":{"S1":"妈妈","S2":"昭昭"},"characters":["妈妈","昭昭","灿灿"],
+              "beat_chain":[{**row,"min_turns":1} for row in rows],"closing_intent":"妈妈躲进房间","mom_lines_max":2}
+    calls=[]
+    def chat(system,user,**kwargs):
+        calls.append(system)
+        assert system==llm._FACT_MATERIAL_SEED_SYSTEM
+        return {"dialogue_seed":copy.deepcopy(rows),"dialogue_confidence":.9}
+    monkeypatch.setattr(llm,"_chat_json",chat);monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
+    result=llm.build_dialogue_seed(story_raw=source.story_text(record()),h3={},scene_contract=contract)
+    assert len(calls)==1 and len(result["dialogue_seed"])==len(rows)
+    assert [r["intent"] for r in result["dialogue_seed"]]==[r["intent"] for r in rows]
+    assert result["dialogue_seed"][-1]["material_kind"]=="action"
+    assert {r["speaker"] for r in result["dialogue_seed"]}>={"昭昭","灿灿"}
+
+
+def test_formal_contract_adds_secondary_child_from_actual_split_not_model_flag(monkeypatch):
+    from app.services.gold_story.collect import llm
+    ledger=source.compile_ledger(record())
+    proposal={"source_role_cast":{"S1":"妈妈","S2":"昭昭"},"characters":["妈妈","昭昭"],
+              "location":"客厅","object":"成绩单","conflict":"妈妈成绩被孩子读出","mechanism":"童真误会",
+              "facts":[],"contract_confidence":.9,"closing_intent":"妈妈回房间","mom_lines_max":2,
+              "beat_chain":[{"speaker":"昭昭","intent":"读出妈妈的16分","addressee":"妈妈","material_kind":"speech","source_refs":[1]},
+                            {"speaker":"昭昭","intent":"再次确认妈妈的16分","addressee":"妈妈","material_kind":"speech","source_refs":[1]},
+                            {"speaker":"妈妈","intent":"确认是自己考16分","addressee":"昭昭","material_kind":"speech","source_refs":[2]},
+                            {"speaker":"妈妈","intent":"回房间","material_kind":"action","source_refs":[2]}]}
+    assert "source_child_dialogue_split" not in proposal
+    monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:copy.deepcopy(proposal))
+    result=llm.build_scene_contract(story_raw=source.story_text(record()),h3={"structure_type":"G"},source_grounded=True,source_role_ledger=ledger,material_plan=False)
+    assert {"昭昭","灿灿"}.issubset(result["characters"])
+    assert len(result["beat_chain"])==len(proposal["beat_chain"])
+    assert [row["intent"] for row in result["beat_chain"]]==[row["intent"] for row in proposal["beat_chain"]]
+
+
+def test_source_seed_protocol_selection_is_shared_by_primary_and_fact_retry():
+    from app.services.gold_story.collect import llm
+    assert llm._source_seed_system({"source_grounded":True,"source_role_ledger":{"source_actor_registry":True},"material_plan":False})==llm._FACT_MATERIAL_SEED_SYSTEM
+    assert llm._source_seed_system({"source_grounded":False,"source_role_ledger":{"source_actor_registry":True}})==llm._H3B_SYSTEM
+    assert llm._source_seed_system({"source_grounded":True,"source_role_ledger":{}})==llm._H3B_SYSTEM

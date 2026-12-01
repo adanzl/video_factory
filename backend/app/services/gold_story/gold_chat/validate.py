@@ -3074,8 +3074,8 @@ def _source_opening_spans(
         ids = slot.get("source_seed_ids")
         if slot.get("role") == "reaction" and ids == []:
             continue
-        if (slot.get("role") != "content" or not isinstance(ids, list) or len(ids) != 1
-                or type(ids[0]) is not int or ids[0] <= 0):
+        if (slot.get("role") != "content" or not isinstance(ids, list) or not ids
+                or any(type(ref) is not int or ref <= 0 for ref in ids) or ids != sorted(set(ids))):
             return None
         refs.extend(ids)
         groups.setdefault(slot["beat"], []).append(slot)

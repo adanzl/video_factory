@@ -1649,6 +1649,13 @@ _FACT_MATERIAL_SEED_SYSTEM = (
 ) + _SOURCE_ADAPTATION_RULES
 
 
+def _source_seed_system(contract: dict[str, Any]) -> str:
+    ledger = contract.get("source_role_ledger")
+    if contract.get("source_grounded") is True and isinstance(ledger, dict) and ledger.get("source_actor_registry") is True:
+        return _FACT_MATERIAL_SEED_SYSTEM
+    return _H3B_SYSTEM
+
+
 def structurize_story(
     *,
     title: str,
@@ -1824,6 +1831,7 @@ def build_scene_contract(
         "拍摄角色仅允许昭昭、灿灿、妈妈、爸爸；来源称谓保留在来源及映射说明中，不能直接当作额外拍摄角色。"
         "只有不改变事件机制与亲属权限时才可映射，不得为满足演员表把成人职责交给孩子或虚构家长在场。"
         "H3是待核实的分类草案，不是新增事实的依据；不能因草案提到家长就安排家长出场。"
+        "每拍明确material_kind为speech或action；原片纯动作标action，不冒充已有对白。source_refs引用现有事实编号。"
         + _SOURCE_ADAPTATION_RULES
     )
     if material_plan:
@@ -2001,7 +2009,7 @@ def build_scene_contract(
             from .source_record import split_existing_child_units
             data["beat_chain"], split_positions = split_existing_child_units(
                 data.get("beat_chain") or [], source_role_ledger, data.get("source_role_cast") or {})
-            if data.get("source_child_dialogue_split"):
+            if split_positions:
                 data["characters"] = list(dict.fromkeys([*(data.get("characters") or []), "昭昭", "灿灿"]))
         errors = validate_scene(data)
         if source_grounded:
@@ -2089,6 +2097,8 @@ def build_scene_contract(
         if source_role_ledger.get("source_actor_registry") is True:
             from .source_record import without_legacy_attribution
             data = without_legacy_attribution(data)
+            if data is None:
+                raise ModelOutputError("H3a source contract missing after attribution normalization")
             from .source_record import cast_note
             data["remap_note"] = cast_note(source_role_ledger, data.get("source_role_cast") or {})
             data["source_cast_note_normalized"] = True
@@ -2112,6 +2122,7 @@ def build_dialogue_seed(
     source_grounded = contract.get("source_grounded") is True
     role_ledger = contract.get("source_role_ledger")
     material_plan = contract.get("material_plan") is True
+    fact_material = source_grounded and isinstance(role_ledger, dict) and role_ledger.get("source_actor_registry") is True
     from functools import partial
     chat = _chat_json
     if role_ledger and role_ledger.get("source_actor_registry") is True:
@@ -2155,7 +2166,7 @@ def build_dialogue_seed(
                  "required_source_lines列出的每条原文关键发言必须有素材单元引用并保留其意思；可合并同角色连续话，不能漏掉不同事实。"
                  "最后一条真实来源台词必须落实closing_turn_ids中的原文收束，不能只在closing_intent或beat_chain里写。"
                  "只有契约明确全组witness_only的旁观孩子可作无新事实短反应并不引用原文，其余台词不可虚贴synthetic绕过。")
-    seed_system = (_FACT_MATERIAL_SEED_SYSTEM if material_plan and role_ledger and role_ledger.get("source_actor_registry") is True else _H3B_SYSTEM)
+    seed_system = _source_seed_system(contract)
     if material_plan and role_ledger and role_ledger.get("source_actor_registry") is True:
         user += ("\n只把契约中保留的关键素材组织成种子。required=false且非收束的旁观或插话可省略，"
                  "不要额外从来源全文捞出非核心成人职业身份、年龄或资格给儿童念；不得改变已保留事实或删掉必要原因与收束。")
@@ -2209,10 +2220,10 @@ def build_dialogue_seed(
         )
         if retry is not None:
             data, seed = retry
-    if not material_plan and len(seed) < SEED_MIN:
+    if not (material_plan or fact_material) and len(seed) < SEED_MIN:
         seed = seed_from_beat_chain(contract.get("beat_chain") or [])
         data["dialogue_seed"] = seed
-    if len(seed) < (1 if material_plan else SEED_MIN):
+    if len(seed) < (1 if material_plan or fact_material else SEED_MIN):
         raise ModelOutputError("H3b dialogue_seed too short")
     mom_max = max(0, int(contract.get("mom_lines_max") or 0))
     if role_ledger:
@@ -2279,7 +2290,7 @@ def build_dialogue_seed(
     if _origin_notes:
         logger.info("H3b N origin answer=%s", _origin_notes[:3])
     seed, _silent_seed_notes2 = (seed, []) if role_ledger else trim_terminal_no_reply_rows(seed)
-    if not material_plan and len(seed) < SEED_MIN:
+    if not (material_plan or fact_material) and len(seed) < SEED_MIN:
         seed = seed_from_beat_chain(contract.get("beat_chain") or [])
     from app.services.gold_story.scene import mark_seed_source_origins
 
@@ -2400,7 +2411,7 @@ def _retry_seed_with_fact_constraints(
         return None
     try:
         retry_data = _chat_json(
-            _H3B_SYSTEM,
+            _source_seed_system(contract),
             user + _fact_binding_constraint_block(facts, conflicts),
         )
     except Exception as exc:
