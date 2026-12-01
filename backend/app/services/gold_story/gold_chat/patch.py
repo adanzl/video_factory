@@ -963,6 +963,10 @@ def apply_m5_h_local_patches(
     conflict_text: str = "",
 ) -> tuple[dict[str, Any], bool]:
     """M5+H 精修本地补丁：称谓 → 定责 → 立规 → 拆合并 → 问句 speaker → 齐声 → 加码 → 碘伏后删尾。"""
+    from app.services.gold_story.gold_chat.source_structure import is_source_grounded_dialogue
+    if is_source_grounded_dialogue(story):
+        from copy import deepcopy
+        return deepcopy(story), False
     data, c0 = patch_remap_sibling_terms(story)
     data, c0b = patch_fix_role_pronouns(data)
     data, c0c = patch_fix_mom_balance_line(data, conflict_text=conflict_text)

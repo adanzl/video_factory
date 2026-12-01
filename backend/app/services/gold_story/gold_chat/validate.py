@@ -2274,7 +2274,9 @@ def collect_align_issues(
     ).strip()
 
     issues: list[dict[str, Any]] = []
-    if mech == "M5" and st == "H":
+    from app.services.gold_story.gold_chat.source_structure import is_source_grounded_dialogue
+    source_grounded = is_source_grounded_dialogue(story)
+    if not source_grounded and mech == "M5" and st == "H":
         _append_m5_h_issues(
             rows,
             issues,
@@ -2282,7 +2284,7 @@ def collect_align_issues(
             beat_chain=beat_chain,
             conflict_text=conflict,
         )
-    elif st == "H":
+    elif not source_grounded and st == "H":
         _append_h_generic_issues(rows, issues, closing_intent=closing)
     elif st == "F":
         from app.services.daily_story.story_types.f.validate import append_f_align_issues
@@ -2334,7 +2336,8 @@ def collect_align_issues(
         beat_chain=beat_chain,
     )
 
-    _append_type_contract_align_issues(story, structure_type=st, issues=issues)
+    if not source_grounded:
+        _append_type_contract_align_issues(story, structure_type=st, issues=issues)
 
     seen: set[tuple[str, int, str]] = set()
     out: list[dict[str, Any]] = []

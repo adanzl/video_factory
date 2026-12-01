@@ -6,6 +6,12 @@ from typing import Any
 
 VERSION = "source_structure_evidence_v1"
 
+def is_source_grounded_dialogue(chat: dict[str, Any]) -> bool:
+    plan = chat.get("gold_source_line_plan")
+    return (chat.get("gold_source_grounded") is True
+            and bool(str(chat.get("source_raw") or "").strip())
+            and isinstance(plan, list) and bool(plan))
+
 def _fingerprint(chat: dict[str, Any], source_hash: str) -> str:
     body = {k: chat.get(k) for k in ("story_type", "dialogue", "source_raw", "source_role_mapping")}
     body["source_record_hash"] = source_hash

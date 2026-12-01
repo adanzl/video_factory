@@ -62,3 +62,19 @@ def test_ordinary_child_conversation_is_not_an_adult_qualification(line):
 def test_professional_register_is_still_reported():
     from app.services.daily_story.quality import _score_childlike_diction
     assert _score_childlike_diction(["主要原因在于性价比不足。"]) [0]<0
+
+
+def test_source_story_never_gets_invented_m5_rules_or_reconciliation():
+    from app.services.gold_story.gold_chat.patch import apply_m5_h_local_patches
+    from app.services.gold_story.gold_chat.validate import collect_align_issues
+    story={"gold_source_grounded":True,"source_raw":"姐姐抹胶被发现，母亲要求握手道歉并拥抱。",
+        "gold_source_line_plan":[{"line":1,"source_seed_ids":[1]}],"story_type":"H",
+        "dialogue":[{"speaker":"昭昭" if i%2==0 else "灿灿","line":"我不想跟姐姐握手。" if i%2==0 else "我也不想跟你握手。"} for i in range(8)]}
+    story["dialogue"] += [{"speaker":"妈妈","line":"要和解就握手，再道歉抱一下。"},
+        {"speaker":"昭昭","line":"对不起，姐姐，抱一下吧。"}]
+    before=copy.deepcopy(story);patched,changed=apply_m5_h_local_patches(story)
+    assert not changed and patched==before and story==before
+    issues=collect_align_issues(story,structure_type="H",mechanism="M5")
+    assert not any(x["kind"] in {"保真-M5立规","保真-M5加码","保真-H调解","对齐-类型契约"} for x in issues)
+    legacy=copy.deepcopy(story);legacy.pop("gold_source_grounded")
+    assert any(x["kind"]=="保真-M5立规" for x in collect_align_issues(legacy,structure_type="H",mechanism="M5"))
