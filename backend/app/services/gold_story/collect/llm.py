@@ -2006,15 +2006,20 @@ def build_scene_contract(
                 if isinstance(beat, dict):
                     beat["min_turns"] = 1
         if source_grounded and source_role_ledger and not material_plan:
-            from .source_record import split_existing_child_units
+            from .source_record import split_existing_child_units, child_dialogue_aliases
             data["beat_chain"], split_positions = split_existing_child_units(
                 data.get("beat_chain") or [], source_role_ledger, data.get("source_role_cast") or {})
-            if split_positions:
+            if split_positions or child_dialogue_aliases(source_role_ledger, data.get("source_role_cast") or {}):
                 data["characters"] = list(dict.fromkeys([*(data.get("characters") or []), "昭昭", "灿灿"]))
         errors = validate_scene(data)
         if source_grounded:
             speakers = {row.get("speaker") for row in data.get("beat_chain", []) if isinstance(row, dict)}
-            single_child_plan = material_plan and bool(speakers & {"昭昭", "灿灿"})
+            from .source_record import child_dialogue_aliases
+            source_split_allowed = bool(source_role_ledger and child_dialogue_aliases(
+                source_role_ledger, data.get("source_role_cast") or {}))
+            # H3a is an event plan, not the final dialogue. A single child event may
+            # contain multiple existing speech units to distribute at H3b.
+            single_child_plan = (material_plan or source_split_allowed) and bool(speakers & {"昭昭", "灿灿"})
             if not {"昭昭", "灿灿"}.issubset(speakers) and not single_child_plan:
                 errors.append("source_contract_two_kids_missing")
         if errors:

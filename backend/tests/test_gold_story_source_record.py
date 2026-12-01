@@ -604,7 +604,8 @@ def test_formal_source_seed_uses_fact_material_protocol_and_preserves_action_typ
     assert {r["speaker"] for r in result["dialogue_seed"]}>={"昭昭","灿灿"}
 
 
-def test_formal_contract_adds_secondary_child_from_actual_split_not_model_flag(monkeypatch):
+@pytest.mark.parametrize("second_unit_kind", ["speech", "action"])
+def test_formal_contract_adds_secondary_child_from_actual_split_not_model_flag(monkeypatch, second_unit_kind):
     from app.services.gold_story.collect import llm
     ledger=source.compile_ledger(record())
     proposal={"source_role_cast":{"S1":"妈妈","S2":"昭昭"},"characters":["妈妈","昭昭"],
@@ -614,6 +615,7 @@ def test_formal_contract_adds_secondary_child_from_actual_split_not_model_flag(m
                             {"speaker":"昭昭","intent":"再次确认妈妈的16分","addressee":"妈妈","material_kind":"speech","source_refs":[1]},
                             {"speaker":"妈妈","intent":"确认是自己考16分","addressee":"昭昭","material_kind":"speech","source_refs":[2]},
                             {"speaker":"妈妈","intent":"回房间","material_kind":"action","source_refs":[2]}]}
+    proposal["beat_chain"][1]["material_kind"] = second_unit_kind
     assert "source_child_dialogue_split" not in proposal
     monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:copy.deepcopy(proposal))
     result=llm.build_scene_contract(story_raw=source.story_text(record()),h3={"structure_type":"G"},source_grounded=True,source_role_ledger=ledger,material_plan=False)
