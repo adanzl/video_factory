@@ -51,6 +51,10 @@ from app.utils.job_cancel import JobCancelledError, job_cancel
 logger = logging.getLogger(__name__)
 
 
+class _MouthMotionNotApplicable(set[str]):
+    """Valid visual evidence is obscured; do not treat it as a speaker mismatch."""
+
+
 class AgnesInvalidRequest(AgnesI2VError):
     """参数不被接口接受；相同载荷不可重试或切换密钥。"""
 
@@ -324,7 +328,7 @@ def _parse_speaking_sides(content: str) -> set[str] | None:
 def _parse_mouth_observations(
     content: str, frame_count: int,
 ) -> tuple[set[str], set[str], set[str], bool] | None:
-    """保留逐人未知状态，供明确负面证据判断；未知仍不能放行。"""
+    """保留逐人遮挡状态，区分不可判定与明确的说话人错位。"""
     try:
         body = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip()))
         if not isinstance(body, dict) or body.get("can_see_images") is not True or type(body.get("complete")) is not bool:
@@ -660,8 +664,8 @@ def _stabilize_motion_prompt(
         extras.append(_CAMERA_LOCK_HINT)
     if _MOUTH_SPEAK_WINDOW_RE.search(text):
         extras.append(
-            "各说话窗口内，仅当前发言者须露出口部并自然开合，"
-            "若手或道具遮嘴，发言前先移开，发言时不捂嘴；非发言者保持原有动作和闭嘴"
+            "各说话窗口内，仅当前发言者自然讲话；手或道具可自然遮挡口部，"
+            "非发言者保持原有动作和闭嘴"
         )
     cast_hint = _cast_lock_hint(text, image_prompt, speakers)
     chunks: list[str] = []
@@ -1867,6 +1871,7 @@ class AgnesClipProvider(ClipProvider):
         cast: set[str] | None = None
         uncertain = False
         expected_known_all = expected_side is not None
+        unknown_sides: set[str] = set()
         for batch in _vl_frame_batches(frames):
             self._raise_if_job_cancelled()
             try:
@@ -1893,6 +1898,7 @@ class AgnesClipProvider(ClipProvider):
                 return None
             observed, people, unknown, complete = parsed
             uncertain |= not complete or bool(unknown)
+            unknown_sides.update(unknown)
             expected_known_all &= expected_side in people and expected_side not in unknown
             if cast is not None and people != cast:
                 logger.warning("mouth recheck OpenCode Go cast changed across batches")
@@ -1901,12 +1907,14 @@ class AgnesClipProvider(ClipProvider):
             speaking.update(observed)
             logger.info("mouth recheck OpenCode Go evidence: %s", reply)
         if uncertain:
-            # 不完整观察只能证明不合格，不能证明通过。须覆盖全部批次，
-            # 避免把前半段闭嘴、后半段说话误判为全程未开口。
+            # 可见的错误发言者优先；遮挡不等于静音，也不等于说话人错位。
             wrong_speaker = expected_side is not None and bool(speaking - {expected_side})
             missing_speech = expected_known_all and expected_side not in speaking
-            if not (wrong_speaker or missing_speech):
-                return None
+            if wrong_speaker or missing_speech:
+                return speaking
+            if expected_side is not None and cast and expected_side in cast and unknown_sides:
+                return _MouthMotionNotApplicable(speaking)
+            return None
         return speaking
 
     def _verify_mouth_motion(
@@ -1930,8 +1938,6 @@ class AgnesClipProvider(ClipProvider):
             )
             with llm_call_context(resource=f"segment:{segment_index} window:{start:g}-{end:g}"):
                 sides = self._ask_vl_speaking_sides(question, frames)
-            if sides is None:
-                raise AgnesI2VError(f"clip {segment_index}: 口型质检未完成，接口无有效判断")
             expected_side = label[:2]
             ok = sides == {expected_side}
             logger.info(
@@ -1945,11 +1951,22 @@ class AgnesClipProvider(ClipProvider):
             )
             if not ok:
                 # 原样复用初检的 640px 抽帧，仅换独立模型，不放大、不重新抽帧。
-                # 不增加生成次数；未知复检结果停止，不能触发付费重抽或当成通过。
+                # 遮挡/不清晰记为不适用；接口或证据格式错误仍保留候选待处理。
                 with llm_call_context(resource=f"segment:{segment_index} window:{start:g}-{end:g}"):
                     rechecked = self._recheck_mouth_motion(frames, expected_side=expected_side)
                 if rechecked is None:
                     raise AgnesI2VError(f"clip {segment_index}: 口型复检未完成，未取得完整有效证据")
+                if isinstance(rechecked, _MouthMotionNotApplicable):
+                    logger.info(
+                        "clip %s mouth review %.1f-%.1fs expect=%s: not_applicable (occluded or unclear)",
+                        segment_index, start, end, label,
+                    )
+                    record_llm_decision(
+                        operation="mouth_verify", job_id=self._active_job_id,
+                        resource=f"segment:{segment_index} window:{start:g}-{end:g}",
+                        action="not_applicable", reason="mouth_occluded_or_unclear", attempt=1,
+                    )
+                    continue
                 ok = rechecked == {expected_side}
                 logger.info(
                     "clip %s mouth recheck %.1f-%.1fs expect=%s opencode=%s: %s",

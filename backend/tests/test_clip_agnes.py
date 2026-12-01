@@ -10,6 +10,7 @@ import requests
 
 from app.services.segment.clip.video_agnes import (
     AgnesClipProvider,
+    _MouthMotionNotApplicable,
     _backoff_seconds,
     _encode_image_data_uri,
     _extract_speak_windows,
@@ -1654,7 +1655,7 @@ def test_mouth_requires_only_expected_speaker(sides, expected):
 @pytest.mark.parametrize("frames", [[], ["frame1"], ["frame1", "frame2"]])
 def test_mouth_missing_evidence_does_not_pass(frames):
     provider = AgnesClipProvider()
-    with patch.object(provider, "_ask_vl_speaking_sides", return_value=None), pytest.raises(AgnesI2VError, match="口型质检未完成"):
+    with patch.object(provider, "_ask_vl_speaking_sides", return_value=None), patch.object(provider, "_recheck_mouth_motion", return_value=None), pytest.raises(AgnesI2VError, match="口型.*检未完成"):
         provider._verify_mouth_motion([(0, 3, "右侧女孩", frames)], segment_index=1)
 
 
@@ -1678,11 +1679,11 @@ def test_failed_mouth_never_publishes_clip(tmp_path, unavailable, existing):
         patch.object(provider, "_generate_raw") as generate,
         patch("app.services.segment.clip.video_agnes._sample_verify_windows", return_value=[(0, 3, "左侧男孩", ["frame1", "frame2"])]),
         patch.object(provider, "_ask_vl_speaking_sides", return_value=None if unavailable else {"右侧"}),
-        patch.object(provider, "_recheck_mouth_motion", return_value={"右侧"}),
+        patch.object(provider, "_recheck_mouth_motion", return_value=None if unavailable else {"右侧"}),
         patch.object(provider, "_verify_no_burned_subtitles", return_value=True),
         patch("app.services.segment.clip.video_agnes.clip_mgr.cue_total_duration", return_value=3.0),
         patch("app.services.segment.clip.video_agnes.fit_video_duration") as fit,
-        pytest.raises(AgnesI2VError, match="口型质检"),
+        pytest.raises(AgnesI2VError, match="口型.*检"),
     ):
         provider.build_segment_clip(image_path=tmp_path / "1.png", subtitle_cues=[("x", 3)], output_path=out, motion_preset="none", work_dir=tmp_path, segment_index=1, motion_prompt="0.0-3.0秒左侧男孩开口说话")
     assert generate.call_count == (1 if unavailable else 2)
@@ -1717,7 +1718,7 @@ def test_mouth_retry_publishes_only_after_pass(tmp_path, rescued):
 def test_ambiguous_mouth_answer_is_unknown(reply):
     assert _parse_speaking_sides(reply) is None
     provider = AgnesClipProvider()
-    with patch.object(provider, '_ask_vl_content', return_value=reply), pytest.raises(AgnesI2VError, match='质检未完成'):
+    with patch.object(provider, '_ask_vl_content', return_value=reply), patch.object(provider, '_recheck_mouth_motion', return_value=None), pytest.raises(AgnesI2VError, match='复检未完成'):
         provider._verify_mouth_motion([(0, 3, '左侧男孩', ['frame1', 'frame2'])], segment_index=1)
 
 
@@ -2327,12 +2328,12 @@ def test_i2v_invalid_request_is_not_retried_or_rotated() -> None:
 
 @pytest.mark.parametrize("expected_side,first_speaking,last_speaking,expected", [
     ("左侧", (), (), set()),
-    ("右侧", (), (), None),
-    ("左侧", (), ("左侧",), None),
+    ("右侧", (), (), _MouthMotionNotApplicable()),
+    ("左侧", (), ("左侧",), _MouthMotionNotApplicable({"左侧"})),
     ("左侧", ("中间",), (), {"中间"}),
     (None, (), (), None),
 ])
-def test_partial_mouth_evidence_only_proves_failure_across_all_batches(
+def test_partial_mouth_evidence_distinguishes_occlusion_and_wrong_speaker(
     expected_side, first_speaking, last_speaking, expected,
 ):
     from app.services.llm.llm_opencode_go import OpenCodeGoClient
@@ -2352,10 +2353,44 @@ def test_partial_mouth_evidence_only_proves_failure_across_all_batches(
     assert chat.call_count == 2
 
 
-def test_speaking_windows_require_visible_mouth_only_during_speech():
+def test_speaking_windows_allow_natural_occlusion():
     plain = _stabilize_motion_prompt("男孩抬手，女孩捂嘴笑。")
     speaking = _stabilize_motion_prompt("0.0-2.5秒左侧男孩开口说话，口型自然开合。女孩捂嘴笑。")
     assert "发言前先移开" not in plain
-    assert "发言前先移开" in speaking
+    assert "发言前先移开" not in speaking
+    assert "可自然遮挡口部" in speaking
     assert "非发言者保持原有动作和闭嘴" in speaking
     assert "女孩捂嘴笑" in speaking
+
+
+@pytest.mark.parametrize("state", ["遮挡", "不清晰"])
+@pytest.mark.parametrize("other_speaking", [False, True])
+def test_occluded_expected_speaker_skips_only_without_visible_wrong_speaker(state, other_speaking):
+    from app.services.llm.llm_opencode_go import OpenCodeGoClient
+    provider = AgnesClipProvider()
+    body = json.loads(_mouth_review(positions=("左侧", "中间", "右侧"), speaking=("右侧",) if other_speaking else ()))
+    body["people"][1].update(mouth_states=[state]*4, speaking_motion=None, evidence="男孩口部被手遮挡或不清晰")
+    with (
+        patch("app.services.segment.clip.video_agnes.get_settings", return_value=SimpleNamespace(opencode_go_api_key="configured")),
+        patch.object(OpenCodeGoClient,"__init__",return_value=None),
+        patch.object(OpenCodeGoClient,"chat_messages",return_value=(json.dumps(body,ensure_ascii=False),"stop")),
+        patch.object(provider,"_ask_vl_speaking_sides",return_value=None),
+        patch("app.services.segment.clip.video_agnes.record_llm_decision") as decision,
+    ):
+        result=provider._verify_mouth_motion([(0,3,"中间男孩",["f1","f2","f3","f4"])],segment_index=1)
+    assert result is (not other_speaking)
+    if other_speaking:decision.assert_not_called()
+    else:
+        assert decision.call_args.kwargs["action"]=="not_applicable"
+        assert decision.call_args.kwargs["attempt"]==1
+
+
+def test_occluded_window_does_not_hide_next_wrong_speaker():
+    provider=AgnesClipProvider()
+    with (
+        patch.object(provider,"_ask_vl_speaking_sides",side_effect=[set(),{"左侧"}]),
+        patch.object(provider,"_recheck_mouth_motion",side_effect=[_MouthMotionNotApplicable(),{"左侧"}]),
+        patch("app.services.segment.clip.video_agnes.record_llm_decision") as decision,
+    ):
+        assert not provider._verify_mouth_motion([(0,3,"左侧男孩",["f1","f2"]),(3,6,"右侧女孩",["f3","f4"])],segment_index=1)
+    assert decision.call_count==1
