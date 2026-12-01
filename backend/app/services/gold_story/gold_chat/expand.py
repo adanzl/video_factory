@@ -5990,7 +5990,8 @@ def _generate_perbeat_candidate(
             and seed == payload_seed):
         from app.services.gold_story.gold_chat.source_actions import ensure_source_action_projection, cached_source_action_projection
         ensure_source_action_projection(row)
-        visual_seed_ids = {item["seed_id"] for item in cached_source_action_projection(row) if item.get("pure_action") is True}
+        from app.services.gold_story.gold_chat.source_actions import pure_action_seed_ids
+        visual_seed_ids = pure_action_seed_ids(cached_source_action_projection(row))
     line_cap = chat_line_cap(structure_type)
     if len(beats) > line_cap and not visual_seed_ids:
         raise ValueError(

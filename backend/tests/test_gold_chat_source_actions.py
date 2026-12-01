@@ -246,3 +246,93 @@ def test_all_invalid_optional_actions_keep_voice_and_skip_unnecessary_review(mon
     data=json.loads(actions._path(actions._context(row)).read_text())
     assert data["proposal"]=={"actions":[]} and data["review"]=={"reviews":[]}
     assert data["rejected_actions"] and row["payload"]["dialogue_seed"][1]["material_kind"]=="action"
+
+
+
+def joint_action_fixture(monkeypatch,tmp_path):
+    row,_,_=fixture_data(monkeypatch,tmp_path)
+    record=row["payload"]["source_fact_record"]
+    record["source"]["source_story"]="两个孩子互相拥抱。"
+    record["source"]["facts"][0].update(text="S1和S2互相拥抱。",kind="observed")
+    record["record_hash"]=source_record._content_hash(record)
+    row["payload"]["scene_contract"]["source_role_ledger"]=source_record.compile_ledger(record)
+    row["payload"]["dialogue_seed"]=[{"speaker":speaker,"intent":"和对方互相拥抱","material_kind":"action","source_refs":[1]}
+                                      for speaker in ["昭昭","灿灿"]]
+    proposal={"actions":[{"seed_id":i,"source_fact":1,"quote":"S1和S2互相拥抱。","performer_ids":[owner],
+                           "voice_required":False,"reason":"extractor-private-reason"} for i,owner in [(1,"S1"),(2,"S2")]]}
+    review={"reviews":[{"seed_id":i,"source_fact":1,"pass":True,"voice_required":False,"reason":"old-independent-verdict"} for i in [1,2]]}
+    return row,proposal,review
+
+
+@pytest.mark.parametrize("order",[[1,2],[2,1]])
+def test_joint_pure_action_renders_once_but_each_approved_unit_keeps_voice_credit(monkeypatch,tmp_path,order):
+    row,p,r=joint_action_fixture(monkeypatch,tmp_path)
+    for action in p["actions"]:action["performer_ids"]=["S1","S2"]
+    p["actions"]=[p["actions"][i-1] for i in order];r["reviews"]=[r["reviews"][i-1] for i in order]
+    result=actions._approved(actions._context(row),p,r)
+    assert len(result)==1 and result[0]["seed_id"]==1
+    assert result[0]["pure_action"] is True and actions.pure_action_seed_ids(result)=={1,2}
+
+
+@pytest.mark.parametrize("blocked",["extractor_voice","reviewer_voice","negative"])
+def test_duplicate_unit_needs_its_own_two_pure_action_votes(monkeypatch,tmp_path,blocked):
+    row,p,r=joint_action_fixture(monkeypatch,tmp_path)
+    for action in p["actions"]:action["performer_ids"]=["S1","S2"]
+    if blocked=="extractor_voice":p["actions"][1]["voice_required"]=True
+    elif blocked=="reviewer_voice":r["reviews"][1]["voice_required"]=True
+    else:r["reviews"][1]["pass"]=False
+    result=actions._approved(actions._context(row),p,r)
+    assert len(result)==1 and actions.pure_action_seed_ids(result)=={1}
+
+
+@pytest.mark.parametrize("outcome",["approved","negative","incomplete","wrong_identity"])
+def test_conflicting_joint_performers_get_one_independent_review_without_old_verdicts(monkeypatch,tmp_path,outcome):
+    row,p,r=joint_action_fixture(monkeypatch,tmp_path);before=copy.deepcopy(row);calls=[]
+    def respond(system,user,**kwargs):
+        request=json.loads(user);calls.append(request)
+        if len(calls)==1:return copy.deepcopy(p)
+        if len(calls)==2:return copy.deepcopy(r)
+        assert len(calls)==3
+        assert "old-independent-verdict" not in user and "extractor-private-reason" not in user
+        assert all(item["performer_ids"]==["S1","S2"] for item in request["actions"])
+        assert all("voice_required" not in item and "reason" not in item for item in request["actions"])
+        verdict=copy.deepcopy(r)
+        if outcome=="negative":
+            for item in verdict["reviews"]:item["pass"]=False
+        elif outcome=="incomplete":verdict["reviews"].pop()
+        elif outcome=="wrong_identity":verdict["reviews"][1]["seed_id"]=1
+        return verdict
+    monkeypatch.setattr(llm,"_chat_json",respond)
+    if outcome in ["incomplete","wrong_identity"]:
+        with pytest.raises(llm.ModelOutputError):actions.ensure_source_action_projection(row)
+        assert not actions._path(actions._context(row)).exists()
+    else:
+        actions.ensure_source_action_projection(row);approved=actions.cached_source_action_projection(row)
+        assert actions.pure_action_seed_ids(approved)==({1,2} if outcome=="approved" else set())
+        assert len(approved)==(1 if outcome=="approved" else 0)
+        actions.ensure_source_action_projection(row)
+    assert len(calls)==3 and row==before
+    assert list(tmp_path.rglob("*.rejected-*.json"))
+
+
+def test_distinct_excerpts_with_different_actors_do_not_trigger_joint_review(monkeypatch,tmp_path):
+    row,p,r=fixture_data(monkeypatch,tmp_path)
+    p={"actions":[{"seed_id":1,"source_fact":1,"quote":"S1让S2离界线远一点","performer_ids":["S1"],"voice_required":True},p["actions"][0]]}
+    r={"reviews":[{"seed_id":1,"source_fact":1,"pass":False,"voice_required":True,"reason":"这是要求并非已做动作"},r["reviews"][0]]}
+    replies=iter([p,r]);calls=[]
+    def respond(*args,**kwargs):calls.append(1);return copy.deepcopy(next(replies))
+    monkeypatch.setattr(llm,"_chat_json",respond)
+    actions.ensure_source_action_projection(row)
+    assert len(actions.cached_source_action_projection(row))==1 and len(calls)==2
+
+
+
+@pytest.mark.parametrize("order",[[1,2],[2,1]])
+def test_joint_event_cannot_remove_speech_even_when_other_reference_is_pure_action(monkeypatch,tmp_path,order):
+    row,p,r=joint_action_fixture(monkeypatch,tmp_path)
+    row["payload"]["dialogue_seed"][0]["material_kind"]="speech"
+    for action in p["actions"]:action["performer_ids"]=["S1","S2"]
+    p["actions"]=[p["actions"][i-1] for i in order];r["reviews"]=[r["reviews"][i-1] for i in order]
+    result=actions._approved(actions._context(row),p,r)
+    assert len(result)==1 and result[0]["seed_id"]==1 and not result[0].get("pure_action")
+    assert actions.pure_action_seed_ids(result)=={2}

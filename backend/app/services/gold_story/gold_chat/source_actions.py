@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from app.config import get_settings
+from app.services.gold_story.collect.llm import ModelOutputError
 
 VERSION = "mixed_source_actions_v3"
 EXTRACT_SYSTEM = (
@@ -157,6 +158,60 @@ def _reviewable_actions(context: dict[str, Any], proposal: Any) -> tuple[dict[st
     return {"actions": selected}, rejected
 
 
+class _DuplicateActionPerformersError(ModelOutputError):
+    """Two positive reviews disagree on the full cast of one source excerpt."""
+
+
+def pure_action_seed_ids(projection: list[dict[str, Any]]) -> set[int]:
+    """Every removed voice unit needs its own independent pure-action verdict."""
+    result: set[int] = set()
+    for item in projection:
+        if item.get("pure_action") is True:
+            result.add(item["seed_id"])
+        result.update(item.get("pure_action_seed_ids") or [])
+    return result
+
+
+def _reconcile_joint_performers(context: dict[str, Any], proposal: dict[str, Any],
+                                review: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Propose a joint cast, then independently verify it; never infer approval."""
+    from copy import deepcopy
+    from app.services.gold_story.collect import llm
+    groups: dict[tuple[int, str], list[int]] = {}
+    for index, (action, verdict) in enumerate(zip(proposal["actions"], review["reviews"])):
+        if verdict.get("pass") is True:
+            groups.setdefault((action["source_fact"], action["quote"]), []).append(index)
+    candidate = deepcopy(proposal)
+    targets: list[int] = []
+    for indices in groups.values():
+        if len({frozenset(proposal["actions"][i]["performer_ids"]) for i in indices}) < 2:
+            continue
+        owners = {owner for i in indices for owner in proposal["actions"][i]["performer_ids"]}
+        for i in indices:
+            candidate["actions"][i]["performer_ids"] = [owner for owner in context["cast"] if owner in owners]
+            targets.append(i)
+    if not targets:
+        raise ModelOutputError("mixed source conflicting performers have no reviewable joint proposal")
+    targets.sort()
+    request = {**context, "actions": [{key: value for key, value in candidate["actions"][i].items()
+                                      if key not in {"reason", "voice_required"}} for i in targets]}
+    checked = llm._chat_json(
+        REVIEW_SYSTEM + "本次是执行者冲突的专项复核：同一source_fact同一逐字片段的多个seed引用只会渲染一次物理动作。"
+        "合并后的performer_ids只是待核实提案，不是已确认事实；必须从原文核对全部执行者，"
+        "不能仅因他们出现在同一事实或提案就认可共同执行。无明确依据则pass=false。"
+        "各seed仍须分别核对原意、时点和voice_required，不得替未通过的单元免配音。",
+        json.dumps(request, ensure_ascii=False), model=llm._fact_text_model(),
+        thinking_enabled=False, max_tokens=4096,
+    )
+    verdicts = checked.get("reviews") if isinstance(checked, dict) else None
+    if not isinstance(verdicts, list) or len(verdicts) != len(targets):
+        raise ModelOutputError("mixed source joint performer review incomplete")
+    result = deepcopy(review)
+    for i, verdict in zip(targets, verdicts):
+        result["reviews"][i] = verdict
+    return candidate, result
+
+
 def _approved(context: dict[str, Any], proposal: Any, review: Any) -> list[dict[str, Any]]:
     from app.services.gold_story.collect.llm import ModelOutputError
     actions = proposal.get("actions") if isinstance(proposal, dict) else None
@@ -186,13 +241,18 @@ def _approved(context: dict[str, Any], proposal: Any, review: Any) -> list[dict[
             # unit additional pure-action credit or remove its speech.
             existing = next(item for item in result if item["source_fact"] == fact_id and item["text"] == quote)
             if set(existing["source_actor_ids"]) != set(owners):
-                raise ModelOutputError("mixed source duplicate action has conflicting performers")
-            if no < existing["seed_id"]:
-                existing["seed_id"] = no
-                existing.pop("pure_action", None)
-                if (units[no].get("material_kind") == "action" and action.get("voice_required") is False
-                        and verdict.get("voice_required") is False):
-                    existing["pure_action"] = True
+                raise _DuplicateActionPerformersError("mixed source duplicate action has conflicting performers")
+            credited = pure_action_seed_ids([existing])
+            if (units[no].get("material_kind") == "action" and action.get("voice_required") is False
+                    and verdict.get("voice_required") is False):
+                credited.add(no)
+            existing["seed_id"] = min(existing["seed_id"], no)
+            existing.pop("pure_action", None)
+            existing.pop("pure_action_seed_ids", None)
+            if existing["seed_id"] in credited:
+                existing["pure_action"] = True
+            if credited - {existing["seed_id"]}:
+                existing["pure_action_seed_ids"] = sorted(credited)
             continue
         excerpts.add((fact_id, quote))
         if verdict["pass"]:
@@ -263,7 +323,16 @@ def ensure_source_action_projection(row: dict[str, Any] | None) -> None:
             import uuid
             source_record._atomic(path.with_name(path.stem + ".rejected-" + uuid.uuid4().hex + ".json"),
                 {"version": VERSION, "input_hash": _hash(context), "proposal": proposal, "review": review, "error": str(exc)})
-            raise
+            if not isinstance(exc, _DuplicateActionPerformersError):
+                raise
+            proposal, review = _reconcile_joint_performers(context, proposal, review)
+            try:
+                _approved(context, proposal, review)
+            except llm.ModelOutputError as final_exc:
+                source_record._atomic(path.with_name(path.stem + ".rejected-" + uuid.uuid4().hex + ".json"),
+                    {"version": VERSION, "input_hash": _hash(context), "proposal": proposal,
+                     "review": review, "error": str(final_exc)})
+                raise
         data = {"version": VERSION, "input_hash": _hash(context), "proposal": proposal, "review": review,
                 "rejected_actions": rejected}
         data["evidence_hash"] = _hash({key: data[key] for key in ("proposal", "review")})
