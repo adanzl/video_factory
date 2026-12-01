@@ -5856,11 +5856,14 @@ def _generate_perbeat_candidate(
     ]
     from app.services.daily_story.story_types.n.validate import source_rhetorical_contract
     n_expression = source_rhetorical_contract(source_plan) if structure_type == "N" else None
-    from app.services.gold_story.gold_chat.source_structure import source_visual_actions_for_plan
+    from app.services.gold_story.gold_chat.source_structure import source_visual_actions_for_plan, verified_source_role_mapping
     source_visual = source_visual_actions_for_plan(source_plan, row) if scene_contract.get("source_grounded") is True else None
+    source_mapping = verified_source_role_mapping(row) if source_plan and scene_contract.get("source_grounded") is True else None
     fill_contract = {**scene_contract, "gold_source_line_plan": source_plan,
                      "source_visual_actions": (source_visual or {}).get("items", []),
                      "gold_n_expression_contract": n_expression}
+    if source_mapping is not None:
+        fill_contract["remap_note"] = source_mapping
     lines, failures = _perbeat_fill_slots(
         slots,
         scene_contract=fill_contract,
@@ -5891,7 +5894,7 @@ def _generate_perbeat_candidate(
         "gold_n_expression_contract": n_expression,
         # 源故事原文带上：终检判「语病」时要用它区分「作者原句」与「模型硬编」。
         "source_raw": story_raw,
-        "source_role_mapping": str(scene_contract.get("remap_note") or ""),
+        "source_role_mapping": str(fill_contract.get("remap_note") or ""),
     }
     from app.services.gold_story.scene import resolve_parent_lines_budget
 

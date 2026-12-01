@@ -147,15 +147,15 @@ def ensure_source_structure_review(chat: dict[str, Any], record: dict[str, Any])
     raise AssertionError("unreachable")
 
 
-def prepare_source_structure_review(chat: dict[str, Any], row: dict[str, Any] | None) -> dict[str, Any]:
-    """Run the same bound review before lexical checks; later scoring reuses it."""
+def verified_source_role_mapping(row: dict[str, Any] | None) -> str | None:
+    """Share the current canonical actor note with generation and review, without writes."""
     payload = (row or {}).get("payload") or {}
-    if not isinstance(payload, dict) or not is_source_grounded_dialogue(chat):
-        return prepare_source_visual_actions(chat, row)
+    if not isinstance(payload, dict):
+        return None
     record = payload.get("source_fact_record")
     audit = payload.get("audit")
     if not isinstance(record, dict) or not isinstance(audit, dict) or audit.get("pass") is not True:
-        return prepare_source_visual_actions(chat, row)
+        return None
     from app.services.gold_story.collect import source_record, source_roles
     contract = payload.get("scene_contract") or {}
     ledger = contract.get("source_role_ledger") if isinstance(contract, dict) else None
@@ -166,7 +166,22 @@ def prepare_source_structure_review(chat: dict[str, Any], row: dict[str, Any] | 
             and ledger.get("source_hash") == record["record_hash"] and isinstance(cast, dict)):
         verified = source_record.compile_ledger(record)
         validated = source_roles.validate_cast(cast, verified)
-        chat = {**chat, "source_role_mapping": source_record.cast_note(verified, validated)}
+        return source_record.cast_note(verified, validated)
+    return None
+
+
+def prepare_source_structure_review(chat: dict[str, Any], row: dict[str, Any] | None) -> dict[str, Any]:
+    """Run the same bound review before lexical checks; later scoring reuses it."""
+    payload = (row or {}).get("payload") or {}
+    if not isinstance(payload, dict) or not is_source_grounded_dialogue(chat):
+        return prepare_source_visual_actions(chat, row)
+    record = payload.get("source_fact_record")
+    audit = payload.get("audit")
+    if not isinstance(record, dict) or not isinstance(audit, dict) or audit.get("pass") is not True:
+        return prepare_source_visual_actions(chat, row)
+    mapping = verified_source_role_mapping(row)
+    if mapping is not None:
+        chat = {**chat, "source_role_mapping": mapping}
     chat = prepare_source_visual_actions(chat, row)
     return ensure_source_structure_review(chat, record)
 

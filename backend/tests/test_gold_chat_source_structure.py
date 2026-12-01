@@ -507,10 +507,16 @@ def test_source_dialogue_alias_note_is_derived_only_from_verified_current_record
           "gold_source_line_plan":[{"line":1,"speaker":"灿灿","role":"content","source_seed_ids":[1]}],
           "dialogue":[{"speaker":"灿灿","line":"我刚下课，现在先吃晚饭。"}]}
     monkeypatch.setattr(structure,"ensure_source_structure_review",lambda candidate,record:candidate)
+    before=copy.deepcopy(row)
+    mapping=structure.verified_source_role_mapping(row)
+    assert mapping and "昭昭→S1" in mapping and "灿灿→S1" in mapping
+    assert row==before
     result=structure.prepare_source_structure_review(chat,row)
+    assert result["source_role_mapping"]==mapping
     assert "昭昭→S1" in result["source_role_mapping"] and "灿灿→S1" in result["source_role_mapping"]
     assert chat["source_role_mapping"]=="旧主绑定标签"
     row["payload"]["scene_contract"]["source_role_ledger"]["source_hash"]="stale"
+    assert structure.verified_source_role_mapping(row) is None
     assert structure.prepare_source_structure_review(chat,row)["source_role_mapping"]=="旧主绑定标签"
 
 
@@ -546,3 +552,30 @@ def test_f_without_current_complete_source_proof_retains_existing_formula_checks
     assert _validate_source_audit({},chat)
     _,prompt=build_review_prompts("原片",chat)
     assert "【F来源结构独立终审】" in prompt
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_perbeat_fill_receives_verified_mapping_before_any_generation(monkeypatch, verified):
+    from app.services.gold_story.gold_chat import expand, source_structure as structure
+    contract={"source_grounded":True,"remap_note":"legacy mapping","characters":["昭昭","灿灿","爸爸"]}
+    beats=[{"speaker":"昭昭","intent":"回应原片内容"}]
+    plan=[{"line":i,"beat":1,"speaker":"昭昭" if i%2 else "灿灿",
+           "intent":"回应原片内容","role":"content","source_seed_ids":[i],"source_plan":True}
+          for i in range(1,13)]
+    slots=[{"speaker":row["speaker"],"beat_id":1,"intent":row["intent"],"source_plan":True} for row in plan]
+    mapping="双孩对白来源映射：昭昭→S1，灿灿→S1。" if verified else None
+    row={"payload":{"story_raw":"同一儿童的真实问答"}}
+    before=copy.deepcopy(contract)
+    monkeypatch.setattr(expand,"_perbeat_legacy",lambda:False)
+    monkeypatch.setattr(expand,"_build_line_plan",lambda **kwargs:copy.deepcopy(plan))
+    monkeypatch.setattr(expand,"_line_plan_slots",lambda *args,**kwargs:copy.deepcopy(slots))
+    monkeypatch.setattr(structure,"verified_source_role_mapping",lambda source: mapping)
+    monkeypatch.setattr(structure,"source_visual_actions_for_plan",lambda *args:None)
+    class FillReached(Exception): pass
+    def capture(*args,**kwargs):
+        assert kwargs["scene_contract"]["remap_note"]==(mapping or "legacy mapping")
+        assert contract==before
+        raise FillReached
+    monkeypatch.setattr(expand,"_perbeat_fill_slots",capture)
+    with pytest.raises(FillReached):
+        expand._generate_perbeat_candidate(scene_contract=contract,beat_chain=beats,row=row)
