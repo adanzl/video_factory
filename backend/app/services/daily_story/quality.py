@@ -244,6 +244,8 @@ def story_review_content_hash(
             payload["g_source_structure"] = _stable_review_value(story["gold_g_source_structure"])
     if story.get("source_adaptation"):
         payload["source_adaptation"] = _stable_review_value(story["source_adaptation"])
+    if story.get("gold_source_structure_review"):
+        payload["source_structure_review"] = _stable_review_value(story["gold_source_structure_review"])
     raw = json.dumps(
         payload,
         ensure_ascii=False,
@@ -754,8 +756,8 @@ _RE_META_SPEECH = re.compile(
 )
 # 成人书面/网络职场词（孩子不该这么说）：
 _RE_ADULT_SPEECH = re.compile(
-    r"搞定|总之|关键|情况|事情|绝对|毕竟|显然|坦白说|说实话|搞不好|"
-    r"性价比|靠谱|优化|及时止损|舍己为人|煞费苦心|感人肺腑|以身作则|"
+    r"坦白说|"
+    r"性价比|优化|及时止损|舍己为人|煞费苦心|感人肺腑|以身作则|"
     r"归根结底|分析一下|关键问题是|失误在于|主要原因|根本原因"
 )
 
@@ -1320,6 +1322,11 @@ def score_daily_story(
     elif any(m in last for m in _STRONG_END_MARKERS):
         pros.append("末句有破功落点")
 
+    from app.services.gold_story.gold_chat.source_structure import source_structure_evidence
+    actual_source_structure = source_structure_evidence(story)
+    if actual_source_structure and actual_source_structure["closing_complete"] and punch_bonus <= 0:
+        punch_bonus = 1
+        punch_details = ["实际对白已落实原片收束（逐字引用语义核对）"]
     layer_patterns = profile.layer_patterns()
     if profile.code == "K":
         from app.services.daily_story.story_types.k.layers import k_escalation_layers
@@ -1342,6 +1349,8 @@ def score_daily_story(
         from app.services.daily_story.story_types.g.validate import source_g_structure_valid
 
         declared_hits = ("数落拒绝", "态度转折", "暖收") if source_g_structure_valid(story) else ()
+    if actual_source_structure and actual_source_structure["progression_complete"]:
+        declared_hits = ("原片目标", "实际冲突", "具体发展", "已引用正文推进")
     esc_bonus, esc_details = _score_escalation(
         lines, layer_patterns=layer_patterns, declared_hits=declared_hits,
     )

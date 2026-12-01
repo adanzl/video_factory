@@ -1617,6 +1617,10 @@ def _attach_gold_chat_structure_score(
         _audit_source_g_structure(out)
     # 按正文一体计分：勿把前 2 句 sync 成 discovery_opening 再扣开场分
     out.pop("discovery_opening", None)
+    source_record = payload.get("source_fact_record")
+    if isinstance(source_record, dict) and (payload.get("audit") or {}).get("pass") is True:
+        from app.services.gold_story.gold_chat.source_structure import ensure_source_structure_review
+        out = ensure_source_structure_review(out, source_record)
     attach_daily_story_quality(out, theme=theme, finalize=True, skip_relevancy=True)
     sync_discovery_opening_from_dialogue(out)
     return out
