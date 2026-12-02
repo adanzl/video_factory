@@ -586,11 +586,16 @@ def _fix_chat_with_llm(
         plan_rows = story.get("gold_source_line_plan") or []
         if len(plan_rows) != len(original):
             raise ValueError("来源计划与正文行数不一致，须重建来源计划后再修稿")
-        minimums = [int(n) for n in re.findall(r"正文总字数须≥(\d+)", errors)]
+        from app.services.gold_story.gold_chat.source_structure import is_source_grounded_dialogue
+        natural_source = is_source_grounded_dialogue(story)
+        line_min = 1 if natural_source else 8
+        minimums = [] if natural_source else [int(n) for n in re.findall(r"正文总字数须≥(\d+)", errors)]
         maximums = [int(n) for n in re.findall(r"正文总字数须≤(\d+)", errors)]
         from app.services.gold_story.gold_chat.validate import gold_chat_effective_min_chars
         from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN
-        if len(original) >= CHAT_LINE_COUNT_MIN:
+        if natural_source:
+            maximums.append(DAILY_STORY_BODY_CHARS_MAX)
+        elif len(original) >= CHAT_LINE_COUNT_MIN:
             # A semantic repair must preserve the same publication length
             # limits even when the latest error mentions only semantics.
             minimums.append(gold_chat_effective_min_chars(original))
@@ -614,7 +619,7 @@ def _fix_chat_with_llm(
                               "compression_target": 22}
                              for i, row in enumerate(current, 1) if len(str(row.get("line") or "")) > 24]
             from app.services.gold_story.gold_chat.prompts import _source_growth_targets, _source_compression_targets
-            growth = _source_growth_targets(
+            growth = {} if natural_source else _source_growth_targets(
                 [{**slot, "is_filler": slot.get("role") == "reaction"} for slot in plan_rows],
                 {i: str(row.get("line") or "") for i, row in enumerate(current, 1)},
                 [(0, "全文", errors + feedback)],
@@ -643,7 +648,7 @@ def _fix_chat_with_llm(
             draft = _chat_json(
                 "你是来源对话稿的定点修稿编辑。只改错误涉及的台词；不增删、移动行或更换说话人，"
                 "不改变来源事实、问答方向和收束。不补新经历或动作；保留未涉及的台词。"
-                "每句8–24字，须是完整的当场对白，不含括号旁白。超长句按compression_target压缩留余量，"
+                f"每句{line_min}–24字，按完整原话的自然长度表达，不为凑字增加解释或语气词。须是当场对白，不含括号旁白。超长句按compression_target压缩留余量，"
                 "不能返回原句冒充已修好。shape_targets中的suggested_chars是该行补清原对象、称呼和指代后的字数目标，"
                 "正文不足是全稿问题，所有带suggested_chars的行都属于本次可修改范围，不限于语义报错的行。"
                 "逐行完成目标并补足character_budget的总差额；不要把其他已合格句缩短，避免补长一处却缩短另一处。"
@@ -675,18 +680,18 @@ def _fix_chat_with_llm(
                         or not isinstance(line, str) or not line.strip()):
                     raise repair_error("来源分句修稿行号无效、重复或台词为空")
                 seen.add(no)
-                if not 8 <= len(line.strip()) <= 24:
-                    invalid.append(f"第{no}句仍为{len(line.strip())}字，须8至24字")
+                if not line_min <= len(line.strip()) <= 24:
+                    invalid.append(f"第{no}句仍为{len(line.strip())}字，须{line_min}至24字")
                 result["dialogue"][no - 1]["line"] = line.strip()
                 for slot in result["gold_source_line_plan"]:
                     if slot.get("line") == no and slot.get("role") == "reaction":
                         slot["intent"] = line.strip()
             if result["dialogue"] == current:
                 invalid.append("未改变任何正文，须真正改正已指出的问题")
-            if len(result["dialogue"]) >= CHAT_LINE_COUNT_MIN:
+            if natural_source or len(result["dialogue"]) >= CHAT_LINE_COUNT_MIN:
                 for no, item in enumerate(result["dialogue"], 1):
-                    if no not in seen and not 8 <= len(str(item.get("line") or "").strip()) <= 24:
-                        invalid.append(f"第{no}句仍为{len(str(item.get('line') or '').strip())}字，须8至24字")
+                    if no not in seen and not line_min <= len(str(item.get("line") or "").strip()) <= 24:
+                        invalid.append(f"第{no}句仍为{len(str(item.get('line') or '').strip())}字，须{line_min}至24字")
             total = sum(len(str(row.get("line") or "").strip()) for row in result["dialogue"])
             if minimums and total < max(minimums):
                 invalid.append(f"正文总字数须≥{max(minimums)}，当前{total}，仍差{max(minimums) - total}字")
@@ -2292,7 +2297,7 @@ def _source_material_skeleton(
     if not plan:
         raise GoldChatContractError("perbeat: 来源只有画面动作，没有可配音素材；不得凭空补台词")
     # 不增加任何事实单元；仅在不同说话人之间有第三位在场孩子时补一个接话位。
-    while len(plan) < CHAT_LINE_COUNT_MIN:
+    while len(plan) < CHAT_LINE_COUNT_MIN and scene_contract.get("source_grounded") is not True:
         # 接话分散到不同来源拍，不能每次逆序插在结尾，把收束挤成反复追问。
         load = {bid: sum(row["role"] == "reaction" and row["beat"] == bid for row in plan)
                 for bid in range(1, len(beats) + 1)}
@@ -2426,8 +2431,9 @@ def _validate_source_line_plan(
         ):
             errors.append(f"第{bid}拍缺少拍主的内容句")
     cap = chat_line_cap(str(scene_contract.get("story_type") or ""))
-    if not CHAT_LINE_COUNT_MIN <= len(plan) <= cap:
-        errors.append(f"句数须{CHAT_LINE_COUNT_MIN}–{cap}，当前{len(plan)}")
+    line_min = 1 if scene_contract.get("source_grounded") is True else CHAT_LINE_COUNT_MIN
+    if not line_min <= len(plan) <= cap:
+        errors.append(f"句数须{line_min}–{cap}，当前{len(plan)}")
     errors.extend(_validate_line_plan(plan, scene_contract=scene_contract,
                                       beat_chain=beats, target_lines=len(plan),
                                       validate_intents=validate_intents, visual_units=visual_units,
@@ -4547,7 +4553,7 @@ def _perbeat_check(
     if slot.get("source_plan"):
         # 来源/角色/顺序由计划锁定。完整句、问答、事实归属、重复与新事实
         # 必须由逐行 source_audit 全文终验，不能用词交集冒充语义判定。
-        minimum = 8
+        minimum = 1
         from app.services.gold_story.scene import looks_like_narration_line
         source_intent = str(slot.get("intent") or "").strip()
         foreign_only = bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9'’ ,.!?？-]*", source_intent))
@@ -4555,7 +4561,7 @@ def _perbeat_check(
             {"speaker": slot.get("speaker"), "intent": source_intent})
         checks = [
             ("须保留来源完整外语句，不能只给中文翻译或拆词", foreign_ok),
-            (f"须 {minimum}–24 字并以句末标点收尾", minimum <= len(line) <= 24 and bool(re.search(r"[。！？…!?]$", line))),
+            (f"须 {minimum}–24 字并以句末标点收尾", minimum <= len(line) <= 24 and bool(re.search(r"[。！？…!?—]$", line))),
             ("须直接说出口的对白，不能自述动作或把舞台旁白当台词", not looks_like_narration_line(line)),
             ("必须落地契约必现语义点", not _perbeat_missing_required_points(line, slot.get("_own_entry"))),
             ("必须出现契约指定词", _perbeat_words_ok(line, _perbeat_required_word_groups(slot))),
@@ -5647,7 +5653,7 @@ def _perbeat_fill_slots(
             if type_errors:
                 failures.append((0, "全文", "；".join(type_errors) + "；在合适位置自然补全，保留原素材，不固定某一行携词"))
             total_chars = dialogue_total_chars(candidate)
-            min_chars = gold_chat_effective_min_chars(candidate["dialogue"])
+            min_chars = gold_chat_effective_min_chars(candidate["dialogue"], story=candidate)
             if len(slots) >= CHAT_LINE_COUNT_MIN and total_chars < min_chars:
                 # 单句与全文篇幅同时反馈，不能等单句全修完才发现全文过短，
                 # 否则最后一轮只差少数字仍会丢掉整稿重掷。
@@ -5916,7 +5922,7 @@ def _perbeat_validate_fill(
         CHAT_LINE_COUNT_MIN as _CHAT_MIN_FOR_LENGTH,
     )
 
-    if not failures and len(lines) >= _CHAT_MIN_FOR_LENGTH:
+    if not failures and len(lines) >= _CHAT_MIN_FOR_LENGTH and not all(s.get("source_plan") for s in slots):
         from app.services.gold_story.gold_chat.validate import (
             gold_chat_effective_min_chars,
         )
@@ -6122,7 +6128,7 @@ def _generate_perbeat_candidate(
     from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN
     from app.services.gold_story.gold_chat.repair import GoldChatContractError, GoldChatFillError
 
-    if has_beats and len(slots) < CHAT_LINE_COUNT_MIN:
+    if has_beats and len(slots) < CHAT_LINE_COUNT_MIN and scene_contract.get("source_grounded") is not True:
         raise GoldChatContractError(
             f"perbeat: 契约只能排出 {len(slots)} 句，至少需要 {CHAT_LINE_COUNT_MIN} 句"
         )

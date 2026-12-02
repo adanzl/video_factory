@@ -1198,7 +1198,7 @@ def test_optional_reaction_pruning_preserves_all_hard_boundaries(monkeypatch):
     from copy import deepcopy
     from app.services.gold_story.gold_chat import finalize,source_structure
     chat,issue=_reaction_pruning_fixture()
-    for mutation in ["content","source_ref","stale_quote","unreviewed","too_few","too_short","only_second_child","not_source","break_alternation"]:
+    for mutation in ["content","source_ref","stale_quote","unreviewed","only_second_child","not_source","break_alternation"]:
         candidate=deepcopy(chat);problem=deepcopy(issue)
         if mutation=="content":candidate["gold_source_line_plan"][10]["role"]="content"
         if mutation=="source_ref":candidate["gold_source_line_plan"][10]["source_seed_ids"]=[3]
@@ -1307,3 +1307,19 @@ def test_source_error_answers_do_not_require_fabricated_objective_premises():
     assert '不能因此新增原片没有的物品' in user
     assert '未执行计划不能变成已执行' in user
     assert '纯舞台步骤口播仍须修改' in user
+
+
+@pytest.mark.parametrize('shorten', ['lines', 'chars'])
+def test_natural_source_reaction_pruning_is_not_blocked_by_old_length_minimum(shorten):
+    from app.services.gold_story.gold_chat.finalize import _drop_rejected_source_reaction
+    chat, issue = _reaction_pruning_fixture()
+    if shorten == 'lines':
+        chat['dialogue'].pop();chat['gold_source_line_plan'].pop()
+    else:
+        for row in chat['dialogue']:row['line'] = '原有对白。'
+        issue['evidence'][0]['quote'] = chat['dialogue'][10]['line']
+    expected = [slot['source_seed_ids'] for slot in chat['gold_source_line_plan'] if slot['role'] == 'content']
+    result = _drop_rejected_source_reaction(chat, [issue])
+    assert result is not None
+    assert [slot['source_seed_ids'] for slot in result['gold_source_line_plan']] == expected
+    assert {row['speaker'] for row in result['dialogue']} == {row['speaker'] for row in chat['dialogue']}

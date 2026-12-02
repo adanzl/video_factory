@@ -3335,12 +3335,15 @@ def gold_chat_low_info_indexes(dialogue: Any) -> list[int]:
     ]
 
 
-def gold_chat_effective_min_chars(dialogue: Any) -> int:
+def gold_chat_effective_min_chars(dialogue: Any, *, story: dict[str, Any] | None = None) -> int:
     """联合判据下的正文总字数下限：句数达标时放宽一行，余量给自然波动。
 
     与 ``validate_chat_hard`` 同一口径，供本地补字链路复用，避免「为凑 240
     字回灌句尾粒子」反而被终检判成语病。
     """
+    from app.services.gold_story.gold_chat.source_structure import is_source_grounded_dialogue
+    if story is not None and is_source_grounded_dialogue(story):
+        return 0
     from app.services.daily_story.prompts import DAILY_STORY_BODY_CHARS_MIN
     from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN, CHAT_MAX_LINE_CHARS
 
@@ -3516,8 +3519,12 @@ def validate_chat_hard(
     # 联合判据（专家方案）：句数与字数达标其一即可，避免为凑字数灌空应答/垫字。
     # 句数已达标时字数下限放宽一行（CHAT_MAX_LINE_CHARS），让 234/240 这类边际稿
     # 由本地补字/重掷的自然波动过门，而不是空掷一次重生成。
-    char_floor = gold_chat_effective_min_chars(rows)
-    if informative < CHAT_LINE_COUNT_MIN and total < DAILY_STORY_BODY_CHARS_MIN:
+    from app.services.gold_story.gold_chat.source_structure import is_source_grounded_dialogue
+    natural_source = is_source_grounded_dialogue(story)
+    char_floor = gold_chat_effective_min_chars(rows, story=story)
+    if natural_source and not rows:
+        errors.append("来源对白不能为空")
+    if not natural_source and informative < CHAT_LINE_COUNT_MIN and total < DAILY_STORY_BODY_CHARS_MIN:
         errors.append(f"对白句数须≥{CHAT_LINE_COUNT_MIN}，当前{informative}")
     if total < char_floor:
         errors.append(f"正文总字数须≥{char_floor}，当前{total}")

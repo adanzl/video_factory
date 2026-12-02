@@ -1560,7 +1560,7 @@ def _drop_rejected_source_reaction(
         return None
     rows = chat.get("dialogue") or []
     plan = chat["gold_source_line_plan"]
-    if len(rows) != len(plan) or len(rows) <= CHAT_LINE_COUNT_MIN:
+    if len(rows) != len(plan) or len(rows) <= 1:
         return None
     visual = source_visual_action_evidence(chat)
     if chat.get("gold_source_visual_actions") and visual is None:
@@ -1590,7 +1590,7 @@ def _drop_rejected_source_reaction(
     before_kids = {item.get("speaker") for item in rows} & {"昭昭", "灿灿"}
     for no in sorted(rejected, reverse=True):
         kept = [item for index, item in enumerate(rows, 1) if index != no]
-        if not gold_chat_effective_min_chars(kept) <= dialogue_total_chars({"dialogue": kept}) <= DAILY_STORY_BODY_CHARS_MAX:
+        if not gold_chat_effective_min_chars(kept, story=chat) <= dialogue_total_chars({"dialogue": kept}) <= DAILY_STORY_BODY_CHARS_MAX:
             continue
         if ({item.get("speaker") for item in kept} & {"昭昭", "灿灿"}) != before_kids:
             continue

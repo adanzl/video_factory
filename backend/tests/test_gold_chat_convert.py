@@ -945,7 +945,7 @@ def test_source_fill_uses_bounded_revision_rounds_for_same_overlong_slot(monkeyp
         if len(calls) == 1:
             return {"lines": [{"i": i, "line": line} for i, line in original.items()]}
         assert '"current_chars": 29' in user
-        assert '"min_chars": 8' in user
+        assert '"min_chars": 1' in user
         assert "压缩冗余措辞" in user
         repaired = valid if repair_succeeds and len(calls) == 3 else overlong
         return {"lines": [{"i": 15, "line": repaired}, {"i": 1, "line": "不应采纳的越权修改。"}]}
@@ -6173,7 +6173,7 @@ def test_publication_blocks_downstream_review_failures(
 def test_source_reaction_short_speech_is_valid_without_padding():
     slot = {"speaker": "昭昭", "intent": "姐姐，你先回答妈妈呀。", "source_plan": True, "is_filler": True}
     assert gex._perbeat_check(slot, "姐姐，你先回答妈妈呀。", []) == []
-    assert gex._perbeat_check(slot, "好。", [])
+    assert gex._perbeat_check(slot, "好。", []) == []
     assert gex._perbeat_check(slot, "姐姐，你先回答妈妈呀", [])
 
 
@@ -7861,3 +7861,108 @@ def test_single_source_mainline_is_rechecked_on_actual_final_plan(mutation):
         plan[4]['source_seed_ids'] = []
     assert any('同一说话人' in error for error in gex._validate_line_plan(plan,
         scene_contract=sc, beat_chain=sc['beat_chain'], target_lines=len(plan), validate_intents=False))
+
+
+@pytest.mark.parametrize('verdict', ['positive', 'negative', 'missing', 'wrong_quote'])
+def test_distinct_distribution_names_do_not_bypass_pair_audit(monkeypatch, verdict):
+    from copy import deepcopy
+    from types import SimpleNamespace
+    from app.services.daily_story import review
+    from app.services.llm import llm_mgr
+    lines = ['给爸爸一块肉饼，这份给他。', '给小雨一块肉饼，这份给她。']
+    story = {'source_raw': '先给爸爸一块，再给小雨一块，两次不同分配。',
+             'dialogue': [{'speaker': '昭昭', 'line': line} for line in lines],
+             'gold_source_line_plan': [{'line': i, 'speaker': '昭昭', 'role': 'content',
+                  'intent': line, 'source_seed_ids': [i]} for i, line in enumerate(lines, 1)]}
+    raw = {'issues': [], 'humor': {'funny_score': 12, 'best_moment': lines[-1], 'humor_type': 'natural'},
+           'source_audit': [{'line': i, 'pass': True, 'quote': line, 'reason': '原有分配对象一致'}
+                            for i, line in enumerate(lines, 1)],
+           'source_repeat_audit': [{'lines': [1, 2], 'pass': verdict != 'negative', 'quotes': lines[:],
+                'reason': '不同对象实际收到新一份，累积到结局' if verdict != 'negative' else '只有换称呼，画面仍是同一轮同一份'}]}
+    if verdict == 'missing': raw.pop('source_repeat_audit')
+    if verdict == 'wrong_quote': raw['source_repeat_audit'][0]['quotes'][1] = '原文没有这句话'
+    calls = []
+    def respond(system, user, **kwargs):
+        calls.append(user)
+        assert '原片逐轮实际分配动作' in user
+        return deepcopy(raw), None
+    monkeypatch.setattr(llm_mgr, '_get_client', lambda: SimpleNamespace(_chat_json=respond))
+    monkeypatch.setattr(review, '_source_repeat_pairs', lambda _: [[1, 2]])
+    result = review.run_export_semantic_review('逐项分配', story)
+    assert calls
+    if verdict in {'missing', 'wrong_quote'}:
+        assert not result.completed
+    else:
+        assert result.completed
+        assert bool(result.issues) is (verdict == 'negative')
+        if verdict == 'negative': assert result.issues[0]['source_audit_failed'] is True
+
+
+def _natural_source_short_story():
+    lines = [('灿灿', '妈妈，外卖是谁的？'), ('妈妈', '邻居阿姨暂放的。'),
+             ('昭昭', '那鱼有营养，你怎么不吃？'), ('妈妈', '你们先吃，我再吃。')]
+    return {'story_type': 'J', 'gold_source_grounded': True,
+        'source_raw': '孩子问外卖归属，母亲说邻居暂放；孩子问鱼有营养母亲为何不吃，母亲让他们先吃。',
+        'dialogue': [{'speaker': who, 'line': line} for who, line in lines],
+        'gold_source_line_plan': [{'line': i, 'role': 'content', 'speaker': who, 'source_seed_ids': [i]}
+                                 for i, (who, _) in enumerate(lines, 1)],
+        '_gold_chat_mom_lines_max': 2, '_gold_chat_dad_lines_max': 0, '_gold_chat_parent_lines_max': 2}
+
+
+def test_short_source_natural_length_preserves_creative_floors_and_actual_hard_errors():
+    from copy import deepcopy
+    from app.services.gold_story.gold_chat.validate import validate_chat_hard, gold_chat_effective_min_chars
+    story = _natural_source_short_story()
+    assert gold_chat_effective_min_chars(story['dialogue'], story=story) == 0
+    assert not validate_chat_hard(story)
+    creative = deepcopy(story);creative.pop('gold_source_grounded')
+    assert any('正文总字数须≥' in reason for reason in validate_chat_hard(creative))
+    assert any('对白句数须≥' in reason for reason in validate_chat_hard(creative))
+    overlong = deepcopy(story);overlong['dialogue'][0]['line'] = '外' * 25
+    assert any('单句过长' in reason for reason in validate_chat_hard(overlong))
+    empty = deepcopy(story);empty['dialogue'][0]['line'] = ''
+    assert any('line 为空' in reason for reason in validate_chat_hard(empty))
+
+
+def test_source_skeleton_retains_four_existing_units_without_minimum_padding():
+    from copy import deepcopy
+    story = _natural_source_short_story()
+    seed = [{'speaker': u['speaker'], 'intent': u['line'], 'material_kind': 'speech',
+             'source_refs': [i], 'addressee': '妈妈' if u['speaker'] != '妈妈' else '昭昭'}
+            for i, u in enumerate(story['dialogue'], 1)]
+    sc = {'story_type': 'J', 'source_grounded': True, 'characters': ['灿灿','昭昭','妈妈'],
+          'mom_lines_max': 2, 'parent_lines_max': 2,
+          'beat_chain': [{'beat': i, 'min_turns': 1, **u} for i, u in enumerate(seed, 1)]}
+    before = deepcopy((sc, seed))
+    plan, visual = gex._source_material_skeleton(sc, sc['beat_chain'], seed)
+    assert len(plan) == 4 and not visual
+    assert [u['role'] for u in plan] == ['content'] * 4
+    assert [u['source_seed_ids'] for u in plan] == [[1], [2], [3], [4]]
+    assert (sc, seed) == before
+
+
+def test_source_short_answer_is_not_padded_but_still_rejects_empty_or_overlong():
+    slot = {'source_plan': True, 'speaker': '昭昭', 'intent': '明确拒绝出售'}
+    assert not gex._perbeat_check(slot, '不卖。', [])
+    assert gex._perbeat_check(slot, '', [])
+    assert gex._perbeat_check(slot, '不' * 25 + '。', [])
+
+
+def test_source_j_polish_never_inserts_empty_bridges_or_changes_locked_units(monkeypatch):
+    from copy import deepcopy
+    from app.services.gold_story.gold_chat import convert, patch
+    chat = _natural_source_short_story();chat['story_type'] = 'J'
+    chat['dialogue'][2]['speaker'] = '灿灿';chat['gold_source_line_plan'][2]['speaker'] = '灿灿'
+    before = deepcopy(chat)
+    monkeypatch.setattr(patch, 'patch_m5_break_sibling_consecutive', lambda *_a, **_k: pytest.fail('must not insert source bridge'))
+    assert convert._gold_chat_j_pre_score_polish(chat, dialogue_seed=None) == before
+    result, changed = convert._gold_chat_j_final_polish(chat, dialogue_seed=None, structure_type='J')
+    assert not changed and result == before and chat == before
+
+
+def test_short_source_verified_progression_uses_existing_layer_scores_not_line_count():
+    from app.services.daily_story.quality import _score_escalation
+    lines = ['妈妈，你为什么生气？', '我没有生气。', '那你的眼睛怎么这样？']
+    assert _score_escalation(lines, layer_patterns=())[0] < 0
+    assert _score_escalation(lines, layer_patterns=(), declared_hits=())[0] < 0
+    assert _score_escalation(lines, layer_patterns=(), declared_hits=('原片目标','实际冲突','具体发展','已引用正文推进'))[0] == 14

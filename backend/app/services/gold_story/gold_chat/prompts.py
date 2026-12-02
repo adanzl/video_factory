@@ -1912,7 +1912,6 @@ def format_perbeat_batch_user(
     target_chars = min(DAILY_STORY_BODY_CHARS_MIN, len(slots) * CHAT_MAX_LINE_CHARS)
     min_chars = min(target_chars, DAILY_STORY_BODY_CHARS_MIN - CHAT_MAX_LINE_CHARS + 12)
     source_mode = bool(slots) and all(s.get("source_plan") for s in slots)
-    line_target = (DAILY_STORY_BODY_CHARS_MIN - CHAT_MAX_LINE_CHARS + len(slots) - 1) // max(1, len(slots))
     rows: list[str] = []
     for idx, slot in enumerate(slots, 1):
         groups = [
@@ -1944,9 +1943,9 @@ def format_perbeat_batch_user(
         if slot.get("planned_speech_act") in {"echo", "retort"}:
             row += "｜原素材明确为回声/反问，保留该言语行为"
         if source_mode and slot.get("is_filler"):
-            row += "｜reaction直接台词：保留意思及一二人称，仅校正口语、指代和8–24字长度，不改写成第三人称解说"
+            row += "｜reaction直接台词：保留意思及一二人称，仅校正口语与指代，不为篇幅补话，不改写成第三人称解说"
         elif source_mode:
-            row += f"｜本句目标{line_target}–{CHAT_MAX_LINE_CHARS}字（含标点，补清角色/对象/回忆指代，不添加新事实）"
+            row += f"｜按原话自然长度表达，1–{CHAT_MAX_LINE_CHARS}字；可保留简短问答，不为篇幅补话"
             if re.search(r"[A-Za-z]", str(slot.get("intent") or "")):
                 row += "｜本句来源中的完整英文表达必须保留，不能只输出中文译文；不要加中文引导语或在同句重复翻译，避免撑超24字；英文自身不得拆词或截断"
             row += "｜保留原句问的对象和言语功能：要求重复不能改成询问原因或具体宾语；不要替听者先说出后面的答案。补长度不得新增时间、数额、承诺或已完成动作"
@@ -1964,6 +1963,9 @@ def format_perbeat_batch_user(
             )
         rows.append(row)
     fb = f"\n【上一轮被打回的原因（今回必须避开）】\n{feedback}\n" if feedback else ""
+    line_floor = 1 if source_mode else 8
+    length_rule = (f"原片改编按自然长度写，不设全文最少字数；最多{DAILY_STORY_BODY_CHARS_MAX}字，不补新台词、重复或空话凑篇幅。"
+                   if source_mode else f"全篇总字数目标{target_chars}字（含标点，至少{min_chars}字，最多{DAILY_STORY_BODY_CHARS_MAX}字）：按各槽目标写足表达，不能因为照抄短素材而篇幅不足。")
     return (
         f"【全局卡】\n"
         f"场景：{scene_contract.get('location') or '家里'}；在场角色：{cast}\n"
@@ -1973,9 +1975,9 @@ def format_perbeat_batch_user(
         "已列出的动作由画面表达，台词只写该时点自然交际、当场反应或请求，不得朗读操作步骤；原有发言、否定与结果仍须保留。\n"
         f"事实归属（不能反转参与者或把指认方当行为人）：{json.dumps(scene_contract.get('facts') or [], ensure_ascii=False)}\n"
         f"关键包袱（全篇只说一次，只能由指定角色说）：{punchline or '（无）'}\n"
-        f"篇幅：共 {len(slots)} 句，每句 8–24 字，全篇按序号顺序发生\n"
+        f"篇幅：共 {len(slots)} 句，每句 {line_floor}–24 字，全篇按序号顺序发生\n"
         f"类型：{scene_contract.get('story_type') or ''}；表达契约：{json.dumps(scene_contract.get('gold_n_expression_contract'), ensure_ascii=False)}\n"
-        f"全篇总字数目标{target_chars}字（含标点，至少{min_chars}字，最多{DAILY_STORY_BODY_CHARS_MAX}字）：按各槽目标写足表达，不能因为照抄短素材而篇幅不足。\n\n"
+        f"{length_rule}\n\n"
         f"【分配表】（照此填词，序号/说话人/顺序都不许改）\n"
         + "\n".join(rows)
         + f"\n{fb}\n"
@@ -2109,7 +2111,7 @@ content行完整表达本行引用的全部素材；若同一人同一事件的�
 先核对上句“你”指谁：问另一个人的话不能认作“让我/叫我”，也不能替对方承认、否认或自述动作；原文角色对应按角色映射理解。
 回忆/引用过去的对话要让人称明确；人物是在聊天，不是在念舞台动作。来源动作可以通过原有结果、在场人的当场反应自然表达，不要求逐词朗读姿态和操作步骤；仍须交代关键事实，不能把未发生变成已发生、把否定变肯定或交换行动者。每句完整，前后问答自然，不能为了凑字添前情。
 回忆里的第一/二人称反问须明确引用对象，例如“我问他……”，不能把原对话的受话人换成当前聊天的人。
-每句含标点8–24字，reaction不单独扩写凑字。不能把“你/我”的当面接话改写为“妈妈说/姐姐问”的第三人称解说。全文仍须达标，content可补清省略的说话对象与回忆指代，不能用重复或新前情凑字。
+每句含标点1–24字，按原话自然长度表达，保留完整事件和真实收束；不设最少句数或全文字数，不填充reaction或补新问答凑数。不能把“你/我”的当面接话改写为“妈妈说/姐姐问”的第三人称解说。content仅在理解需要时补清省略对象与指代，不加重复、前情或空话。
 仅无来源约束的自由创作N类须自然具备设问、追问、孩子自洽、末段大人服了或接不住。已有真实来源时以原文实际问答、笑点与收束为准，不为类型标签新增因果或语塞结尾。若表达契约为rhetorical，自洽通过来源反问成立，追问保留原有问答形态，不硬塞为什么/因为/所以；没有此契约时使用显式追问与因果表达。
 这些类型功能须服务素材，不可为了塞词改变问题或发明理由；不要强迫某个固定位置携词。
 只输出 {"lines":[{"i":1,"line":"台词"}]}，不输出角色名或解释。
@@ -2182,7 +2184,7 @@ def format_source_revision_user(
         {"i": i, "speaker": slot["speaker"], "source_meaning": slot.get("intent"),
          "current_line": filled.get(i, ""), "current_chars": len(filled.get(i, "")),
          "suggested_chars": growth_targets.get(i),
-         "min_chars": 8 if slot.get("source_plan") else 14 if slot.get("is_filler") else 8, "max_chars": CHAT_MAX_LINE_CHARS,
+         "min_chars": 1 if slot.get("source_plan") else 14 if slot.get("is_filler") else 8, "max_chars": CHAT_MAX_LINE_CHARS,
          "over_limit_chars": max(0, len(filled.get(i, "")) - CHAT_MAX_LINE_CHARS),
          "compression_target": min(CHAT_MAX_LINE_CHARS - 2, compression_targets.get(i, CHAT_MAX_LINE_CHARS - 2))
                                if len(filled.get(i, "")) > CHAT_MAX_LINE_CHARS else compression_targets.get(i),

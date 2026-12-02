@@ -628,7 +628,7 @@ def _score_escalation(
     declared_hits: tuple[str, ...] | None = None,
 ) -> tuple[int, list[str]]:
     n = len(lines)
-    if n < 6:
+    if n < 6 and declared_hits is None:
         return -12, ["冲突无明显推进"]
 
     quarter = max(1, n // 4)

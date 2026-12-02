@@ -901,6 +901,8 @@ def _gold_chat_j_pre_score_polish(
     mechanism: str = "",
 ) -> dict[str, Any]:
     """结构分门控前：J 删认输后拉锯、打散连说、归位 seed。"""
+    if chat.get("gold_source_line_plan"):
+        return chat
     from app.services.gold_story.gold_chat.patch import (
         patch_m5_break_sibling_consecutive,
     )
@@ -993,6 +995,8 @@ def _gold_chat_j_final_polish(
     structure_type: str,
 ) -> tuple[dict[str, Any], bool]:
     """export 前 J 终稿：归位 → 每句最多 1 扩写 → 删重复求拒 → 桥句收口 → near-miss 补字。"""
+    if chat.get("gold_source_line_plan"):
+        return chat, False
     st = str(structure_type or chat.get("story_type") or "").strip().upper()
     out = _realign_j_role_speakers(
         chat,
