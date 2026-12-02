@@ -2399,6 +2399,8 @@ def build_dialogue_seed(
     if role_ledger and role_ledger.get("source_actor_registry") is True:
         from .source_record import without_legacy_attribution
         data = without_legacy_attribution(data)
+        # The caller receives the canonical rows, not the pre-cleanup model rows.
+        seed = _seed_rows(data)
         from .source_record import cast_note
         data["speaker_map_note"] = cast_note(role_ledger, contract.get("source_role_cast") or {})
         data["source_cast_note_normalized"] = True

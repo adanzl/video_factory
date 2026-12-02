@@ -366,3 +366,21 @@ def test_source_actor_budget_matches_final_plan_without_claiming_audio_approval(
         with pytest.raises(llm.ContractBudgetReplanRequired):
             llm.build_dialogue_seed(story_raw='没有规范来源身份的普通计划。', h3={}, scene_contract=contract)
         assert len(calls) == 2
+
+
+def test_execution_plan_hash_binds_returned_seed_after_legacy_fields_are_removed(monkeypatch):
+    from app.services.gold_story.collect import source_record
+    source = ledger()
+    source["source_actor_registry"] = True
+    rows = seed()
+    rows[0]["speech_act"] = "legacy_question"
+    rows[1]["claim_role"] = "legacy_claim"
+    contract = {"source_grounded": True, "source_role_ledger": source,
+                "source_role_cast": {"S1": "昭昭", "S2": "灿灿"},
+                "characters": ["昭昭", "灿灿"], "mom_lines_max": 0,
+                "beat_chain": [{"speaker": row["speaker"], "intent": row["intent"], "min_turns": 1} for row in rows]}
+    monkeypatch.setattr(llm, "_chat_json", lambda *args, **kwargs: {"dialogue_seed": rows, "dialogue_confidence": .9})
+    result = llm.build_dialogue_seed(story_raw="原始借书与查资料问答", h3={}, scene_contract=contract)
+    assert all("speech_act" not in row and "claim_role" not in row for row in result["dialogue_seed"])
+    source_record.validate_execution_plan(contract, result["dialogue_seed"])
+    assert contract["source_execution_seed_hash"] == source_record._hash(result["dialogue_seed"])
