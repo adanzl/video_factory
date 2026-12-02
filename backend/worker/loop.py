@@ -453,6 +453,8 @@ def run_segment_images(job_id: int, *, to_end: bool=False, segment_indices: list
     _run_one_stage(job_id, segment_cls, segment_indices=segment_indices, segment_scope='images', advance=False)
     if not to_end:
         return _reload_job(job_id)
+    # The image-only stage is complete, but this action still owns clip generation.
+    job_mgr.mark_running(job_id)
     _run_one_stage(job_id, segment_cls, segment_indices=segment_indices, segment_scope='clips', advance=True)
     return _run_from(job_id, next_stage_class(segment_cls, job))  # type: ignore[arg-type]
 

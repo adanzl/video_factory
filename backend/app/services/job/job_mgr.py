@@ -684,7 +684,9 @@ class JobMgr:
         skipped = self._skip_if_aborted(job_id)
         if skipped is not None:
             return skipped
-        return repo_job.update_job(job_id, status='running')
+        job = self.get_job(job_id)
+        return repo_job.update_job(job_id, status='running', fail_stage=None,
+                                   error_message=_pending_chat_info(job))
 
     def mark_done(self, job_id: int) -> dict:
         if job_cancel.is_cancelled(job_id):
