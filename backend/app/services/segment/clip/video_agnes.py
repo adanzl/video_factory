@@ -216,7 +216,9 @@ _MOUTH_RECHECK_SYSTEM = (
     "{\"position\":\"左侧\",\"role\":\"男孩\",\"mouth_states\":[\"闭合\",\"张开\"],"
     "\"speaking_motion\":true,\"evidence\":\"具体跨帧变化\"}]}。"
     "mouth_states须逐帧列出，限闭合/微张/张开/露齿/遮挡/不清晰；"
-    "speaking_motion独立判断连续说话迹象，用true/false，无法判断用null。状态标签变化不等于说话；一次张嘴、笑容变化也可为false。静态嘴型不能报true。无法完整检查所有人时complete=false。"
+    "speaking_motion独立判断连续说话迹象，用true/false，无法判断用null。状态标签变化不等于说话；一次张嘴、笑容变化也可为false。静态嘴型不能报true。"
+    "遮挡不等于静音；遮挡导致证据不足时用null，不凭不可见嘴部判失败。部分遮挡但至少3帧嘴部清楚可见时，可依据这些可见帧的实际动态独立判断说话，不能因1帧遮挡否定其余帧。"
+    "必须列全每人的每帧状态；未完整检查所有人或身份无法覆盖时complete=false。"
 )
 _SUBTITLE_VERIFY_SYSTEM = (
     "你是视频抽帧质检员。这些图按时间顺序取自同一段图生视频。"
@@ -434,13 +436,23 @@ def _parse_mouth_observations(
                     or (motion is not None and type(motion) is not bool)):
                 return None
             cast.add(side)
-            obscured = any(state in {"遮挡", "不清晰", "无法判断"} for state in states)
-            contradictory = (obscured and motion is not None) or (motion is True and len(set(states)) == 1)
-            if contradictory or role_unknown or (motion is None and not obscured):
+            visible = [state for state in states if state not in {"遮挡", "不清晰", "无法判断"}]
+            obscured = len(visible) != len(states)
+            if role_unknown:
                 unknown.add(side)
                 unknown.ambiguous.add(side)
-            elif role_unknown or obscured or motion is None:
+            elif obscured and (len(visible) < 3 or motion is None):
+                # Not observable is neither a silent mouth nor a positive speech claim.
                 unknown.add(side)
+            elif motion is True and len(set(visible)) == 1:
+                unknown.add(side)
+                unknown.ambiguous.add(side)
+            elif obscured and motion is False and len(set(visible)) > 1:
+                # Sparse visible changes do not prove continuous speech or its absence.
+                unknown.add(side)
+            elif motion is None:
+                unknown.add(side)
+                unknown.ambiguous.add(side)
             elif motion:
                 speaking.add(side)
         if not by_role and len(positions) == 2 and positions != {"左侧", "右侧"}:
@@ -1983,6 +1995,7 @@ class AgnesClipProvider(ClipProvider):
         expected_known_all = expected_side is not None
         unknown_sides: set[str] = set()
         ambiguous = False
+        incomplete = False
         expected_identity = expected_side
         for batch_index, batch in enumerate(_vl_frame_batches(frames)):
             self._raise_if_job_cancelled()
@@ -2023,6 +2036,7 @@ class AgnesClipProvider(ClipProvider):
                 return None
             observed, people, unknown, complete = parsed
             ambiguous |= bool(getattr(unknown, "ambiguous", set()))
+            incomplete |= not complete
             uncertain |= not complete or bool(unknown)
             unknown_sides.update(unknown)
             expected_known_all &= expected_identity in people and expected_identity not in unknown
@@ -2038,7 +2052,7 @@ class AgnesClipProvider(ClipProvider):
             missing_speech = expected_known_all and expected_identity not in speaking
             if wrong_speaker or missing_speech:
                 return speaking
-            if ambiguous:
+            if ambiguous or incomplete:
                 return None
             if expected_identity is not None and cast and expected_identity in cast and unknown_sides:
                 return _MouthMotionNotApplicable(speaking)

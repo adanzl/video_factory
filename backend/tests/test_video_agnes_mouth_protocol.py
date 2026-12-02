@@ -382,20 +382,34 @@ def test_semantic_ambiguity_is_not_occlusion_na_and_preserves_wrong_speaker(
         result = provider._recheck_mouth_motion(
             _FRAMES, expected_side="中间", expected_role="妈妈",
         )
-        assert not isinstance(result, _MouthMotionNotApplicable)
         if wrong_speaker:
+            assert not isinstance(result, _MouthMotionNotApplicable)
             assert result == {"role:女孩"}
             assert provider._verify_mouth_motion(
                 [(0, 3, "中间妈妈", _FRAMES)], segment_index=3,
             ) is False
+        elif kind == "occluded_true":
+            # Fully hidden lips cannot substantiate the positive motion claim.
+            # Disclose N/A without fabricating any observed speaking identity.
+            assert isinstance(result, _MouthMotionNotApplicable)
+            assert result == set()
+            assert provider._verify_mouth_motion(
+                [(0, 3, "中间妈妈", _FRAMES)], segment_index=3,
+            ) is True
         else:
+            assert not isinstance(result, _MouthMotionNotApplicable)
             assert result is None
             with pytest.raises(AgnesI2VError, match="口型复检未完成"):
                 provider._verify_mouth_motion(
                     [(0, 3, "中间妈妈", _FRAMES)], segment_index=3,
                 )
     assert chat.call_count == 2
-    decision.assert_not_called()
+    if kind == "occluded_true" and not wrong_speaker:
+        decision.assert_called_once()
+        assert decision.call_args.kwargs["action"] == "not_applicable"
+        assert decision.call_args.kwargs["reason"] == "mouth_occluded_or_unclear"
+    else:
+        decision.assert_not_called()
 
 
 @pytest.mark.parametrize("state", ["遮挡", "不清晰"])

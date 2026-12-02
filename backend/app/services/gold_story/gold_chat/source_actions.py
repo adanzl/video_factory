@@ -348,8 +348,14 @@ def ensure_source_action_projection(row: dict[str, Any] | None) -> None:
         actions = proposal["actions"]
         review = {"reviews": []}
         if actions:
-            request = {**context, "actions": [{key: value for key, value in action.items() if key not in {"reason", "voice_required"}}
-                       if isinstance(action, dict) else action for action in actions]}
+            requested_ids = {action["seed_id"] for action in actions}
+            request = {**context,
+                       "action_units": [unit for unit in context["action_units"]
+                                        if unit["seed_id"] in requested_ids],
+                       "review_scope": {"seed_ids": sorted(requested_ids),
+                                        "instruction": "仅审核actions列出的摘录，逐项同序返回。seed全集仅供前后文，不为未列入actions的对白或动作补写review；完整对白另有独立来源语义审核。"},
+                       "actions": [{key: value for key, value in action.items() if key not in {"reason", "voice_required"}}
+                                   for action in actions]}
             review = llm._chat_json(REVIEW_SYSTEM, json.dumps(request, ensure_ascii=False),
                                     model=llm._fact_text_model(), thinking_enabled=False, max_tokens=4096)
         try:

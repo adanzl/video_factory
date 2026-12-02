@@ -2081,7 +2081,9 @@ def test_mouth_recheck_requires_complete_consistent_evidence(kind):
     if kind == "static_open": body["people"][1]["mouth_states"] = ["张开"] * 4
     if kind == "bad_type": body["people"][0]["position"] = []
     content = "not JSON" if kind == "bad_json" else json.dumps(body)
-    expected = ({"右侧"}, {"左侧", "右侧"}) if kind == "valid" else None
+    # One obscured frame on the idle left person leaves three clear closed
+    # frames. It neither invents left speech nor erases observed right speech.
+    expected = ({"右侧"}, {"左侧", "右侧"}) if kind in {"valid", "occluded"} else None
     if kind == "state_change_without_speech": expected = (set(), {"左侧", "右侧"})
     assert _parse_mouth_recheck(content, 4) == expected
 

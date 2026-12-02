@@ -453,3 +453,26 @@ def test_fresh_denial_is_checked_before_planning(monkeypatch, tmp_path):
     with pytest.raises(GoldChatContractError, match="本次审核否决"):
         expand._generate_perbeat_candidate(scene_contract=row["payload"]["scene_contract"],
             beat_chain=[], seed=row["payload"]["dialogue_seed"], row=row)
+
+
+def test_independent_reviewer_receives_only_requested_actions_with_full_scene_context(monkeypatch, tmp_path):
+    row, proposal, review = fixture_data(monkeypatch, tmp_path)
+    original = copy.deepcopy(row)
+    calls = []
+    def respond(system, user, **kwargs):
+        request = json.loads(user); calls.append(request)
+        if system == actions.EXTRACT_SYSTEM:
+            return copy.deepcopy(proposal)
+        # This reproduces the real model behavior: review every unit presented
+        # as an action, rather than silently dropping a returned negative item.
+        assert len(request["seed"]) == 3
+        assert request["review_scope"]["seed_ids"] == [2]
+        return {"reviews": [copy.deepcopy(review["reviews"][0])
+                            for unit in request["action_units"]]}
+    monkeypatch.setattr(llm, "_chat_json", respond)
+    actions.ensure_source_action_projection(row)
+    assert len(calls) == 2
+    assert [u["seed_id"] for u in calls[0]["action_units"]] == [1, 2, 3]
+    assert [u["seed_id"] for u in calls[1]["action_units"]] == [2]
+    assert len(actions.cached_source_action_projection(row)) == 1
+    assert row == original
