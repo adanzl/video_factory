@@ -1357,3 +1357,125 @@ def test_scoring_keeps_canonical_mapping_and_bound_review_instead_of_stale_contr
     assert scored["source_role_mapping"] == verified_source_role_mapping(row)
     assert source_structure_evidence(scored) is not None
     assert len(calls) == 1
+
+
+def one_line_moment_fixture():
+    from app.services.gold_story.gold_chat import source_structure as structure
+    record, chat, _ = fixture_data()
+    record["source"]["facts"] = [
+        {"actor_ids": ["S2"], "text": "S2放下杯子。", "kind": "observed", "required": True, "evidence_time_sec": 1},
+        {"actor_ids": ["S2"], "text": "S2叫S3过来。", "kind": "spoken", "required": True, "evidence_time_sec": 2},
+        {"actor_ids": ["S3"], "text": "S3放书走来。", "kind": "observed", "required": True, "evidence_time_sec": 3},
+        {"actor_ids": ["S2", "S3"], "text": "两人共同拿起点心。", "kind": "observed", "required": True, "evidence_time_sec": 4},
+    ]
+    record["source"]["closing_fact_indices"] = [4]
+    record["record_hash"] = source_record._content_hash(record)
+    chat.update(scene_title="一次呼唤", setting="两人在桌边", dialogue=[{"speaker": "昭昭", "line": "姐姐过来。"}],
+                gold_source_line_plan=[{"line": 1, "speaker": "昭昭", "role": "content", "source_seed_ids": [1]}])
+    items = [{"line": 1, "source_fact": no, "text": fact["text"], "actors": ["昭昭"] if no < 3 else ["灿灿"],
+              "timing": timing} for no, (fact, timing) in enumerate(zip(record["source"]["facts"], ["before", "during", "after", "after"]), 1)]
+    evidence = {"version": structure.VISUAL_VERSION, "source_record_hash": record["record_hash"], "items": items}
+    evidence["binding"] = structure._visual_action_binding(chat, evidence)
+    chat["gold_source_visual_actions"] = evidence
+    return record, chat
+
+
+def moment_result(facts):
+    return {"progression_complete": True, "closing_complete": True,
+            "progression_evidence": [{"line": 1, "channel": "visual", "source_fact": fact} for fact in facts],
+            "closing_evidence": [{"line": 1, "channel": "visual", "source_fact": 4}],
+            "reason": "按实际画面时序核对，仍需独立语义判断"}
+
+
+@pytest.mark.parametrize("facts", [[1, 2], [2, 3], [1, 3]])
+def test_one_line_independent_before_during_after_events_are_valid_evidence(monkeypatch, facts):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    record, chat = one_line_moment_fixture()
+    monkeypatch.setattr(llm, "_fact_text_model", lambda: "deepseek-test")
+    monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: copy.deepcopy(moment_result(facts)))
+    reviewed = structure.ensure_source_structure_review(chat, record)
+    assert structure.source_structure_evidence(reviewed)
+    assert structure.has_complete_source_structure(reviewed)
+
+
+@pytest.mark.parametrize("selection", ["same_action", "same_phase", "call_twice", "ambiguous_action", "wrong_action_id"])
+def test_one_line_duplicate_or_simultaneous_evidence_cannot_manufacture_progression(monkeypatch, selection):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    record, chat = one_line_moment_fixture()
+    result = moment_result([1, 1] if selection == "same_action" else [3, 4])
+    if selection == "call_twice":
+        result["progression_evidence"] = [{"line": 1, "channel": "dialogue"}, {"line": 1, "channel": "visual", "source_fact": 2}]
+    elif selection in {"ambiguous_action", "wrong_action_id"}:
+        items = chat["gold_source_visual_actions"]["items"]
+        items.append({**items[0], "text": "另一个片段", "action_id": 2})
+        items[0]["action_id"] = 1
+        chat["gold_source_visual_actions"]["binding"] = structure._visual_action_binding(chat, chat["gold_source_visual_actions"])
+        result = moment_result([1, 3])
+        if selection == "wrong_action_id": result["progression_evidence"][0]["action_id"] = 99
+    monkeypatch.setattr(llm, "_fact_text_model", lambda: "deepseek-test")
+    monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: copy.deepcopy(result))
+    with pytest.raises(llm.ModelOutputError):
+        structure.ensure_source_structure_review(chat, record)
+
+
+def test_same_joint_event_at_two_anchors_does_not_become_two_events(monkeypatch):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    record, chat = one_line_moment_fixture()
+    item = chat["gold_source_visual_actions"]["items"][0]
+    chat["gold_source_visual_actions"]["items"].append({**item, "timing": "after", "action_id": 2, "actors": ["昭昭", "灿灿"]})
+    item["action_id"] = 1
+    chat["gold_source_visual_actions"]["binding"] = structure._visual_action_binding(chat, chat["gold_source_visual_actions"])
+    result = moment_result([])
+    result["progression_evidence"] = [{"line": 1, "channel": "visual", "source_fact": 1, "action_id": no} for no in [1, 2]]
+    monkeypatch.setattr(llm, "_fact_text_model", lambda: "deepseek-test")
+    monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: copy.deepcopy(result))
+    with pytest.raises(llm.ModelOutputError): structure.ensure_source_structure_review(chat, record)
+
+
+def test_new_background_context_is_bound_and_final_content_hash_covers_proof(monkeypatch):
+    import json
+    from app.services.gold_story.gold_chat import source_structure as structure
+    from app.services.daily_story.quality import story_review_content_hash
+    record, chat = one_line_moment_fixture()
+    calls = []
+    def respond(system, user, **kwargs):
+        calls.append(1)
+        request = json.loads(user)
+        assert request["candidate"]["context"] == {"scene_title": chat["scene_title"], "setting": chat["setting"]}
+        assert "不能因没有口播或只有一句对白便忽略" in system
+        assert "不是动作证据" in system and "不表示实际生成了说明字幕" in system
+        return moment_result([1, 3])
+    monkeypatch.setattr(llm, "_fact_text_model", lambda: "deepseek-test")
+    monkeypatch.setattr(llm, "_chat_json", respond)
+    reviewed = structure.ensure_source_structure_review(chat, record)
+    assert len(calls) == 1 and "context_hash" in reviewed["gold_source_structure_review"]
+    old_hash = story_review_content_hash(reviewed)
+    for field in ["scene_title", "setting"]:
+        changed = copy.deepcopy(reviewed); changed[field] += "已修改"
+        assert structure.source_structure_evidence(changed) is None
+    changed = copy.deepcopy(reviewed); changed["gold_source_structure_review"]["context_hash"] = "0" * 64
+    assert story_review_content_hash(changed) != old_hash
+    assert structure.source_structure_evidence(changed) is None
+
+
+def test_legacy_multi_line_proof_stays_cached_without_global_version_change(monkeypatch):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    record, chat, result = fixture_data()
+    proof = {**result, "version": "source_structure_evidence_v1", "source_record_hash": record["record_hash"],
+             "content_hash": structure._fingerprint(chat, record["record_hash"])}
+    chat["gold_source_structure_review"] = proof
+    assert structure.VERSION == "source_structure_evidence_v1" and structure.source_structure_evidence(chat)
+    monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: pytest.fail("valid legacy proof must not be re-reviewed"))
+    assert structure.ensure_source_structure_review(chat, record) == chat
+
+
+def test_existing_negative_one_line_review_is_not_silently_approved_or_replaced(monkeypatch):
+    from app.services.gold_story.gold_chat import source_structure as structure
+    record, chat = one_line_moment_fixture()
+    negative = {"progression_complete": False, "closing_complete": False, "progression_evidence": [], "closing_evidence": [],
+                "reason": "保留既有独立否决", "version": structure.VERSION, "source_record_hash": record["record_hash"],
+                "content_hash": structure._fingerprint(chat, record["record_hash"])}
+    chat["gold_source_structure_review"] = negative
+    monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: pytest.fail("existing false must remain until explicit re-review"))
+    assert structure.ensure_source_structure_review(chat, record) == chat
+    assert not structure.has_complete_source_structure(chat)

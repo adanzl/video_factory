@@ -33,6 +33,35 @@ def _selected_visual_action(actions: list[dict[str, Any]], item: dict[str, Any])
     return selected[0] if len(selected) == 1 else None
 
 
+def _review_context(chat: dict[str, Any]) -> dict[str, str]:
+    return {key: str(chat.get(key) or "") for key in ("scene_title", "setting")}
+
+
+def _review_context_hash(chat: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(_review_context(chat), ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def _has_distinct_progression_moments(chat: dict[str, Any], quotes: list[dict[str, Any]]) -> bool:
+    """Count bound event moments, never repeated selectors or a call in two channels."""
+    actions = (source_visual_action_evidence(chat) or {}).get("items", [])
+    phases = {"before": 0, "during": 1, "after": 2}
+    events: dict[tuple[Any, ...], tuple[int, int]] = {}
+    for item in quotes:
+        line = item["line"]
+        if item.get("channel", "dialogue") == "dialogue":
+            identity = ("dialogue", line)
+            moment = (line, phases["during"])
+        else:
+            action = _selected_visual_action(actions, item)
+            if action is None:
+                return False
+            # Joint performers and multiple selectors do not create another event.
+            identity = ("visual", action["source_fact"], action["text"])
+            moment = (line, phases[action.get("timing", "during")])
+        events[identity] = min(events.get(identity, moment), moment)
+    return len(set(events.values())) >= 2
+
+
 def source_structure_evidence(chat: dict[str, Any]) -> dict[str, Any] | None:
     evidence = chat.get("gold_source_structure_review")
     if not isinstance(evidence, dict) or chat.get("gold_source_grounded") is not True:
@@ -41,6 +70,9 @@ def source_structure_evidence(chat: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(source_hash, str) or len(source_hash) != 64:
         return None
     if evidence.get("version") != VERSION or evidence.get("content_hash") != _fingerprint(chat, source_hash):
+        return None
+    # Optional on new reviews only: legacy proofs keep their original binding.
+    if "context_hash" in evidence and evidence["context_hash"] != _review_context_hash(chat):
         return None
     lines = chat.get("dialogue") or []
     for flag, key in (("progression_complete", "progression_evidence"), ("closing_complete", "closing_evidence")):
@@ -66,7 +98,7 @@ def source_structure_evidence(chat: dict[str, Any]) -> dict[str, Any] | None:
             elif channel != "dialogue" or quote not in str(lines[index - 1].get("line") or ""):
                 return None
         if evidence[flag]:
-            if flag == "progression_complete" and len({x["line"] for x in quotes}) < 2:
+            if flag == "progression_complete" and not _has_distinct_progression_moments(chat, quotes):
                 return None
             if flag == "closing_complete" and not any(x["line"] > max(0, len(lines) - 3) for x in quotes):
                 return None
@@ -125,17 +157,18 @@ def ensure_source_structure_review(chat: dict[str, Any], record: dict[str, Any])
     system = (
         "你只核对这份实际对白的事件推进与收束，不改稿、不评价事实保真和好笑分。"
         "输入source是只读来源，candidate才是实际待评正文。来源、人物年龄、事实保真与好笑另有独立终验，本次不能代替其通过。"
+        "candidate.context中的标题和setting仅帮助理解source已经支持的背景；不是动作证据，也不表示实际生成了说明字幕。不得据此补出未绑定动作、心理、因果或字幕。"
         "progression_complete：实际正文已有目标或缘由、冲突/不同回应及其发展，顺序可理解，不是只宣布设定或一直同义重复。"
         "不要求固定四层、不要求某个类型公式或特定词。不同说法、原片不同节奏的真实推进均可。"
         "closing_complete：正文末三句确已落实所选原片的实际收束；不要求额外编赢家、对方语塞、回旋镖或愣住。"
         "不能用契约中有、成稿没落实的剧情替正文通过。candidate.source_visual_actions是程序从已审核原片观察事实提取、绑定具体对白行的画面动作，属于实际成稿画面指令，不是配音。"
-        "这些动作可在对应行通过画面落实，不要求角色朗读操作步骤；仍核对人物、顺序、因果及动作结果。复合事实中的原有发言不能用动作替代。"
+        "全部已绑定visual均属于实际稿，包括对白之前、期间、之后的动作；不能因没有口播或只有一句对白便忽略这些动作。仍须核对具体动作确已绑定、人物、顺序、因果及结果，缺失照常失败。复合事实中的原有发言不能用动作替代。"
         "before/during/after分别表示该句之前、同时或之后；末句之后的after动作也是成稿实际结尾，"
         "不要求另加一句对白宣布自己笑、吃东西或离开；不能只因末句仍是原有问题就否定其后实际发生的收束动作。"
         "仍须完整核对原片实际收束的全部关键动作、人物及顺序，缺失不能通过。"
         "每个true必须选择evidence_catalog中的实际成稿证据：对白写line与channel=dialogue；画面动作写line、channel=visual、source_fact。"
         "不要抄写quote，程序按明确编号取回实际文本，不能把画面动作冒充口播。"
-        "推进引用至少两条不同对白行时点，收束引用末三句时点；可以引用该时点已绑定的画面动作。"
+        "推进须引用至少两个真实不同时点：可为不同line，也可为同line的before/during/after不同时点且对应独立事件。对白本身是during；同一call的对白与同时开口画面只算一个时点，重复引用同一动作、不同执行者引用同一次共同动作也不能充数。同一line同一timing的多个引用不能当不同时点。收束仍引用末三句时点，含已绑定末句after动作。"
         "不确定或缺失就false，不得预设通过。返回JSON：progression_complete布尔、closing_complete布尔、"
         "progression_evidence/closing_evidence数组、reason字符串。证据项只返回line整数与channel，"
         "对白channel=dialogue；画面channel=visual并给source_fact整数。"
@@ -151,12 +184,14 @@ def ensure_source_structure_review(chat: dict[str, Any], record: dict[str, Any])
                        for action in (source_visual_action_evidence(chat) or {}).get("items", []))
         result = llm._chat_json(system, json.dumps({"source": record["source"], "evidence_catalog": catalog,
             "candidate": {"story_type": chat.get("story_type"), "dialogue": chat.get("dialogue"),
+                          "context": _review_context(chat),
                           "source_role_mapping": chat.get("source_role_mapping"),
                           "source_visual_actions": (source_visual_action_evidence(chat) or {}).get("items", [])}}, ensure_ascii=False) + feedback,
             model=llm._fact_text_model(), max_tokens=1600)
         result = _resolve_structure_evidence(result, chat)
         candidate = {**chat, "gold_source_structure_review": {**result, "version": VERSION,
-            "source_record_hash": record["record_hash"], "content_hash": _fingerprint(chat, record["record_hash"])}}
+            "source_record_hash": record["record_hash"], "content_hash": _fingerprint(chat, record["record_hash"]),
+            "context_hash": _review_context_hash(chat)}}
         if source_structure_evidence(candidate) is not None and isinstance(result.get("reason"), str) and result["reason"].strip():
             return candidate
         if attempt:
