@@ -6,6 +6,7 @@ from app.services.gold_story.gold_chat import convert
 
 @pytest.mark.parametrize("row", [
     {"status": "rejected", "payload": {}},
+    {"status": "archived", "payload": {}},
     {"status": "active", "payload": {"audit": {"pass": False, "reject_reasons": ["月龄决定戏核"]}}},
     {"status": "rejected", "payload": {"audit": {"pass": True}}},
 ])
