@@ -70,7 +70,7 @@ _CONTENT_WORD_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 # 发布线（llm_mgr target 结构 75）：结构≥STRUCTURE_PUBLISH_MIN
 # 且 LLM 好笑≥HUMOR_PUBLISH_MIN（0-20 制）
 STRUCTURE_PUBLISH_MIN = 75
-HUMOR_PUBLISH_MIN = 10
+HUMOR_PUBLISH_MIN = 9
 STRUCTURE_SCORE_CAP = 80
 # 扣分制各维度满分（结构分从 80 满分往下扣，未达标按维度扣分，cons 与分数对应）
 OPENING_SCORE_FULL = 2          # 开场：缺/未满各最多扣 2（2026-08-25 自 6 下调）

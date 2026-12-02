@@ -1067,7 +1067,7 @@ class LLMMgr:
         target = 75
         # 生成循环只追结构分（≤80 封顶）；好笑分由审读阶段 LLM 评定
         # （review.apply_review_to_quality 注入 funny_score 0-20），最终发布线 =
-        # 结构≥75 且 LLM 好笑≥HUMOR_PUBLISH_MIN（10）。整稿 3 次（全 Flash 高温发散）+ refine 兜底；
+        # 结构≥75 且 LLM 好笑≥HUMOR_PUBLISH_MIN。整稿 3 次（全 Flash 高温发散）+ refine 兜底；
         # 外层失败缓存框架+开场，只重抽正文。refine 已切 Flash 关 thinking。
         # attach 默认会 finalize 总分=结构+好笑，比较 target 必须用 structure_score。
         max_full = 4 if c_strict else 3

@@ -6108,7 +6108,7 @@ def test_publication_blocks_downstream_review_failures(
     before_change = repo_gold_story.get_story(row["id"])
 
     if failure == "humor_low":
-        chat["quality"]["humor"]["funny_score"] = 9
+        chat["quality"]["humor"]["funny_score"] = 8
     elif failure == "humor_missing":
         chat["quality"].pop("humor")
     elif failure == "structure_low":

@@ -166,7 +166,7 @@ def _accepted_api_chat(chat, row, *, funny_score=11):
     return chat
 
 
-@pytest.mark.parametrize("funny_score", [11, 9, None])
+@pytest.mark.parametrize("funny_score", [11, 9, 8, None])
 def test_api_list_and_convert(app_ctx, monkeypatch, tmp_path, funny_score):
     inserted = _insert_sample(app_ctx)
     assert inserted.get("action") == "insert"
@@ -208,7 +208,7 @@ def test_api_list_and_convert(app_ctx, monkeypatch, tmp_path, funny_score):
         "/v_factory/api/gold_chat/convert",
         json={"id": gid, "async": False},
     )
-    if funny_score != 11:
+    if funny_score is None or funny_score < 9:
         assert convert_resp.status_code == 400
         assert "好笑" in str(convert_resp.get_json())
         detail = client.get(f"/v_factory/api/gold_chat/get?id={gid}").get_json()
