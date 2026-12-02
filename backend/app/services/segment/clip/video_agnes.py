@@ -52,6 +52,60 @@ from app.utils.job_cancel import JobCancelledError, job_cancel
 logger = logging.getLogger(__name__)
 
 
+def _candidate_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_pending_candidate(
+    manifest_path: Path, binding: dict, raw_path: Path, unverified_path: Path,
+) -> Path | None:
+    """Only intact, input-bound, not-yet-decided generation artifacts are reusable."""
+    try:
+        record = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if (not isinstance(record, dict) or record.get("schema") != 1
+                or record.get("state") not in {"pending_review", "review_unavailable"}
+                or record.get("binding") != binding):
+            return None
+        candidate = next((path for path in (raw_path, unverified_path)
+                          if path.name == record.get("video_file")), None)
+        if candidate is None or not candidate.is_file() or candidate.stat().st_size <= 0:
+            return None
+        return candidate if _candidate_sha256(candidate) == record.get("video_sha256") else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _write_pending_candidate(
+    manifest_path: Path, binding: dict, video_path: Path, state: str,
+) -> None:
+    """Atomic sidecar; it describes a raw candidate, never an accepted clip."""
+    temporary: Path | None = None
+    try:
+        record = {
+            "schema": 1, "binding": binding, "state": state,
+            "video_file": video_path.name, "video_sha256": _candidate_sha256(video_path),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=manifest_path.parent,
+                                prefix=f".{manifest_path.name}.", suffix=".tmp",
+                                delete=False) as handle:
+            temporary = Path(handle.name)
+            json.dump(record, handle, ensure_ascii=False)
+            handle.write("\n")
+        temporary.replace(manifest_path)
+    except OSError:
+        # An old manifest must not describe a newly generated or rejected candidate.
+        manifest_path.unlink(missing_ok=True)
+        logger.warning("raw candidate manifest unavailable", exc_info=True)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 class _MouthMotionNotApplicable(set[str]):
     """Valid visual evidence is obscured; do not treat it as a speaker mismatch."""
 
@@ -2173,6 +2227,19 @@ class AgnesClipProvider(ClipProvider):
             expected_windows = _extract_speak_windows(prompt, duration=api_sec_f)
             raw_path = work_dir / f"{segment_index}.agnes_raw.mp4"
             scaled_path = work_dir / f"{segment_index}.agnes_scaled.mp4"
+            unverified_path = work_dir / f"{segment_index}.agnes_unverified.mp4"
+            manifest_path = work_dir / f"{segment_index}.agnes_candidate.json"
+            binding: dict | None = None
+            if image_path.is_file():
+                binding = {
+                    "job_id": job_id, "segment_index": segment_index,
+                    "image_sha256": _candidate_sha256(image_path),
+                    "submitted_prompt": prompt, "model": self._model,
+                    "mode": _I2V_MODE, "seconds": api_seconds,
+                    "aspect_ratio": aspect_ratio, "size": _FLASH_SIZE,
+                }
+            candidate_ready = False
+            candidate_state = "review_unavailable"
 
             logger.info(
                 "segment %s: speech=%.2fs n_cues=%s; submitting agnes i2v "
@@ -2191,12 +2258,28 @@ class AgnesClipProvider(ClipProvider):
                 settings = get_settings()
                 verify_attempts = max(1, settings.agnes_video_mouth_verify_attempts)
                 for v_attempt in range(1, verify_attempts + 1):
-                    self._generate_raw(
-                        image_path, prompt, raw_path,
-                        seconds=api_seconds,
-                        aspect_ratio=aspect_ratio,
-                        segment_index=segment_index,
+                    cached = (
+                        _load_pending_candidate(manifest_path, binding, raw_path, unverified_path)
+                        if binding is not None and v_attempt == 1 else None
                     )
+                    candidate_ready = False
+                    if cached is not None:
+                        if cached != raw_path:
+                            cached.replace(raw_path)
+                        logger.info("clip %s: reusing input-bound raw candidate; fresh review required",
+                                    segment_index)
+                    else:
+                        manifest_path.unlink(missing_ok=True)
+                        self._generate_raw(
+                            image_path, prompt, raw_path,
+                            seconds=api_seconds,
+                            aspect_ratio=aspect_ratio,
+                            segment_index=segment_index,
+                        )
+                    candidate_ready = True
+                    candidate_state = "review_unavailable"
+                    if binding is not None and raw_path.is_file():
+                        _write_pending_candidate(manifest_path, binding, raw_path, "pending_review")
                     self._raise_if_job_cancelled()
                     logger.info(
                         "clip %s: i2v raw ready (%s), download=%s, "
@@ -2224,11 +2307,20 @@ class AgnesClipProvider(ClipProvider):
                             sampled,
                             segment_index=segment_index,
                         )
+                    if mouth_ok is False:
+                        candidate_state = "rejected"
+                        if binding is not None and raw_path.is_file():
+                            _write_pending_candidate(manifest_path, binding, raw_path, candidate_state)
                     sub_ok = self._verify_no_burned_subtitles(
                         all_frames,
                         segment_index=segment_index,
                     )
+                    if sub_ok is False:
+                        candidate_state = "rejected"
+                        if binding is not None and raw_path.is_file():
+                            _write_pending_candidate(manifest_path, binding, raw_path, candidate_state)
                     if mouth_ok and sub_ok:
+                        candidate_state = "pending_review"
                         break
                     record_llm_decision(operation="video_verify", job_id=self._active_job_id, resource=f"segment:{segment_index}",
                                         action="regenerate" if v_attempt < verify_attempts else "stop",
@@ -2300,9 +2392,12 @@ class AgnesClipProvider(ClipProvider):
                     pending_path.unlink(missing_ok=True)
                 if accepted:
                     raw_path.unlink(missing_ok=True)
+                    manifest_path.unlink(missing_ok=True)
                 elif raw_path.is_file():
-                    # 复检未知/失败只保留候选证据，不能作为 clip 成品缓存。
-                    raw_path.replace(work_dir / f"{segment_index}.agnes_unverified.mp4")
+                    # Preserve generation artifacts only; every resume repeats full review.
+                    raw_path.replace(unverified_path)
+                    if binding is not None and candidate_ready:
+                        _write_pending_candidate(manifest_path, binding, unverified_path, candidate_state)
                 scaled_path.unlink(missing_ok=True)
                 loop_path = work_dir / f"{segment_index}.agnes_loop.mp4"
                 loop_path.unlink(missing_ok=True)
