@@ -7431,9 +7431,13 @@ def test_rebuilt_source_audit_uses_actual_new_mapping_and_binds_approval(monkeyp
 
 @pytest.mark.parametrize("mode",["unchanged","legacy","bad_record","bad_binding"])
 def test_rebuilt_source_audit_never_spends_calls_on_unchanged_or_invalid_context(monkeypatch,mode):
-    from app.services.gold_story.collect import review,llm
+    from app.services.gold_story.collect import review,llm,source_record
     row,contract,seed=_canonical_rebuild_audit_fixture()
-    if mode=="unchanged":contract=row["payload"]["scene_contract"]
+    if mode=="unchanged":
+        contract=row["payload"]["scene_contract"]
+        row["payload"]["gold_chat_rebuilt_source_audit"]={
+            "source_record_hash":row["payload"]["source_fact_record"]["record_hash"],
+            "contract_hash":source_record._hash(contract),"seed_hash":source_record._hash(seed),"audit":{"pass":True}}
     elif mode=="legacy":row["payload"].pop("source_fact_record")
     elif mode=="bad_record":row["payload"]["source_fact_record"]["source"]["facts"][0]["text"]="事后篡改"
     else:contract["source_role_ledger"]["source_hash"]="other-source"
@@ -7660,3 +7664,85 @@ def test_rebuild_actor_bound_source_does_not_apply_legacy_sibling_remap(monkeypa
     else:
         assert seen[0]['beat'][0].startswith('灿灿吃零食，昭昭')
         assert seen[0]['conflict_core'] == ''
+
+
+@pytest.mark.parametrize("mutation", ["none", "missing", "source", "contract", "seed", "false", "string", "missing_audit"])
+def test_canonical_source_approval_reuse_requires_all_exact_hashes(monkeypatch, mutation):
+    from copy import deepcopy
+    from app.services.gold_story.collect import review, source_record
+    row, _, seed = _canonical_rebuild_audit_fixture()
+    contract = row['payload']['scene_contract']
+    proof = {'source_record_hash': row['payload']['source_fact_record']['record_hash'],
+             'contract_hash': source_record._hash(contract), 'seed_hash': source_record._hash(seed),
+             'audit': {'pass': True}}
+    if mutation in {'source', 'contract', 'seed'}:
+        proof[{'source': 'source_record_hash', 'contract': 'contract_hash', 'seed': 'seed_hash'}[mutation]] = 'other'
+    elif mutation == 'false': proof['audit']['pass'] = False
+    elif mutation == 'string': proof['audit']['pass'] = 'true'
+    elif mutation == 'missing_audit': proof.pop('audit')
+    if mutation != 'missing': row['payload']['gold_chat_rebuilt_source_audit'] = proof
+    before = deepcopy(row)
+    calls = []
+    monkeypatch.setattr(review, 'audit_story', lambda **kwargs: calls.append(kwargs) or {'pass': True, 'reject_reasons': []})
+    result = gc._audit_rebuilt_source_mapping(row, h3={}, contract=contract, seed=seed,
+        seed_metadata={}, source_title='', conflict_core='')
+    if mutation == 'none':
+        assert result is None and calls == []
+    else:
+        assert len(calls) == 1 and result and result['audit']['pass'] is True
+        assert result['contract_hash'] == source_record._hash(contract)
+        assert result['seed_hash'] == source_record._hash(seed)
+    assert row == before
+
+
+@pytest.mark.parametrize('accepted', [True, False])
+def test_equal_projected_plan_without_approval_is_audited_before_persist(monkeypatch, accepted):
+    from copy import deepcopy
+    from app.services.gold_story import scene
+    from app.services.gold_story.collect import review, llm, source_record
+    row, _, seed = _canonical_rebuild_audit_fixture()
+    row['id'] = 77
+    row['payload']['scene_contract']['source_grounded'] = True
+    contract, _ = source_record.align_execution_plan(row['payload']['scene_contract'], seed)
+    row['payload']['scene_contract'] = contract
+    row['payload'].pop('gold_chat_rebuilt_source_audit', None)
+    before = deepcopy(row)
+    monkeypatch.setattr(scene, 'normalize_payload_tokens', lambda p: (deepcopy(p), []))
+    monkeypatch.setattr(scene, 'scene_contract_reuse_issues', lambda c: [])
+    monkeypatch.setattr(scene, 'validate_scene', lambda c: [])
+    monkeypatch.setattr(gc, 'complete_request_premises', lambda c, units, **k: (c, units, []))
+    monkeypatch.setattr(gc, '_failed_contract_source_conflicts', lambda *a: pytest.fail('canonical must not run duplicate legacy audit'))
+    events = []
+    monkeypatch.setattr(review, 'audit_story', lambda **k: events.append('audit') or {'pass': accepted, 'reject_reasons': [] if accepted else ['private owner changed']})
+    saved = []
+    monkeypatch.setattr(gc.repo_gold_story, 'patch_story_payload', lambda gid, patch: events.append('persist') or saved.append(deepcopy(patch)))
+    if accepted:
+        result = gc._rebuild_h3a_h3b_on_convert(row)
+        assert events == ['audit', 'persist']
+        assert saved[0]['gold_chat_rebuilt_source_audit']['seed_hash'] == source_record._hash(seed)
+        events.clear()
+        gc._rebuild_h3a_h3b_on_convert(result)
+        assert events == ['persist']
+    else:
+        with pytest.raises(llm.SourceRejected, match='private owner changed'):
+            gc._rebuild_h3a_h3b_on_convert(row)
+        assert events == ['audit'] and saved == []
+    assert row == before
+
+
+@pytest.mark.parametrize('stage', ['contract', 'seed'])
+def test_canonical_planning_errors_do_not_fall_back_to_unaudited_old_plan(monkeypatch, stage):
+    from copy import deepcopy
+    from app.services.gold_story.collect import llm
+    row, contract, seed = _canonical_rebuild_audit_fixture()
+    # A partial migration must fail explicitly, even without a ledger in the old contract.
+    row['payload']['scene_contract'] = {}
+    before = deepcopy(row)
+    def fail(**kwargs): raise llm.ModelOutputError('provider planning failure')
+    monkeypatch.setattr(llm, 'build_scene_contract', fail if stage == 'contract' else lambda **k: {'story_type': 'N'})
+    monkeypatch.setattr(llm, 'build_dialogue_seed', fail)
+    writes = []
+    monkeypatch.setattr(gc.repo_gold_story, 'patch_story_payload', lambda *a: writes.append(a))
+    with pytest.raises(llm.ModelOutputError, match='provider planning failure'):
+        gc._rebuild_h3a_h3b_on_convert(row)
+    assert writes == [] and row == before

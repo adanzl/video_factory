@@ -1860,8 +1860,12 @@ def _audit_rebuilt_source_mapping(
     if (ledger.get("source_actor_registry") is not True
             or ledger.get("source_hash") != record["record_hash"]):
         raise llm.ModelOutputError("重建来源计划未绑定当前规范事实记录")
-    if contract == payload.get("scene_contract") and seed == payload.get("dialogue_seed"):
-        return None
+    proof = payload.get("gold_chat_rebuilt_source_audit")
+    if (isinstance(proof, dict) and proof.get("source_record_hash") == record["record_hash"]
+            and proof.get("contract_hash") == source_record._hash(contract)
+            and proof.get("seed_hash") == source_record._hash(seed)
+            and isinstance(proof.get("audit"), dict) and proof["audit"].get("pass") is True):
+        return None  # Approval is for these exact source facts, contract and units.
     result = review.audit_story(
         title=str(h3.get("title") or row.get("title") or ""),
         video_title=source_title,
@@ -1950,7 +1954,9 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
                     for item in payload.get("dialogue_seed") or [])):
         row = {**row, "_gold_chat_rebuild_contract":
                "旧来源骨架被怪词模板拆分；按完整原文问答重建，禁止将正常外语句子逐词拆成词义教学"}
-    source_conflicts = _failed_contract_source_conflicts(row, story_raw)
+    # Canonical plans use the hash-bound H4 below, including on unchanged reuse.
+    # The older text-only compatibility pass would independently rejudge the same plan.
+    source_conflicts = [] if has_canonical_source else _failed_contract_source_conflicts(row, story_raw)
     if source_conflicts:
         row = {**row, "_gold_chat_rebuild_contract": "；".join(source_conflicts)}
         logger.info("[GOLD_CHAT] source contract incompatible id=%s reasons=%s", row.get("id"), source_conflicts)
@@ -2084,15 +2090,15 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
                 raise ValueError("来源执行计划缺少有效契约")
             from app.services.gold_story.collect.source_record import align_execution_plan
             existing_contract, execution_diagnostic = align_execution_plan(existing_contract, existing_seed or [])
+            # An equal projection without a matching approval is still unreviewed.
+            execution_audit = _audit_rebuilt_source_mapping(
+                row, h3=h3, contract=existing_contract, seed=existing_seed or [],
+                seed_metadata={"dialogue_seed": existing_seed}, source_title=source_title,
+                conflict_core=str(existing_contract.get("conflict") or conflict_for_h3),
+            )
+            if execution_audit is not None:
+                payload["gold_chat_rebuilt_source_audit"] = execution_audit
             if execution_diagnostic:
-                # Reuse of a new execution plan is a real mapping change: audit before any DB write.
-                execution_audit = _audit_rebuilt_source_mapping(
-                    row, h3=h3, contract=existing_contract, seed=existing_seed or [],
-                    seed_metadata={"dialogue_seed": existing_seed}, source_title=source_title,
-                    conflict_core=str(existing_contract.get("conflict") or conflict_for_h3),
-                )
-                if execution_audit is not None:
-                    payload["gold_chat_rebuilt_source_audit"] = execution_audit
                 payload["source_execution_plan_alignment"] = execution_diagnostic
             _validate_source_seed_binding(existing_contract, existing_seed)
             if existing_seed:
@@ -2110,9 +2116,10 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
                         {
                             "scene_contract": existing_contract,
                             "dialogue_seed": existing_seed,
-                            **({"gold_chat_rebuilt_source_audit": payload["gold_chat_rebuilt_source_audit"],
-                                "source_execution_plan_alignment": execution_diagnostic}
-                               if execution_diagnostic and payload.get("gold_chat_rebuilt_source_audit") else {}),
+                            **({"gold_chat_rebuilt_source_audit": execution_audit}
+                               if execution_audit is not None else {}),
+                            **({"source_execution_plan_alignment": execution_diagnostic}
+                               if execution_diagnostic else {}),
                         },
                     )
                 except Exception as exc:
@@ -2138,7 +2145,7 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
             source_role_ledger=existing_contract.get("source_role_ledger") if isinstance(existing_contract, dict) else None,
         )
     except Exception as exc:
-        if row.get("_gold_chat_rebuild_contract") or role_errors or (isinstance(existing_contract, dict) and existing_contract.get("source_role_ledger")):
+        if has_canonical_source or row.get("_gold_chat_rebuild_contract") or role_errors or (isinstance(existing_contract, dict) and existing_contract.get("source_role_ledger")):
             raise
         logger.warning(
             "[GOLD_CHAT] H3a rebuild failed id=%s: %s; keep old contract",
@@ -2167,7 +2174,7 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
         )
     except Exception as exc:
         # H3a 已含迁龄/家长预算；H3b 失败时用 beat_chain 兜底 seed，勿整段回退
-        if row.get("_gold_chat_rebuild_contract") or role_errors or h3a.get("source_role_ledger"):
+        if has_canonical_source or row.get("_gold_chat_rebuild_contract") or role_errors or h3a.get("source_role_ledger"):
             # 来源已否定旧素材时，不能再把抽象拍意图伪装成忠实素材继续导出。
             raise
         from app.services.gold_story.scene import seed_from_beat_chain
