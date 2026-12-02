@@ -1042,3 +1042,58 @@ def test_invalid_canonical_candidate_is_unrecoverable_without_breaking_status_ap
     recovery = gold_chat_recovery(row)
     assert recovery and recovery['revision'] is None
     assert '规范来源' in recovery['reason'] and '不能回退旧摘要' in recovery['reason']
+
+
+@pytest.mark.parametrize('kind', ['spoken', 'allegation', 'denial'])
+def test_new_required_voice_cannot_be_saved_without_declared_source_actor(transport, monkeypatch, kind):
+    media, calls = transport
+    def chat(*args, **kwargs):
+        calls.append((args, kwargs))
+        data = sample()
+        data['facts'][0].update(actor_ids=[], performer_ids=[], kind=kind,
+            text='画外声音要求S1和S2一起摆姿势。')
+        if len(calls) == 2:
+            data['actors'].append({'id': 'S3', 'kind': 'unknown', 'label': '提出要求的声音'})
+            data['facts'][0].update(actor_ids=['S3', 'S1', 'S2'], performer_ids=['S3'],
+                text='S3要求S1和S2一起摆姿势。')
+        return {**data, '_source_video_evidence': {'receipt_path': 'same-original'}}
+    monkeypatch.setattr(source.source_media, 'chat_json', chat)
+    result = source.get_record({'source_id': 'fixed-original'})
+    assert len(calls) == 2 and result['source']['facts'][0]['performer_ids'] == ['S3']
+    assert all(call[1]['descriptor']['source_id'] == 'fixed-original' for call in calls)
+    assert 'has no declared speaker' in calls[1][0][1]
+    cached = json.loads((Path(media['prepared_path']).parent / (source.VERSION + '.json')).read_text())
+    assert cached['source']['actors'][-1]['id'] == 'S3'
+
+
+def test_uncertain_voice_remains_content_rejection_without_forcing_new_actor(transport, monkeypatch):
+    _, calls = transport
+    def chat(*args, **kwargs):
+        calls.append(1)
+        data = sample();data['critical_uncertainties'] = ['关键发话者身份无法区分']
+        data['facts'][0].update(actor_ids=[], performer_ids=[])
+        return {**data, '_source_video_evidence': {}}
+    monkeypatch.setattr(source.source_media, 'chat_json', chat)
+    result = source.get_record({'source_id': 'uncertain-original'})
+    with pytest.raises(SourceRejected, match='critical_uncertainty'):
+        source.require_usable(result)
+    assert len(calls) == 1 and len(result['source']['actors']) == 2
+
+
+def test_new_speaker_coverage_does_not_reconsume_legacy_cache(transport):
+    media, calls = transport
+    data = record();data['source']['facts'][0].update(actor_ids=[], performer_ids=[])
+    data['record_hash'] = source._content_hash(data)
+    path = Path(media['prepared_path']).parent / (source.VERSION + '.json')
+    path.write_text(json.dumps(data))
+    assert source.get_record({}) == data and calls == []
+
+
+def test_reviewed_correction_still_rejects_omitted_key_voice(transport):
+    media, _ = transport;media['original_file_duration_sec'] = 5
+    original = source.get_record({});corrected = copy.deepcopy(original['source'])
+    corrected['facts'][0].update(actor_ids=[], performer_ids=[])
+    with pytest.raises(ModelOutputError, match='has no declared speaker'):
+        source.save_reviewed({}, original, corrected,
+            observations=[{'original_time_sec': 2, 'observation': '只听到明确要求但目录漏登记发话者'}])
+    assert not (Path(media['prepared_path']).parent / (source.VERSION + '.reviewed.json')).exists()

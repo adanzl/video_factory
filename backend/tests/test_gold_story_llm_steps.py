@@ -2337,3 +2337,33 @@ def test_source_without_usable_conflict_is_not_rescued_by_classification_change(
     monkeypatch.setattr(llm_steps,"_chat_json",chat)
     result=llm_steps._fact_fit_chat_json("真实展示",thresholds={k:.55 for k in ["sibling_fit","age_fit","conflict_usable","mapping_fit"]},age_only=False)
     assert result["pass"] is False and len(calls)==1
+
+
+@pytest.mark.parametrize('mutation', ['none', 'bad_hash', 'changed_seed', 'illegal_actor'])
+def test_projected_source_plan_reaches_semantic_audit_without_inventing_fourth_fact(mutation):
+    from copy import deepcopy
+    from app.services.gold_story.collect.review import run_rule_audit
+    from app.services.gold_story.collect.source_record import align_execution_plan
+    units = [{'speaker': '妈妈', 'intent': '两人要有一点互动', 'material_kind': 'speech', 'source_refs': [1]},
+             {'speaker': '灿灿', 'intent': '扯着衣服假装要揍，昭昭装害怕', 'material_kind': 'speech', 'source_refs': [2]},
+             {'speaker': '昭昭', 'intent': '两人摆好姿势完成拍照', 'material_kind': 'action', 'source_refs': [3]}]
+    contract = {'source_grounded': True, 'material_plan': False,
+        'source_role_ledger': {'source_actor_registry': True},
+        'characters': ['妈妈', '灿灿', '昭昭'], 'mom_lines_max': 1}
+    contract, _ = align_execution_plan(contract, units)
+    original = deepcopy((contract, units))
+    if mutation == 'bad_hash': contract['source_execution_seed_hash'] = 'wrong'
+    elif mutation == 'changed_seed': units[1]['intent'] = '新增一个未审核的条件'
+    elif mutation == 'illegal_actor':
+        units[1]['speaker'] = '陌生人'
+        contract, _ = align_execution_plan(contract, units)
+    passed, reasons = run_rule_audit(title='一起拍照', story_raw='原片要求互动，两人提出方案并完成拍照。',
+        conflict_core='灿灿与昭昭摆姿势', transcript='原片三项事实', speaker_map_note='原发话人保留',
+        dialogue_seed=units, beat=['要求互动', '提出方案', '摆姿势拍照'], scene_contract=contract)
+    if mutation == 'none':
+        assert passed and reasons == []
+        assert (contract, units) == original
+    elif mutation in {'bad_hash', 'changed_seed'}:
+        assert not passed and any('source execution plan differs' in reason for reason in reasons)
+    else:
+        assert not passed and any('speaker' in reason for reason in reasons)

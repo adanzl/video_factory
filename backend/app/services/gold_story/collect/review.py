@@ -60,11 +60,20 @@ def run_rule_audit(
     reasons: list[str] = []
     material_plan = (isinstance(scene_contract, dict) and scene_contract.get("material_plan") is True
                      and (scene_contract.get("source_role_ledger") or {}).get("source_actor_registry") is True)
+    seed = dialogue_seed if isinstance(dialogue_seed, list) else []
+    execution_plan = False
+    if isinstance(scene_contract, dict) and scene_contract.get("source_execution_plan_version"):
+        from .source_record import validate_execution_plan
+        try:
+            validate_execution_plan(scene_contract, seed)
+            execution_plan = True
+        except llm_steps.ModelOutputError as exc:
+            reasons.append(str(exc))
     if isinstance(scene_contract, dict) and scene_contract:
         contract_errors = validate_scene(scene_contract)
         if contract_errors:
             reasons.extend(contract_errors[:3])
-        seed_errors = validate_dialogue_seed_speakers(dialogue_seed, material_plan=material_plan)
+        seed_errors = validate_dialogue_seed_speakers(dialogue_seed, material_plan=material_plan or execution_plan)
         if seed_errors:
             reasons.extend(seed_errors[:3])
     raw = str(story_raw or "").strip()
@@ -72,12 +81,14 @@ def run_rule_audit(
     if not raw or (not source_grounded and len(raw) < min_story_raw_chars):
         reasons.append(f"story_raw_too_short:{len(raw)}<{min_story_raw_chars}")
 
-    seed = dialogue_seed if isinstance(dialogue_seed, list) else []
-    if not material_plan and len(seed) < 4:
+    # Source facts/units are not the creative four-beat outline. A validated
+    # execution plan still receives the full semantic source audit below;
+    # final dialogue count, length, quality and actor gates remain separate.
+    if not (material_plan or execution_plan) and len(seed) < 4:
         reasons.append(f"dialogue_seed_too_short:{len(seed)}<4")
 
     beats = beat if isinstance(beat, list) else []
-    if not material_plan and len(beats) < 4:
+    if not (material_plan or execution_plan) and len(beats) < 4:
         reasons.append(f"beat_too_short:{len(beats)}<4")
 
     title_text = str(title or "")

@@ -24,6 +24,7 @@ _PROMPT = (
     "同义旁观追问者不需逐人列出，不能为凑人数引入照片或叙述中未真实出现的新人物。"
     "每个实体补entity_type=human/animal/object、participation=active/mentioned/background。动物与物品不是人类演员；仅被提及或无独立言行者不得强行出场。"
     "每个事实补performer_ids，明确真正说话或执行的主体，不把物主、受影响者及仅提及对象全部当执行者；电话两端实际不同的发声者必须分别登记。"
+    "关键发话者即使不在镜头内也须登记来源人物，并在该事实actor_ids/performer_ids中列出；不能把指令只写成画外音却漏掉发话人。身份不明可用unknown，不推断职业或亲属；主体确实无法分清时记录critical_uncertainties，不强行补人。"
     "source_story与facts都用S编号指代人物，保留各自亲属/功能关系；不要依影视剧记忆猜名字。"
     "事实写事件含义和可核实的角色分工，不凭语式推断主动揭示、试探或此前不知等心理结论；提问后回应或确认可归纳为同一问答确认事实，不把可改写的句式变成新的硬事实。事实的actor_ids表示事情涉及或属于谁，不等于每个字是谁念的。孩子报母亲分数不等于孩子得该分数；"
     "普通转述可归纳为事实，不能混淆请求者与拒绝者、提问者与被问者、物主与索取者。"
@@ -177,6 +178,7 @@ def get_record(descriptor: dict[str, Any], *, force: bool=False) -> dict[str, An
                 descriptor=descriptor,operation="gold_source_fact_record")
             _normalize_evidence_times(data, media["prepared_duration_sec"])
             validate(data,media["prepared_duration_sec"])
+            _require_declared_speakers(data)
             proof=data.pop("_source_video_evidence")
             record={"version":VERSION,"model":source_media.MODEL,"input_video_sha256":media["original_sha256"],
                     "event_window":descriptor.get("event_window"),"source":data,"evidence":proof}
@@ -189,6 +191,20 @@ def get_record(descriptor: dict[str, Any], *, force: bool=False) -> dict[str, An
                 raise
             feedback='\n上次仅输出协议校验失败：'+str(exc)+'。修正字段结构，原片不变；不因协议反馈更改剧情或将不确定强行改为确定。'
     raise AssertionError("unreachable source record retry")
+
+
+def _require_declared_speakers(data: dict[str, Any]) -> None:
+    """Do not save a newly claimed usable source while its key voice has no actor."""
+    if not data["has_complete_event"] or data["critical_uncertainties"]:
+        return  # Genuine uncertainty remains an explicit content rejection.
+    for no, fact in enumerate(data["facts"], 1):
+        if (fact["required"] and fact["kind"] in {"spoken", "allegation", "denial"}
+                and not fact.get("performer_ids", fact["actor_ids"])):
+            raise ModelOutputError(
+                f"source record required spoken fact[{no}] has no declared speaker; "
+                "register the actual voice in actors and actor_ids/performer_ids, "
+                "or report genuine identity uncertainty without inventing a role"
+            )
 
 
 def require_usable(record: dict[str, Any]) -> dict[str, Any]:
@@ -251,6 +267,7 @@ def save_reviewed(descriptor: dict[str, Any], original: dict[str, Any], correcte
     if original.get("input_video_sha256") != media["original_sha256"] or original.get("record_hash") != _content_hash(original):
         raise ValueError("reviewed source does not match original media and base record")
     validate(corrected, media["prepared_duration_sec"])
+    _require_declared_speakers(corrected)
     if not observations or any(not isinstance(row, dict) or not isinstance(row.get("observation"), str)
             or not row["observation"].strip() or type(row.get("original_time_sec")) not in (int, float)
             or not math.isfinite(row["original_time_sec"]) or not 0 <= row["original_time_sec"] <= media["original_file_duration_sec"]
