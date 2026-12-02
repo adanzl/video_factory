@@ -836,6 +836,11 @@ def patch_c_force_sibling_alternate(
 
     if str(story.get("story_type") or "").strip().upper() != "C":
         return story, False
+    from app.services.gold_story.gold_chat.source_structure import is_source_grounded_dialogue
+
+    # Source ownership and criteria are fixed by the line plan; validation still owns acceptance.
+    if is_source_grounded_dialogue(story):
+        return story, False
     out = copy.deepcopy(story)
     dialogue = out.get("dialogue")
     if not isinstance(dialogue, list) or len(dialogue) < 2:
@@ -885,6 +890,11 @@ def patch_c_possession_criterion(
     import copy
 
     if str(story.get("story_type") or "").strip().upper() != "C":
+        return story, False
+    from app.services.gold_story.gold_chat.source_structure import is_source_grounded_dialogue
+
+    # Source ownership and criteria are fixed by the line plan; validation still owns acceptance.
+    if is_source_grounded_dialogue(story):
         return story, False
     out = copy.deepcopy(story)
     dialogue = out.get("dialogue")
