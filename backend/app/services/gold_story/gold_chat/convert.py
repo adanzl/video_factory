@@ -1903,7 +1903,17 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
 
     payload = dict(cast(dict[str, Any], row.get("payload") or {}))
     raw0 = gold_chat_source_text(row).strip()
-    story_raw = remap_story_raw_sibling_roles(raw0)
+    from app.services.gold_story.collect.source_record import VERSION as SOURCE_FACTS_VERSION
+    canonical = payload.get("source_fact_record")
+    has_canonical_source = isinstance(canonical, dict) and canonical.get("version") == SOURCE_FACTS_VERSION
+    old_contract = payload.get("scene_contract") or {}
+    ledger = old_contract.get("source_role_ledger") if isinstance(old_contract, dict) else None
+    source_identity_bound = has_canonical_source or (
+        isinstance(ledger, dict) and ledger.get("source_actor_registry") is True
+    )
+    # Canonical S IDs and the explicit actor cast own identity; legacy kinship
+    # replacement must not reverse the already verified source participants.
+    story_raw = raw0 if source_identity_bound else remap_story_raw_sibling_roles(raw0)
     from app.services.daily_story.speaker import collect_character_address_errors
 
     old_contract = payload.get("scene_contract") or {}
@@ -1913,9 +1923,6 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
     role_errors = collect_character_address_errors(role_rows)
     if role_errors:
         row = {**row, "_gold_chat_rebuild_contract": "角色关系不合格：" + "；".join(role_errors)}
-    from app.services.gold_story.collect.source_record import VERSION as SOURCE_FACTS_VERSION
-    canonical = payload.get("source_fact_record")
-    has_canonical_source = isinstance(canonical, dict) and canonical.get("version") == SOURCE_FACTS_VERSION
     if len(story_raw) < 40 and not has_canonical_source:
         if role_errors:
             raise ValueError("角色关系不合格且原始素材不足，无法重建：" + "；".join(role_errors))
@@ -1949,7 +1956,7 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
         logger.info("[GOLD_CHAT] source contract incompatible id=%s reasons=%s", row.get("id"), source_conflicts)
 
     beat_raw = payload.get("beat") if isinstance(payload.get("beat"), list) else []
-    beat = scrub_h3_beat_list(beat_raw, story_raw=story_raw)
+    beat = deepcopy(beat_raw) if source_identity_bound else scrub_h3_beat_list(beat_raw, story_raw=story_raw)
     # 源稿做了姐弟名归一时，旧 conflict_core 可能角色反了，勿灌进 H3a
     conflict_for_h3 = str(row.get("conflict_core") or "")
     if story_raw != raw0:
@@ -2147,7 +2154,7 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
         h3a["story_type"] = _row_st
 
     # H3b 也勿吃未迁龄 story_raw
-    story_raw_for_seed = remap_story_raw_scores_for_prompt(
+    story_raw_for_seed = story_raw if source_identity_bound else remap_story_raw_scores_for_prompt(
         story_raw,
         contract=h3a,
     )
@@ -2199,11 +2206,12 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(h3a, dict):
         raise ValueError("H3a 未返回有效场景契约")
     remapped_core = str(h3a.get("conflict") or "").strip()
-    h3a, remapped_core, _score_synced = sync_contract_exam_scores(
-        h3a,
-        dialogue_seed=seed_list if isinstance(seed_list, list) else [],
-        conflict_core=remapped_core,
-    )
+    if not source_identity_bound:
+        h3a, remapped_core, _score_synced = sync_contract_exam_scores(
+            h3a,
+            dialogue_seed=seed_list if isinstance(seed_list, list) else [],
+            conflict_core=remapped_core,
+        )
     source_mapping_audit = _audit_rebuilt_source_mapping(
         row, h3=h3, contract=h3a,
         seed=seed_list if isinstance(seed_list, list) else [],

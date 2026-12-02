@@ -7605,3 +7605,58 @@ def test_reused_canonical_outline_is_projected_and_audited_before_persist(monkey
         gc._rebuild_h3a_h3b_on_convert(value)
         assert events == ['persist']
     assert row == before
+
+
+@pytest.mark.parametrize("canonical,registry", [(True, True), (True, False), (False, True), (False, False)])
+@pytest.mark.parametrize("accepted", [True, False])
+def test_rebuild_actor_bound_source_does_not_apply_legacy_sibling_remap(monkeypatch, canonical, registry, accepted):
+    from copy import deepcopy
+    from app.services.gold_story import scene
+    from app.services.gold_story.collect import llm, source_record
+    row, _, seed = _canonical_rebuild_audit_fixture()
+    row['id'] = 77
+    payload = row['payload']
+    if not canonical:
+        payload.pop('source_fact_record', None)
+    contract = payload['scene_contract']
+    contract['source_grounded'] = True
+    contract['source_role_ledger']['source_actor_registry'] = registry
+    payload['beat'] = ['哥哥吃零食，妹妹放下书走过来。']
+    raw = '哥哥昭昭吃零食，妹妹灿灿放下书，两人在桌边拿纸巾。' * 2
+    monkeypatch.setattr(gc, 'gold_chat_source_text', lambda value: raw)
+    monkeypatch.setattr(gc, '_failed_contract_source_conflicts', lambda *a: [])
+    monkeypatch.setattr(scene, 'normalize_payload_tokens', lambda p: (deepcopy(p), []))
+    monkeypatch.setattr(scene, 'scene_contract_reuse_issues', lambda c: [])
+    monkeypatch.setattr(scene, 'validate_scene', lambda c: [])
+    monkeypatch.setattr(gc, 'complete_request_premises', lambda c, units, **k: (c, units, []))
+    monkeypatch.setattr(gc, '_validate_source_seed_binding', lambda *a: None)
+    seen = []
+    def audit(value, **kwargs):
+        seen.append(deepcopy(kwargs['h3']))
+        if not accepted:
+            raise llm.SourceRejected('actual source action was transferred')
+        return {'audit': {'pass': True}}
+    monkeypatch.setattr(gc, '_audit_rebuilt_source_mapping', audit)
+    # Force a projection even in the legacy/no-registry control, to inspect H4 input.
+    original = source_record.align_execution_plan
+    def project(c, units):
+        aligned, diagnostic = original(c, units)
+        return aligned, diagnostic or {'diagnostic_only': True}
+    monkeypatch.setattr(source_record, 'align_execution_plan', project)
+    writes = []
+    monkeypatch.setattr(gc.repo_gold_story, 'patch_story_payload', lambda gid, patch: writes.append(deepcopy(patch)))
+    if accepted:
+        result = gc._rebuild_h3a_h3b_on_convert(row)
+        assert result['payload']['dialogue_seed'] == seed
+        assert len(writes) == 1
+    else:
+        with pytest.raises(llm.SourceRejected, match='actual source action'):
+            gc._rebuild_h3a_h3b_on_convert(row)
+        assert writes == []
+    assert len(seen) == 1
+    if canonical or registry:
+        assert seen[0]['beat'] == payload['beat']
+        assert seen[0]['conflict_core'] == row.get('conflict_core', '')
+    else:
+        assert seen[0]['beat'][0].startswith('灿灿吃零食，昭昭')
+        assert seen[0]['conflict_core'] == ''

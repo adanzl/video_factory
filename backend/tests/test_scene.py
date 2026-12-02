@@ -787,7 +787,9 @@ def test_banned_literals_allow_in_product_jiejie():
         scene_contract={"conflict": "抢玩具", "object": "布娃娃"},
     )
     assert "姐姐" not in out
-    assert "哥哥" in out and "妹妹" in out and "弟弟" in out
+    assert "哥哥" in out and "妹妹" in out
+    # 昭昭是产品内弟弟；不能把合法关系称呼继续列为站外禁词。
+    assert "弟弟" not in out
 
 
 def test_source_sibling_seniority_detection():
