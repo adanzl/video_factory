@@ -72,12 +72,13 @@ def _cancan_direct_ge_to_zhao(line: str, start: int) -> bool:
         return False
     if start > 0 and line[start - 1] in "表堂舅老":
         return False
-    if re.match(r"(?:昭昭[，,])?(?:你)?哥[，,！？吧呢啊]", line[start:]):
+    # A suffix in a nickname (e.g. 豆哥) is not a standalone sibling address.
+    head = re.split(r"[，,。！？!?；;…]", line[:start])[-1].strip()
+    tail = line[start + 1:]
+    if head in ("", "昭昭", "你", "昭昭你") and re.match(r"[，,！？吧呢啊]", tail):
         return True
-    if start == 0 and len(line) > start + 1 and line[start + 1] in "，,！？":
-        return True
-    window = line[max(0, start - 2) : start + 3]
-    return bool(re.search(r"叫你?哥", window))
+    return bool(re.search(r"(?:叫|喊|称|称呼)你(?:为|作|做)?$", head))
+
 
 
 def _bound_sibling_reference(line: str, start: int, token: str) -> bool:

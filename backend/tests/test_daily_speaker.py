@@ -642,3 +642,21 @@ def test_character_address_errors_bind_named_target(row):
 def test_character_address_errors_preserve_valid_and_third_party(line):
     from app.services.daily_story.speaker import collect_character_address_errors
     assert collect_character_address_errors([{"speaker": "昭昭", "line": line}]) == []
+
+
+@pytest.mark.parametrize("line", [
+    "再改口叫我豆哥！", "不叫豆哥，把你脑袋打开花！", "豆哥，你先说。",
+    "我刚才叫的是豆哥，不是你。", "叫我山哥吧！", "我表哥，你认识的。",
+])
+def test_single_ge_nickname_is_not_direct_sibling_address(line):
+    from app.services.daily_story.speaker import sibling_address_violations
+    assert sibling_address_violations("灿灿", line) == []
+
+
+@pytest.mark.parametrize("line", [
+    "哥，你别装可怜！", "昭昭，哥，你先说。", "我就叫你哥。",
+    "豆哥说完了，哥，你也说。", "我喊你哥，你应不应？", "哥哥，你听我说。",
+])
+def test_nickname_elsewhere_does_not_hide_wrong_direct_sibling_address(line):
+    from app.services.daily_story.speaker import sibling_address_violations
+    assert sibling_address_violations("灿灿", line)
