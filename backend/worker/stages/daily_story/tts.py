@@ -8,6 +8,8 @@ import gevent
 import gevent.pool
 from app.config import get_settings
 from app.quality.quality_mgr import apply_quality_checks, check_tts_audio
+from app.quality.source_duration import source_audio_min_duration, source_cues_complete
+from app.quality.models import QualityReport
 from app.repositories import repo_job_log, repo_job, repo_segment
 from app.services.tts.audio_analysis import analyze_loudness, analyze_silence, normalize_loudness
 from app.services.tts.tts_mgr import tts_mgr, SubtitleCue
@@ -156,8 +158,13 @@ class DailyTtsStage(StageExecutor):
             from app.services.job.job_fill import clear_downstream_media, skip_complete_tts, take_script_rebuilt
             if take_script_rebuilt(ctx):
                 clear_downstream_media(ctx.media_dir)
-            elif skip_complete_tts(ctx, self.name):
-                return
+            else:
+                with atomic():
+                    kept_job = repo_job.get_job(ctx.job['id'])
+                    kept_segments = repo_segment.list_segments(ctx.job['id'])
+                # Recheck source cues and quality while reusing the existing clips.
+                if source_audio_min_duration(kept_job, kept_segments) is None and skip_complete_tts(ctx, self.name):
+                    return
         with atomic():
             job = repo_job.get_job(ctx.job['id'])
             segments = repo_segment.list_segments(ctx.job['id'])
@@ -207,6 +214,10 @@ class DailyTtsStage(StageExecutor):
             result['subtitle_cues'],
             script_segments=script['segments'],
         )
+        min_audio_duration = source_audio_min_duration(job, segments)
+        tts_report = check_tts_audio(result['audio_path'], sum(timeline_durations), subtitle_cues=result['subtitle_cues'], segments=segments, loudness=loudness, silence=silence, min_duration_sec=min_audio_duration)
+        if min_audio_duration is not None and not source_cues_complete(segments, result['subtitle_cues']):
+            tts_report = QualityReport(level='major', step='tts', fail_stage='tts', details={'reason': 'source dialogue subtitle cues incomplete'})
         with atomic():
             for seg, duration in zip(segments, timeline_durations, strict=True):
                 patch: dict = {'duration_sec': duration}
@@ -230,7 +241,7 @@ class DailyTtsStage(StageExecutor):
                 f"cues={len(result['subtitle_cues'])}, motion_timing={n_motion}, "
                 f"lufs={loudness.integrated_lufs}, max_silence={silence.max_gap_sec:.2f}s",
             )
-            apply_quality_checks(ctx.job['id'], self.name, {'tts': check_tts_audio(result['audio_path'], sum(timeline_durations), subtitle_cues=result['subtitle_cues'], segments=segments, loudness=loudness, silence=silence)}, existing_report=job.get('quality_report'))
+            apply_quality_checks(ctx.job['id'], self.name, {'tts': tts_report}, existing_report=job.get('quality_report'))
 
     def _persist_speaker_configs(self, job_id: int, configs: dict) -> None:
         with atomic():

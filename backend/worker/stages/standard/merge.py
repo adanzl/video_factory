@@ -2,6 +2,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 from app.quality.quality_mgr import apply_quality_checks, check_merged_video
+from app.quality.source_duration import source_audio_min_duration
 from app.repositories import repo_job_log, repo_job, repo_segment
 from app.services.tts.audio_analysis import analyze_loudness
 from app.services.media.ffmpeg_utils import ffmpeg_hwaccel_config_summary, probe_duration
@@ -48,6 +49,11 @@ class MergeStage(StageExecutor):
             repo_job_log.append_log(ctx.job['id'], self.name, f"subtitle burn={('on' if subtitle['enabled'] else 'off')}")
             repo_job_log.append_log(ctx.job['id'], self.name, f"xfade transition={xfade['transition']} duration_sec={xfade['duration_sec']}")
         result = media_mgr.merge_final(media_dir=ctx.media_dir, segments=segments, audio_path=Path(job['audio_path']), subtitle_path=Path(job['subtitle_path']) if job.get('subtitle_path') else None, intro_path=intro_path, end_path=end_path, bgm_path=bgm_path, bgm_volume_db=float(bgm['volume_db']), burn_subtitles=bool(subtitle['enabled']), xfade_duration_sec=float(xfade['duration_sec']), xfade_transition=str(xfade['transition']))
+        final_min_duration = None
+        if source_audio_min_duration(job, segments) is not None:
+            audio_duration = probe_duration(Path(job['audio_path']))
+            intro_duration = probe_duration(intro_path) if intro_path else 0.0
+            final_min_duration = max(0.5, audio_duration + intro_duration - 0.25)
         loudness = analyze_loudness(result.final_path)
         duration = probe_duration(result.final_path)
         cost_time = time.perf_counter() - started
@@ -57,4 +63,4 @@ class MergeStage(StageExecutor):
                 updates['intro_path'] = str(intro_path.resolve())
             repo_job.update_job(ctx.job['id'], **updates)
             repo_job_log.append_log(ctx.job['id'], self.name, f"final at {result.final_path}, lufs={loudness.integrated_lufs}, cost_time={updates['final_path']['cost_time']}s")
-            apply_quality_checks(ctx.job['id'], self.name, {'final': check_merged_video(result.final_path, loudness=loudness)}, existing_report=job.get('quality_report'))
+            apply_quality_checks(ctx.job['id'], self.name, {'final': check_merged_video(result.final_path, loudness=loudness, min_duration_sec=final_min_duration)}, existing_report=job.get('quality_report'))
