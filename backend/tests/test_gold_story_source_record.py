@@ -1097,3 +1097,19 @@ def test_reviewed_correction_still_rejects_omitted_key_voice(transport):
         source.save_reviewed({}, original, corrected,
             observations=[{'original_time_sec': 2, 'observation': '只听到明确要求但目录漏登记发话者'}])
     assert not (Path(media['prepared_path']).parent / (source.VERSION + '.reviewed.json')).exists()
+
+
+@pytest.mark.parametrize("actor", ["妈妈", "爸爸"])
+def test_cast_note_preserves_nonparent_source_identity_despite_parent_actor_label(actor):
+    ledger = {"roles": {"S1": {"kind": "adult_other", "description": "在座位上的成年人", "entity_type": "human"}}}
+    note = source.cast_note(ledger, {"S1": actor})
+    assert "来源类型adult_other" in note
+    assert "不能据演员名新增父母关系" in note
+    assert f"由{actor}（成年演员）承接" in note
+
+
+def test_cast_note_keeps_unknown_source_identity_uncertain():
+    ledger = {"roles": {"S1": {"kind": "unknown", "description": "画外发话者", "entity_type": "human"}}}
+    note = source.cast_note(ledger, {"S1": "妈妈"})
+    assert "来源类型unknown" in note
+    assert "来源类型parent" not in note

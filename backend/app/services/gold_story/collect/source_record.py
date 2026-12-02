@@ -317,7 +317,10 @@ def cast_note(ledger: dict[str, Any], cast: dict[str, str]) -> str:
     for owner, actor in cast.items():
         role = ledger["roles"][owner]
         age = "成年演员" if actor in {"爸爸", "妈妈"} else "儿童演员"
-        rows.append(f"{owner}（{role.get('description') or role.get('appearance') or role['kind']}）由{actor}（{age}）承接")
+        identity = f"来源类型{role['kind']}"
+        if role['kind'] == 'adult_other':
+            identity += "，普通成年功能角色，不能据演员名新增父母关系"
+        rows.append(f"{owner}（{role.get('description') or role.get('appearance') or role['kind']}；{identity}）由{actor}（{age}）承接")
     note = "实际演员绑定：" + "；".join(rows) + "。演员标签不改变来源身份及亲属权限，不另加站外演员或原片未发生的发言。"
     aliases = child_dialogue_aliases(ledger, cast)
     if aliases:

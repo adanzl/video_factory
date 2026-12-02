@@ -335,3 +335,34 @@ def test_public_request_boundary_still_checks_real_private_reply_in_same_call(mo
     assert '向他人发出的原有请求' in llm._SINGLE_CHILD_DIALOGUE_RULES
     assert '原有公共请求、数量/价格读数' in seen[0]
     assert '自己的日常行为' in seen[0]
+
+
+@pytest.mark.parametrize('canonical', [True, False])
+def test_source_actor_budget_matches_final_plan_without_claiming_audio_approval(monkeypatch, canonical):
+    source, rows, cast = audio_parent_source()
+    source.pop('original_audio')
+    source['roles']['S2']['kind'] = 'adult_other'
+    source['source_actor_registry'] = canonical
+    # Use two actual child speakers so this fixture isolates the adult budget.
+    source['roles']['S3'] = {**source['roles']['S1'], 'id': 'S3', 'description': '另一位提问孩子'}
+    cast['S3'] = '灿灿'
+    for turn in source['turns']:
+        if turn['id'] == 3:
+            turn['role'] = 'S3'
+    rows[2]['speaker'] = '灿灿'
+    contract = {'source_grounded': True, 'source_role_ledger': source, 'source_role_cast': cast,
+                'mom_lines_max': 1, 'characters': ['昭昭','灿灿','妈妈'], 'location': '客厅',
+                'beat_chain': [{'speaker': row['speaker'], 'min_turns': 1, 'intent': row['intent']} for row in rows]}
+    calls = []
+    def respond(*args, **kwargs):
+        calls.append(1)
+        return {'dialogue_seed': rows, 'dialogue_confidence': .9}
+    monkeypatch.setattr(llm, '_chat_json', respond)
+    if canonical:
+        result = llm.build_dialogue_seed(story_raw='陌生成年人的三条已有发言，身份不是孩子家长。', h3={}, scene_contract=contract)
+        assert result['dialogue_seed'] == rows and len(calls) == 1
+        assert 'source_parent_budget' not in contract
+    else:
+        with pytest.raises(llm.ContractBudgetReplanRequired):
+            llm.build_dialogue_seed(story_raw='没有规范来源身份的普通计划。', h3={}, scene_contract=contract)
+        assert len(calls) == 2

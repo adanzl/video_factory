@@ -1632,7 +1632,15 @@ _SOURCE_FACT_RULES = '账本entity_type非human者为动物/物品实体，保�
 
 
 
-_SOURCE_FACT_RULES += _SINGLE_CHILD_DIALOGUE_RULES
+_SOURCE_STAGE_SETTING_RULES = (
+    "可拍舞台设定与原片事实分开：既有改编规则允许不改变机制的中性室内地点映射，"
+    "scene_contract.location/setting是改编拍摄锚点，不能仅因与原视频的非核心背景地点不同就判新增事实。"
+    "原始source/story_raw及证据仍保留实际地点，不能反写成原视频发生在映射后的房间。"
+    "若地点、路线、距离、门内外关系、车内等物理载体参与事件因果、台词或笑点，"
+    "或新舞台与必需动作道具及空间关系不相容，则不属于中性映射，仍须报告具体冲突。"
+    "不得以舞台映射为由变更行动者、去留、事实归属、亲属权限、条件、数字或结局。"
+)
+_SOURCE_FACT_RULES += _SINGLE_CHILD_DIALOGUE_RULES + _SOURCE_STAGE_SETTING_RULES
 
 
 def _fact_text_model() -> str:
@@ -2263,6 +2271,11 @@ def build_dialogue_seed(
     if len(seed) < (1 if material_plan or fact_material else SEED_MIN):
         raise ModelOutputError("H3b dialogue_seed too short")
     mom_max = max(0, int(contract.get("mom_lines_max") or 0))
+    if fact_material:
+        # Canonical source units include silent actions; use the same actor
+        # budget as final planning before the independent source/voice audits.
+        from app.services.gold_story.scene import resolve_parent_lines_budget
+        mom_max = resolve_parent_lines_budget(contract, mom_lines_max=mom_max)[0]
     if role_ledger:
         from .source_roles import verified_parent_budget
         budget = verified_parent_budget(seed, role_ledger, contract.get("source_role_cast"), "妈妈")
@@ -3096,6 +3109,7 @@ def _audit_story_fit_once(
                     '只输出JSON：{"missing_source_facts":[],"unsupported_output_facts":[],"core_event_supported":true或false,"repair_scope":"seed|contract|structure","core_event_reason":"通过只简述主体关键事实收束一致，失败简述具体差异"}。'
                     "任一差异数组非空必须false，确无差异才true；不强求通过，不复述全部相同事实。"
                 )
+                core_system += _SOURCE_STAGE_SETTING_RULES
                 core_options["model"] = _fact_text_model()
                 core_options["max_tokens"] = 4096
                 if core_payload.get("split_actor_units"):
