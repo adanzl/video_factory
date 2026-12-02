@@ -1323,3 +1323,37 @@ def test_natural_source_reaction_pruning_is_not_blocked_by_old_length_minimum(sh
     assert result is not None
     assert [slot['source_seed_ids'] for slot in result['gold_source_line_plan']] == expected
     assert {row['speaker'] for row in result['dialogue']} == {row['speaker'] for row in chat['dialogue']}
+
+
+@pytest.mark.parametrize("story_type", ["F", "G"])
+def test_scoring_keeps_canonical_mapping_and_bound_review_instead_of_stale_contract_note(monkeypatch, story_type):
+    from app.services.gold_story.gold_chat.source_structure import prepare_source_structure_review, verified_source_role_mapping
+    from app.services.gold_story.gold_chat.convert import _attach_gold_chat_structure_score
+    from app.services.gold_story.gold_chat import source_actions, expand
+    record, chat, result = fixture_data()
+    record["source"]["facts"][0]["kind"] = "spoken"
+    record["record_hash"] = source_record._content_hash(record)
+    chat.update(story_type=story_type, source_link_review=True,
+                gold_source_line_plan=[{"line": no, "speaker": row["speaker"], "role": "content", "source_seed_ids": [no], "beat": no}
+                                       for no, row in enumerate(chat["dialogue"], 1)])
+    contract = {"story_type": story_type, "source_grounded": True, "remap_note": "旧的非规范演员说明",
+                "source_role_ledger": source_record.compile_ledger(record),
+                "source_role_cast": {"S1": "妈妈", "S2": "昭昭", "S3": "灿灿"}, "mom_lines_max": 1,
+                "beat_chain": [{"speaker": row["speaker"], "intent": row["line"], "min_turns": 1} for row in chat["dialogue"]]}
+    row = {"title": "原片", "structure_type": story_type,
+           "payload": {"audit": {"pass": True}, "source_fact_record": record, "scene_contract": contract}}
+    calls = []
+    monkeypatch.setattr(source_actions, "ensure_source_action_projection", lambda *_: None)
+    monkeypatch.setattr(source_actions, "cached_source_action_projection", lambda *_: [])
+    monkeypatch.setattr(llm, "_fact_text_model", lambda: "deepseek-test")
+    def respond(*args, **kwargs):
+        calls.append(1)
+        return copy.deepcopy(result)
+    monkeypatch.setattr(llm, "_chat_json", respond)
+    monkeypatch.setattr(expand, "_chat_json", lambda *a, **k: pytest.fail("valid canonical proof must avoid another F/G template review"))
+    reviewed = prepare_source_structure_review(chat, row)
+    assert source_structure_evidence(reviewed) and len(calls) == 1
+    scored = _attach_gold_chat_structure_score(reviewed, row)
+    assert scored["source_role_mapping"] == verified_source_role_mapping(row)
+    assert source_structure_evidence(scored) is not None
+    assert len(calls) == 1
