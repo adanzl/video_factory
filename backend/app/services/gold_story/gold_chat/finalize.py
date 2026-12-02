@@ -343,6 +343,8 @@ def _try_terminal_sibling_adjacency_close(
 
 
 def _is_export_repairable(exc: BaseException) -> bool:
+    if getattr(exc, "retryable", None) is False:
+        return False
     if isinstance(exc, GoldChatAcceptanceIncomplete):
         return False
     if isinstance(exc, (GoldChatRepairableError, GoldChatLocalDuplicateBlocked)):
@@ -1303,6 +1305,10 @@ def run_gold_chat_final_acceptance(
     preserve_dialogue: bool = False,
 ) -> dict[str, Any]:
     """补字/改 speaker 完成后统一终验；未过则抛错，不写导出文件。"""
+    from app.services.daily_story.quality import gold_story_review_contract
+    from app.services.gold_story.gold_chat.repair import reject_completed_low_humor
+
+    reject_completed_low_humor(chat, review_contract=gold_story_review_contract(row, chat))
     if "_gold_link_review_raw" in row:
         chat = {**chat, "source_link_review": True, "source_raw": row["_gold_link_review_raw"]}
     contract = (row.get("payload") or {}).get("scene_contract") or {}
@@ -1406,7 +1412,24 @@ def run_gold_chat_final_acceptance(
             raise GoldChatLocalDuplicateBlocked(message, issues=local_block)
         raise error_type(message)
 
+    def reject_completed_review(review_result) -> None:
+        # The returned score belongs to the submitted body. Preserve its actual
+        # issues without claiming semantic acceptance or repairing a low score.
+        humor = review_result.humor
+        score = humor.get("funny_score") if isinstance(humor, dict) else None
+        from app.services.daily_story.quality import HUMOR_PUBLISH_MIN
+        if review_result.completed is not True or type(score) is not int or not 0 <= score < HUMOR_PUBLISH_MIN:
+            return
+        rejected = deepcopy(chat)
+        rejected.setdefault("quality", {})
+        stamp_gold_chat_acceptance_quality(rejected, review_issues=review_result.issues,
+            humor=humor, chatter_signals=[], semantic_pass=False,
+            review_contract=gold_story_review_contract(row, rejected),
+            downgraded_issues=review_result.downgraded)
+        reject_completed_low_humor(rejected, review_contract=gold_story_review_contract(row, rejected))
+
     review = run_export_semantic_review(theme, chat, beat_chain=beat_chain)
+    reject_completed_review(review)
     source_failures = [item for item in review.issues if item.get("source_audit_failed")]
     if review.completed and source_failures:
         raise GoldChatSemanticBlocked(
@@ -1420,6 +1443,7 @@ def run_gold_chat_final_acceptance(
 
         remaining_llm_time(reserve=8.0)
         review = run_export_semantic_review(theme, chat, beat_chain=beat_chain)
+        reject_completed_review(review)
         source_failures = [item for item in review.issues if item.get("source_audit_failed")]
         if review.completed and source_failures:
             raise GoldChatSemanticBlocked(
@@ -1678,6 +1702,10 @@ def run_gold_chat_final_acceptance_with_semantic_repair(
     )
     local_max = max(0, int(max_repairs))
 
+    from app.services.daily_story.quality import gold_story_review_contract
+    from app.services.gold_story.gold_chat.repair import reject_completed_low_humor
+    reject_completed_low_humor(chat, review_contract=gold_story_review_contract(row, chat))
+
     current = dict(chat)
     last_err: str | None = None
     attempt = 0
@@ -1766,6 +1794,8 @@ def run_gold_chat_final_acceptance_with_semantic_repair(
         except GoldChatAcceptanceIncomplete:
             raise
         except BaseException as exc:
+            if getattr(exc, "retryable", None) is False:
+                raise
             # If an internal bounded repair changed the body, retain that
             # actual failing version instead of the caller's original draft.
             if isinstance(exc, Exception) and getattr(exc, "candidate", None) is None:
@@ -2422,6 +2452,10 @@ def run_gold_chat_finalize(
     repair_budget: Any | None = None,
 ) -> tuple[dict[str, Any], int]:
     """归一化之后的终稿链路；返回 (chat, structure_score)。"""
+    from app.services.daily_story.quality import gold_story_review_contract
+    from app.services.gold_story.gold_chat.repair import reject_completed_low_humor
+    reject_completed_low_humor(chat, review_contract=gold_story_review_contract(row, chat))
+
     from app.services.gold_story.gold_chat.convert import (
         _attach_gold_chat_structure_score,
         _fix_chat_with_llm,

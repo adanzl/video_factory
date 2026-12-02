@@ -22,6 +22,7 @@ _GOLD_CHAT_ERROR_CLEAR_KEYS = (
     "gold_chat_review_pending_candidate",
     "gold_chat_failed_candidate",
     "gold_chat_candidate_contract",
+    "gold_chat_quality_rejection",
 )
 
 
@@ -75,6 +76,39 @@ def gold_chat_candidate_contract(row: dict[str, Any]) -> dict[str, Any]:
     return {"contract": gold_story_review_contract(row), "source_raw": gold_chat_source_text(row)}
 
 
+def gold_chat_terminal_humor_failure(row: dict[str, Any]):
+    """Honor an explicit native-result rejection only for its current canonical source."""
+    from app.services.daily_story.quality import HUMOR_PUBLISH_MIN, gold_story_review_contract, story_review_content_hash
+    from app.services.gold_story.gold_chat.repair import GoldChatHumorBelowMin, completed_humor_failure
+
+    payload = row.get("payload") or {}
+    record = payload.get("gold_chat_failed_candidate") or {}
+    candidate = (payload.get("gold_chat_review_pending_candidate")
+                 if payload.get("gold_chat_review_status") == "review_pending" else record.get("candidate"))
+    rejection = payload.get("gold_chat_quality_rejection")
+    if isinstance(rejection, dict):
+        canonical = payload.get("source_fact_record") or {}
+        score = rejection.get("funny_score")
+        reviewed = rejection.get("reviewed_content_hash")
+        if (rejection.get("reason_code") != "humor_below_min"
+                or rejection.get("automatic_retry") is not False
+                or type(score) is not int or not 0 <= score < HUMOR_PUBLISH_MIN
+                or not canonical.get("record_hash")
+                or rejection.get("source_record_hash") != canonical.get("record_hash")
+                or not isinstance(reviewed, str) or len(reviewed) != 64
+                or any(c not in "0123456789abcdef" for c in reviewed)
+                or not rejection.get("evidence_path")):
+            return None
+        # Never attach a different/fallback body as if it received this score.
+        if not isinstance(candidate, dict) or reviewed != story_review_content_hash(candidate):
+            candidate = None
+        return GoldChatHumorBelowMin(candidate=candidate, funny_score=score,
+            threshold=HUMOR_PUBLISH_MIN, evidence=rejection)
+    if isinstance(candidate, dict) and (not record or record.get("candidate_source", "current") == "current"):
+        return completed_humor_failure(candidate, review_contract=gold_story_review_contract(row, candidate))
+    return None
+
+
 def gold_chat_recovery(row: dict[str, Any]) -> dict[str, Any] | None:
     """候选、契约和恢复规则共同形成版本；只允许重审当前来源下的稳定候选。"""
     payload = row.get("payload") or {}
@@ -84,6 +118,11 @@ def gold_chat_recovery(row: dict[str, Any]) -> dict[str, Any] | None:
         candidate = (payload.get("gold_chat_failed_candidate") or {}).get("candidate")
     if not isinstance(candidate, dict) or not candidate.get("dialogue"):
         return None
+    terminal = gold_chat_terminal_humor_failure(row)
+    if terminal is not None:
+        return {"candidate": candidate, "revision": None, "reason": str(terminal),
+                "reason_code": terminal.reason_code, "retryable": False,
+                "funny_score": terminal.funny_score, "threshold": terminal.threshold}
     contract = payload.get("gold_chat_candidate_contract")
     if not isinstance(contract, dict):
         return {"candidate": candidate, "revision": None,
@@ -266,6 +305,9 @@ def gold_chat_failed_candidate_from_payload(
         "candidate_source": str(record.get("candidate_source") or "current"),
         "needs_manual_review": bool(record.get("needs_manual_review")),
     }
+    for key in ("reason_code", "retryable", "funny_score", "threshold", "evidence"):
+        if key in record:
+            out[key] = record[key]
     reason = str(record.get("failed_reason") or "").strip()
     if reason:
         out["error"] = reason
@@ -396,9 +438,13 @@ def record_gold_chat_failure(
     }
     if timing is not None:
         patch["gold_chat_last_timing"] = timing
+    terminal_humor = getattr(exc, "reason_code", None) == "humor_below_min"
+    if terminal_humor:
+        patch["gold_chat_review_pending_candidate"] = None
+        patch["gold_chat_review_status"] = "candidate_failed"
     candidate = getattr(exc, "candidate", None)
     candidate_source = "current"
-    if not isinstance(candidate, dict):
+    if not isinstance(candidate, dict) and not terminal_humor:
         # 异常未带候选时回退上一次失败候选仅作保险：它可能不是本次失败稿，
         # 故显式标出来源，避免人工误认。
         prev = payload.get("gold_chat_failed_candidate")
@@ -412,6 +458,8 @@ def record_gold_chat_failure(
                 exc, "gold_chat_candidate_contract", None,
             ) or gold_chat_candidate_contract(row)
         kind = str(getattr(exc, "candidate_review_status", "review_pending")).strip()
+        if terminal_humor:
+            kind = "failed"
         stored: dict[str, Any] = dict(candidate)
         raw_quality = stored.get("quality")
         quality: dict[str, Any] = (
@@ -431,9 +479,29 @@ def record_gold_chat_failure(
                 "failed_at": now,
                 "candidate_source": candidate_source,
                 "exported": False,
-                "needs_manual_review": True,
+                "needs_manual_review": not terminal_humor,
             }
             patch["gold_chat_review_pending_candidate"] = None
+            if terminal_humor:
+                diagnostics = getattr(exc, "diagnostics", {})
+                patch["gold_chat_failed_candidate"].update({
+                    "reason_code": "humor_below_min", "retryable": False,
+                    "funny_score": getattr(exc, "funny_score", None),
+                    "threshold": getattr(exc, "threshold", None),
+                    "evidence": diagnostics.get("evidence"),
+                })
+                canonical = payload.get("source_fact_record") or {}
+                if canonical.get("record_hash"):
+                    evidence = diagnostics.get("evidence") or {}
+                    patch["gold_chat_quality_rejection"] = {
+                        "reason_code": "humor_below_min",
+                        "funny_score": getattr(exc, "funny_score", None),
+                        "threshold": getattr(exc, "threshold", None),
+                        "reviewed_content_hash": quality.get("reviewed_content_hash"),
+                        "source_record_hash": canonical["record_hash"],
+                        "automatic_retry": False,
+                        "evidence_path": evidence.get("evidence_path") or "payload.gold_chat_failed_candidate.evidence",
+                    }
         else:
             # 修稿预算耗尽保留当前稳定候选供人工确认；不覆盖既有成功导出稿。
             quality["review_status"] = "review_pending"

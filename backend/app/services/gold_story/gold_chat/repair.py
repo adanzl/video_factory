@@ -12,6 +12,60 @@ logger = logging.getLogger(__name__)
 _FINAL_REPAIR_STAGES = frozenset({"final_acceptance", "final_semantic"})
 
 
+class GoldChatHumorBelowMin(ValueError):
+    """Completed humor review rejected this body; rewriting it is not an automatic retry."""
+
+    reason_code = "humor_below_min"
+    retryable = False
+    candidate_review_status = "failed"
+
+    def __init__(self, *, candidate: dict[str, Any] | None, funny_score: int,
+                 threshold: int, evidence: dict[str, Any]) -> None:
+        from copy import deepcopy
+
+        self.candidate = deepcopy(candidate)
+        self.funny_score = funny_score
+        self.threshold = threshold
+        self.diagnostics = {"reason_code": self.reason_code, "funny_score": funny_score,
+                            "threshold": threshold, "automatic_retry": False,
+                            "evidence": deepcopy(evidence)}
+        super().__init__(f"humor_below_min: 好笑分{funny_score}<{threshold}，已淘汰，禁止自动修稿或复评")
+
+
+def completed_humor_failure(
+    candidate: dict[str, Any], *, review_contract: dict[str, Any] | None = None,
+) -> GoldChatHumorBelowMin | None:
+    """Only a completed review bound to this exact body can terminate generation."""
+    from app.services.daily_story.quality import HUMOR_PUBLISH_MIN, story_review_content_hash
+
+    quality = candidate.get("quality")
+    if not isinstance(quality, dict) or quality.get("source_stale"):
+        return None
+    humor = quality.get("humor")
+    score = humor.get("funny_score") if isinstance(humor, dict) else None
+    if (type(score) is not int or not 0 <= score < HUMOR_PUBLISH_MIN
+            or quality.get("humor_pending") is not False
+            or quality.get("semantic_pending") is not False
+            or not quality.get("semantic_reviewed_at")):
+        return None
+    reviewed = quality.get("reviewed_content_hash")
+    if not reviewed or reviewed != story_review_content_hash(candidate, review_contract=review_contract):
+        return None
+    return GoldChatHumorBelowMin(candidate=candidate, funny_score=score,
+        threshold=HUMOR_PUBLISH_MIN, evidence={"reviewed_content_hash": reviewed,
+            "review_contract": quality.get("review_contract"),
+            "semantic_reviewed_at": quality["semantic_reviewed_at"], "humor": humor,
+            "completed": True})
+
+
+def reject_completed_low_humor(
+    candidate: dict[str, Any], *, review_contract: dict[str, Any] | None = None,
+) -> None:
+    failure = completed_humor_failure(candidate, review_contract=review_contract)
+    if failure is not None:
+        raise failure
+
+
 class GoldChatContractError(ValueError):
     """契约无法排成合法句槽，须修契约，不能重复调用填词。"""
 

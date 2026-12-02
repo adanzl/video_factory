@@ -591,6 +591,8 @@ def _stamp_pair_remap_note(
 
 def _is_retryable_draft_failure(exc: Exception) -> bool:
     """草稿失败是否值得重掷：修稿预算耗尽/篇幅驳回/校验不过，网络抖动也可重试。"""
+    if getattr(exc, "retryable", None) is False:
+        return False
     from app.services.gold_story.gold_chat.repair import GoldChatRepairExhausted
 
     if isinstance(exc, GoldChatRepairExhausted):
@@ -2536,6 +2538,10 @@ def review_gold_chat_candidate(
     cfg = config or Config()
     paths: dict[str, str] | None = None
     try:
+        from app.services.gold_story.gold_chat.status import gold_chat_terminal_humor_failure
+        terminal = gold_chat_terminal_humor_failure(row)
+        if terminal is not None:
+            raise terminal
         cancel_deadline = start_llm_deadline_timer()
         candidate, _, _ = remap_chat_kinship_metadata(candidate, theme=str(row.get("title") or sid))
         candidate["story_type"] = str(row.get("structure_type") or candidate.get("story_type") or "")
@@ -2668,6 +2674,10 @@ def convert_gold_chat(
         }
 
     try:
+        from app.services.gold_story.gold_chat.status import gold_chat_terminal_humor_failure
+        terminal = gold_chat_terminal_humor_failure(row)
+        if terminal is not None:
+            raise terminal
         cancel_deadline = start_llm_deadline_timer()
         _check_budget("契约准备")
         if gid_for_status > 0:
@@ -2697,6 +2707,9 @@ def convert_gold_chat(
             循环之外，甲重掷机器永远看不到它（实测 id49 因此一次都没重掷）。
             """
             nonlocal current_stage, last_candidate
+            from app.services.daily_story.quality import gold_story_review_contract
+            from app.services.gold_story.gold_chat.repair import reject_completed_low_humor
+            reject_completed_low_humor(chat_in, review_contract=gold_story_review_contract(row_in, chat_in))
             current_stage = "normalize_refine"
             _check_budget(current_stage)
             last_candidate = deepcopy(chat_in)
@@ -2855,6 +2868,8 @@ def convert_gold_chat(
                                  "duration_ms": round((time.perf_counter() - attempt_started) * 1000, 3),
                                  "candidate": deepcopy(last_candidate)})
                 finish_stage(current_stage)
+                if getattr(exc, "retryable", None) is False:
+                    raise
                 from app.services.gold_story.gold_chat.finalize import GoldChatAcceptanceIncomplete
 
                 if isinstance(exc, (LLMTimeBudgetExceeded, GoldChatAcceptanceIncomplete,
@@ -2922,6 +2937,8 @@ def convert_gold_chat(
                             )
                             break
                         except Exception as revise_exc2:
+                            if getattr(revise_exc2, "retryable", None) is False:
+                                raise
                             last_exc = revise_exc2
                             exc = revise_exc2
                             chat = revised_chat
