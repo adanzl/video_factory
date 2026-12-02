@@ -179,6 +179,53 @@ def trim_terminal_no_reply_rows(rows: list[Any] | None) -> tuple[list[Any], list
     return out, notes
 
 
+def _canonical_source_event_plan(contract: dict[str, Any]) -> bool:
+    """Recognize the program-supplied canonical event ledger before H3b alignment.
+
+    This grants no source/content approval: current record binding and completeness
+    still require the independent H4 and final validators. Model flags alone fail closed.
+    """
+    if (contract.get("source_grounded") is not True
+            or contract.get("material_plan") is True
+            or contract.get("source_execution_plan_version") == "seed_execution_v1"):
+        return False
+    ledger = contract.get("source_role_ledger")
+    if (not isinstance(ledger, dict) or ledger.get("version") != "source_facts_v1"
+            or ledger.get("source_actor_registry") is not True
+            or any(not isinstance(ledger.get(key), str)
+                   or re.fullmatch(r"[0-9a-f]{64}", ledger[key]) is None
+                   for key in ("source_hash", "evidence_hash"))):
+        return False
+    roles, turns = ledger.get("roles"), ledger.get("turns")
+    if not isinstance(roles, dict) or not roles or not isinstance(turns, list) or not turns:
+        return False
+    if any(not isinstance(role, dict) or role.get("id") != owner
+           or not isinstance(owner, str) or re.fullmatch(r"S[1-9][0-9]*", owner) is None
+           or role.get("kind") not in {"child", "parent", "adult_other", "unknown"}
+           for owner, role in roles.items()):
+        return False
+    for no, turn in enumerate(turns, 1):
+        if (not isinstance(turn, dict) or type(turn.get("id")) is not int or turn["id"] != no
+                or type(turn.get("source_line")) is not int or turn["source_line"] != no
+                or not isinstance(turn.get("quote"), str) or not turn["quote"].strip()
+                or turn.get("source_fact_kind") not in {
+                    "spoken", "observed", "reported_narration", "allegation", "denial"}):
+            return False
+        actors, performers = turn.get("fact_actor_ids"), turn.get("performer_ids")
+        if (not isinstance(actors, list) or not actors
+                or any(not isinstance(owner, str) or owner not in roles for owner in actors)
+                or not isinstance(performers, list)
+                or any(not isinstance(owner, str) or owner not in actors for owner in performers)):
+            return False
+    required, closing = ledger.get("required_source_lines"), ledger.get("closing_turn_ids")
+    if (not isinstance(required, list) or not required or not isinstance(closing, list) or not closing
+            or any(type(no) is not int or not 1 <= no <= len(turns) for no in required + closing)
+            or not set(closing).issubset(required)
+            or ledger.get("source_story") != "\n".join(turn["quote"] for turn in turns)):
+        return False
+    return True
+
+
 def normalize_scene_dialogue_beats(
     contract: dict[str, Any],
 ) -> tuple[dict[str, Any], list[str]]:
@@ -187,6 +234,8 @@ def normalize_scene_dialogue_beats(
         return contract, []
     chain = contract.get("beat_chain")
     if not isinstance(chain, list) or not chain:
+        return contract, []
+    if _canonical_source_event_plan(contract):
         return contract, []
     trimmed, removed = trim_terminal_no_reply_rows(chain)
     if not removed:
@@ -3496,6 +3545,8 @@ def normalize_beat_min_turns(
             declared.append(BEAT_MIN_TURNS_MIN)
     notes: list[str] = []
     total = sum(declared)
+    if _canonical_source_event_plan(contract):
+        min_total = BEAT_MIN_TURNS_MIN
     if total < min_total and any(v < BEAT_MIN_TURNS_MAX for v in declared):
         slot = 0
         while total < min_total:
@@ -4291,6 +4342,7 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
     execution_plan = (contract.get("source_execution_plan_version") == "seed_execution_v1"
                       and contract.get("source_grounded") is True
                       and (contract.get("source_role_ledger") or {}).get("source_actor_registry") is True)
+    natural_source = _canonical_source_event_plan(contract)
     chars = contract.get("characters") or []
     if not isinstance(chars, list) or not chars:
         errors.append("scene_contract_characters_empty")
@@ -4304,7 +4356,7 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
 
     if isinstance(chain, list):
         errors.extend(collect_character_address_errors(chain))
-    if not isinstance(chain, list) or len(chain) < (1 if material_plan or execution_plan else BEAT_CHAIN_MIN):
+    if not isinstance(chain, list) or len(chain) < (1 if material_plan or execution_plan or natural_source else BEAT_CHAIN_MIN):
         errors.append(
             f"beat_chain_too_short:"
             f"{len(chain) if isinstance(chain, list) else 0}"
@@ -4329,7 +4381,7 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
         # 归一化后每拍都带 min_turns；此时校验契约能否撑起正文最少句数。
         if not material_plan and not execution_plan and len(declared_turns) == len(chain):
             total_turns = sum(declared_turns)
-            if total_turns < DIALOGUE_TURNS_MIN:
+            if total_turns < DIALOGUE_TURNS_MIN and not natural_source:
                 errors.append(
                     f"beat_chain_turns_insufficient:"
                     f"{total_turns}<{DIALOGUE_TURNS_MIN}"
@@ -4344,7 +4396,7 @@ def validate_scene(contract: dict[str, Any] | None) -> list[str]:
         last = chain[-1] if chain else None
         if isinstance(last, dict):
             last_intent = str(last.get("intent") or last.get("beat") or "").strip()
-            if not material_plan and is_terminal_no_reply_intent(last_intent):
+            if not material_plan and not natural_source and is_terminal_no_reply_intent(last_intent):
                 errors.append("beat_chain_terminal_no_reply_not_dialogue")
     source_type = str(contract.get("source_type") or "").strip().lower()
     if source_type == "tutorial":
