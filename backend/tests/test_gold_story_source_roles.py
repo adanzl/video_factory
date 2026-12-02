@@ -317,3 +317,21 @@ def test_literal_compiler_never_rewrites_mixed_speakers_or_calls_a_model(monkeyp
 def test_literal_compiler_rejects_untraceable_source_plan(plan):
     with pytest.raises(llm.ModelOutputError):
         roles.build_ledger([{"text":"问"},{"text":"答"}], {**plan,"source_hash":"a"*64})
+
+
+
+def test_public_request_boundary_still_checks_real_private_reply_in_same_call(monkeypatch):
+    seen = []
+    unit = {'seed_id': 3, 'target_actor': '灿灿', 'intent_or_action': '关门', 'source_refs': [4]}
+    def chat(system, user, **kwargs):
+        seen.append(system)
+        return {'core_event_supported': False, 'core_event_reason': 'actual responsibility transferred',
+            'missing_source_facts': [], 'unsupported_output_facts': [],
+            'split_actor_checks': [{'seed_id': 3, 'target_actor': '灿灿', 'intent_or_action': '关门',
+                'kind': 'private_claim', 'supported': False, 'reason': 'actual responsibility transferred'}]}
+    monkeypatch.setattr(llm, '_chat_json', chat)
+    result = llm._core_chat_json('独立来源审核', '{}', split_actor_units=[unit])
+    assert len(seen) == 1 and result['core_event_supported'] is False
+    assert '向他人发出的原有请求' in llm._SINGLE_CHILD_DIALOGUE_RULES
+    assert '原有公共请求、数量/价格读数' in seen[0]
+    assert '自己的日常行为' in seen[0]

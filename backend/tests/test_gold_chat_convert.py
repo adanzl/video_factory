@@ -7798,3 +7798,66 @@ def test_same_speaker_rule_still_rejects_children_creative_and_reaction_rows(mod
                 'beat_chain': [{'speaker': who, 'intent': row['intent']} for row in rows]}
     assert any('同一说话人' in error for error in gex._validate_line_plan(rows,
         scene_contract=contract, beat_chain=contract['beat_chain'], target_lines=2, validate_intents=False))
+
+
+
+def _single_source_mainline_fixture():
+    speakers = ['爸爸', '昭昭', '灿灿', '昭昭', '昭昭', '昭昭', '爸爸', '爸爸', '爸爸', '爸爸', '爸爸', '昭昭']
+    seed = [{'speaker': who, 'intent': f'第{i}项既有不同对白。', 'material_kind': 'speech',
+             'source_refs': [i], 'addressee': '昭昭' if who == '爸爸' else '爸爸'}
+            for i, who in enumerate(speakers, 1)]
+    sc = {'story_type': 'J', 'source_grounded': True, 'characters': ['爸爸', '昭昭', '灿灿'],
+          'mom_lines_max': 0, 'dad_lines_max': 6, 'parent_lines_max': 6,
+          'source_role_cast': {'S1': '昭昭', 'S2': '爸爸'},
+          'source_role_ledger': {'source_actor_registry': True, 'roles': {
+              'S1': {'kind': 'child'}, 'S2': {'kind': 'parent'}}},
+          'beat_chain': [{'beat': i, 'min_turns': 1, **unit} for i, unit in enumerate(seed, 1)]}
+    return sc, seed
+
+
+def test_single_source_mainline_matches_existing_non_n_score_rule_without_new_reactions():
+    from copy import deepcopy
+    from app.services.daily_story.quality import _has_consecutive_sibling
+    sc, seed = _single_source_mainline_fixture();before = deepcopy((sc, seed))
+    plan, visuals = gex._source_material_skeleton(sc, sc['beat_chain'], seed)
+    assert len(plan) == 12 and not visuals and all(row['role'] == 'content' for row in plan)
+    assert [row['source_seed_ids'] for row in plan] == [[i] for i in range(1, 13)]
+    assert [(row['speaker'], row['intent'], row['addressee']) for row in plan] == [
+        (row['speaker'], row['intent'], row['addressee']) for row in seed]
+    assert not gex._validate_line_plan(plan, scene_contract=sc, beat_chain=sc['beat_chain'], target_lines=12, validate_intents=False)
+    body = [{'speaker': row['speaker'], 'line': row['intent']} for row in plan]
+    assert not _has_consecutive_sibling(body, story_type='J')
+    assert _has_consecutive_sibling(body, story_type='N')
+    assert (sc, seed) == before
+
+
+@pytest.mark.parametrize('mode', ['N', 'creative', 'two_original_children', 'balanced', 'missing_registry'])
+def test_single_source_mainline_does_not_extend_to_other_existing_cases(mode):
+    sc, seed = _single_source_mainline_fixture()
+    if mode == 'N': sc['story_type'] = 'N'
+    elif mode == 'creative': sc['source_grounded'] = False
+    elif mode == 'two_original_children':
+        sc['source_role_ledger']['roles']['S3'] = {'kind': 'child'}
+        sc['source_role_cast']['S3'] = '灿灿'
+    elif mode == 'balanced':
+        seed[5]['speaker'] = '灿灿';sc['beat_chain'][5]['speaker'] = '灿灿'
+    else: sc['source_role_ledger']['source_actor_registry'] = False
+    plan, _ = gex._source_material_skeleton(sc, sc['beat_chain'], seed)
+    assert not gex._source_single_child_mainline(sc, plan)
+    assert any(row['role'] == 'reaction' for row in plan)
+
+
+@pytest.mark.parametrize('mutation', ['extra_reaction', 'main_reaction', 'missing_content_reference'])
+def test_single_source_mainline_is_rechecked_on_actual_final_plan(mutation):
+    sc, seed = _single_source_mainline_fixture()
+    plan, _ = gex._source_material_skeleton(sc, sc['beat_chain'], seed)
+    if mutation == 'extra_reaction':
+        plan.insert(7, {'beat': 7, 'speaker': '灿灿', 'role': 'reaction', 'intent': '新增辅助行',
+                        'source_plan': True, 'source_seed_ids': []})
+        assert not gex._source_single_child_mainline(sc, plan)
+    elif mutation == 'main_reaction':
+        plan[4].update(role='reaction', source_seed_ids=[])
+    else:
+        plan[4]['source_seed_ids'] = []
+    assert any('同一说话人' in error for error in gex._validate_line_plan(plan,
+        scene_contract=sc, beat_chain=sc['beat_chain'], target_lines=len(plan), validate_intents=False))

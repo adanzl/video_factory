@@ -1843,13 +1843,34 @@ def _merge_line_plan_intents(
     ]
 
 
-def _source_parent_continuation(first: dict[str, Any], second: dict[str, Any]) -> bool:
-    """Existing parent speech may span lines without inventing a child's interruption."""
-    return (first.get("speaker") == second.get("speaker") in {"爸爸", "妈妈"}
+def _source_content_continuation(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    return (first.get("speaker") == second.get("speaker")
             and all(row.get("source_plan") is True and row.get("role") == "content"
                     and isinstance(row.get("source_seed_ids"), list) and row["source_seed_ids"]
                     and all(type(no) is int and no > 0 for no in row["source_seed_ids"])
                     for row in (first, second)))
+
+
+def _source_parent_continuation(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Existing parent speech may span lines without inventing a child's interruption."""
+    return first.get("speaker") in {"爸爸", "妈妈"} and _source_content_continuation(first, second)
+
+
+def _source_single_child_mainline(contract: dict[str, Any], rows: list[dict[str, Any]]) -> bool:
+    """Match the existing non-N, one-source-child scoring exception; never waive a penalty."""
+    from collections import Counter
+    from app.services.gold_story.collect.source_record import child_dialogue_aliases
+    kind = str(contract.get("story_type") or "").strip().upper()
+    ledger, cast = contract.get("source_role_ledger"), contract.get("source_role_cast")
+    if (not kind or kind == "N" or contract.get("source_grounded") is not True
+            or not isinstance(ledger, dict) or not isinstance(cast, dict)
+            or not child_dialogue_aliases(ledger, cast)):
+        return False
+    counts = Counter(row.get("speaker") for row in rows if row.get("speaker") in _KID_NAMES)
+    actual = {row.get("speaker") for row in rows if row.get("speaker") in _KID_NAMES
+              and row.get("role") == "content" and row.get("source_plan") is True
+              and isinstance(row.get("source_seed_ids"), list) and row["source_seed_ids"]}
+    return actual == set(_KID_NAMES) and min(counts.values()) == 1 and max(counts.values()) > 1
 
 
 def _validate_line_plan(
@@ -1885,13 +1906,17 @@ def _validate_line_plan(
         scene_contract, default_mom_lines_max=1
     )
     counts: dict[str, int] = {}
+    single_child_mainline = _source_single_child_mainline(scene_contract, plan)
     prev_speaker = ""
     prev_beat = 0
     for idx, row in enumerate(plan, 1):
         speaker = row["speaker"]
         if speaker not in allowed:
             errors.append(f"第{idx}句说话人「{speaker}」不在场")
-        if speaker == prev_speaker and not (idx > 1 and _source_parent_continuation(plan[idx - 2], row)):
+        if speaker == prev_speaker and not (idx > 1 and (
+                _source_parent_continuation(plan[idx - 2], row)
+                or (single_child_mainline and speaker in _KID_NAMES
+                    and _source_content_continuation(plan[idx - 2], row)))):
             errors.append(f"第{idx}句与第{idx - 1}句同一说话人")
         prev_speaker = speaker
         counts[speaker] = counts.get(speaker, 0) + 1
@@ -2246,15 +2271,22 @@ def _source_material_skeleton(
             continue
         if not rows:
             rows = [reaction(bid, owner, str(beats[bid - 1].get("intent") or ""))]
-        for row in rows:
-            if (plan and plan[-1]["speaker"] == row["speaker"]
-                    and not _source_parent_continuation(plan[-1], row)):
-                other = next((k for k in kids if k != row["speaker"]), "")
-                if not other:
-                    raise GoldChatContractError("perbeat: 素材单元之间没有合法的接话角色")
-                plan.append(reaction(int(plan[-1]["beat"]), other))
-            plan.append(row)
+        plan.extend(rows)
         si += count
+    # Decide from the complete declared source, not from the prefix seen so far.
+    single_child_mainline = _source_single_child_mainline(scene_contract, plan)
+    source_plan = plan
+    plan = []
+    for row in source_plan:
+        if (plan and plan[-1]["speaker"] == row["speaker"]
+                and not _source_parent_continuation(plan[-1], row)
+                and not (single_child_mainline and row["speaker"] in _KID_NAMES
+                         and _source_content_continuation(plan[-1], row))):
+            other = next((k for k in kids if k != row["speaker"]), "")
+            if not other:
+                raise GoldChatContractError("perbeat: 素材单元之间没有合法的接话角色")
+            plan.append(reaction(int(plan[-1]["beat"]), other))
+        plan.append(row)
     plan = _compact_source_skeleton(plan, scene_contract, visual_seed_ids=visual_seed_ids,
                                     source_units=seed if allow_source_compression else None)
     if not plan:
@@ -2293,6 +2325,8 @@ def _source_material_skeleton(
         i, first, second = pair
         bid = int(plan[i - 1]["beat"])
         plan[i:i] = [reaction(bid, first), reaction(bid, second)]
+    if single_child_mainline and not _source_single_child_mainline(scene_contract, plan):
+        raise GoldChatContractError("perbeat: 最终计划不再满足单孩主戏的一句辅助边界，须重排已有来源，不可用新增接话凑数")
     if len(plan) > chat_line_cap(str(scene_contract.get("story_type") or "")):
         raise GoldChatContractError("perbeat: 素材分句后超过类型句数上限")
     return plan, visual_units
