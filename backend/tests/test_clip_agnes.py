@@ -2068,7 +2068,7 @@ def _mouth_review(positions=("左侧", "右侧"), speaking=("右侧",), count=4)
     ]}, ensure_ascii=False)
 
 
-@pytest.mark.parametrize("kind", ["valid", "no_images", "incomplete", "missing_frame", "duplicate", "occluded", "unknown", "contradiction", "static_open", "bad_json", "bad_type"])
+@pytest.mark.parametrize("kind", ["valid", "no_images", "incomplete", "missing_frame", "duplicate", "occluded", "unknown", "state_change_without_speech", "static_open", "bad_json", "bad_type"])
 def test_mouth_recheck_requires_complete_consistent_evidence(kind):
     body = json.loads(_mouth_review())
     if kind == "no_images": body["can_see_images"] = False
@@ -2077,11 +2077,13 @@ def test_mouth_recheck_requires_complete_consistent_evidence(kind):
     if kind == "duplicate": body["people"][1]["position"] = "左侧"
     if kind == "occluded": body["people"][0]["mouth_states"][0] = "遮挡"
     if kind == "unknown": body["people"][0]["speaking_motion"] = None
-    if kind == "contradiction": body["people"][1]["speaking_motion"] = False
+    if kind == "state_change_without_speech": body["people"][1]["speaking_motion"] = False
     if kind == "static_open": body["people"][1]["mouth_states"] = ["张开"] * 4
     if kind == "bad_type": body["people"][0]["position"] = []
     content = "not JSON" if kind == "bad_json" else json.dumps(body)
-    assert _parse_mouth_recheck(content, 4) == (({"右侧"}, {"左侧", "右侧"}) if kind == "valid" else None)
+    expected = ({"右侧"}, {"左侧", "右侧"}) if kind == "valid" else None
+    if kind == "state_change_without_speech": expected = (set(), {"左侧", "右侧"})
+    assert _parse_mouth_recheck(content, 4) == expected
 
 
 @pytest.mark.parametrize("last_reply,expected", [
@@ -2137,7 +2139,7 @@ def test_failed_primary_has_only_one_independent_recheck(rechecked, expected):
                 provider._verify_mouth_motion([(0, 3, "左侧男孩", frames)], segment_index=1)
         else:
             assert provider._verify_mouth_motion([(0, 3, "左侧男孩", frames)], segment_index=1) is expected
-    recheck.assert_called_once_with(frames, expected_side="左侧")
+    recheck.assert_called_once_with(frames, expected_side="左侧", expected_role="男孩")
     assert recheck.call_args.args[0] is frames
     sample.assert_not_called()
 

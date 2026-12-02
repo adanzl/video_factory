@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import hashlib
 import logging
 import math
 import mimetypes
@@ -126,7 +127,7 @@ _CAMERA_ZOOM_RE = re.compile(
 _MOUTH_SPEAK_WINDOW_RE = re.compile(
     r"(?<![\d.\-])(?P<start>\d+(?:\.\d+)?)-(?P<end>\d+(?:\.\d+)?)秒"
     r"(?:"
-    r"(?P<side>左侧|中间|右侧)(?P<role>男孩|女孩|妈妈|爸爸)"
+    r"(?P<side>最左侧|最右侧|左中|右中|左侧|中间|右侧)(?P<role>男孩|女孩|妈妈|爸爸)"
     r"|"
     r"(?P<name>昭昭|灿灿|妈妈|爸爸)"
     r")"
@@ -147,21 +148,21 @@ _MOUTH_VERIFY_SYSTEM = (
     "逐人比较各帧嘴唇与下巴，只有可见的嘴部开合或口型变化才算说话迹象。"
     "静态张嘴、露齿微笑、嘴部形状不变，以及仅头部或身体移动，都不能据此判为说话。"
     "按人物之间的左右顺序标记身份，不按画面的三等分区域；两人时只有左侧和右侧，"
-    "三人按左中右标记，单人按其画面位置标记，人物移动时保持同一身份。"
+    "三人按左中右标记，四人依次标最左侧、左中、右中、最右侧；单人按其画面位置标记，人物移动时保持同一身份。"
     "多个人都有口型变化则答多人。"
     "画面清晰且所有人嘴部均无变化答无人；嘴部遮挡、模糊或证据不足答无法判断，不要猜测。"
-    "只回答「左侧」「中间」「右侧」「多人」「无人」或「无法判断」，不要输出任何其他内容。"
+    "只回答实际说话位置：左侧/中间/右侧/最左侧/左中/右中/最右侧，多人用顿号列出；无人或无法判断也可，不要输出其他内容。"
 )
 _MOUTH_RECHECK_SYSTEM = (
     "你是独立的视频口型复检员。只依据按时间顺序提供的图片，不知道台词或预期说话人。"
     "逐人检查跨帧嘴部开合，头部或身体移动、静态张嘴和露齿都不算说话。"
-    "必须列出全部人物；两人标左侧/右侧，三人标左侧/中间/右侧，单人按画面位置标记。"
-    "身份跨帧保持一致；人物遮挡、身份不明或嘴部不清晰时不能猜测。"
+    "必须列出全部人物，最多四人；两人标左侧/右侧，三人标左侧/中间/右侧，四人从左到右标最左侧/左中/右中/最右侧，单人按画面位置标记。"
+    "身份跨帧保持一致；每人须给role：男孩/女孩/妈妈/爸爸/unknown。按可见外貌识别：蓝衣超短发儿童为男孩，粉衣黑马尾儿童为女孩，米色上衣黑长发成年女性为妈妈，灰衣黑短发成年男性为爸爸；不确定用unknown，不能根据站位猜身份。人物遮挡、身份不明或嘴部不清晰时不能猜测。"
     "只输出JSON：{\"can_see_images\":true,\"complete\":true,\"people\":["
-    "{\"position\":\"左侧\",\"mouth_states\":[\"闭合\",\"张开\"],"
+    "{\"position\":\"左侧\",\"role\":\"男孩\",\"mouth_states\":[\"闭合\",\"张开\"],"
     "\"speaking_motion\":true,\"evidence\":\"具体跨帧变化\"}]}。"
     "mouth_states须逐帧列出，限闭合/微张/张开/露齿/遮挡/不清晰；"
-    "speaking_motion用true/false，无法判断用null。无法完整检查所有人时complete=false。"
+    "speaking_motion独立判断连续说话迹象，用true/false，无法判断用null。状态标签变化不等于说话；一次张嘴、笑容变化也可为false。静态嘴型不能报true。无法完整检查所有人时complete=false。"
 )
 _SUBTITLE_VERIFY_SYSTEM = (
     "你是视频抽帧质检员。这些图按时间顺序取自同一段图生视频。"
@@ -311,59 +312,89 @@ def _sample_verify_windows(
     return sampled
 
 
+_MOUTH_POSITIONS = {"左侧", "中间", "右侧", "最左侧", "左中", "右中", "最右侧"}
+_MOUTH_ROLES = {"男孩", "女孩", "妈妈", "爸爸"}
+
+
+class _MouthUnknowns(set[str]):
+    """Unclear pictures and inconsistent observations need different dispositions."""
+    def __init__(self) -> None:
+        super().__init__()
+        self.ambiguous: set[str] = set()
+
+
+def _mouth_expected_position(label: str) -> str | None:
+    return next((side for side in sorted(_MOUTH_POSITIONS, key=len, reverse=True)
+                 if label.startswith(side)), None)
+
+
 def _parse_speaking_sides(content: str) -> set[str] | None:
-    """只接受完整、明确的选边答案；解释、疑问或矛盾文本均属未知。"""
     text = (content or "").strip().strip("。．.！! 「」“”\"'")
     if text in {"无人", "都没有说话", "都没说话"}:
         return set()
-    if text in {"左侧", "中间", "右侧"}:
+    if text in _MOUTH_POSITIONS:
         return {text}
     if text in {"多人", "两者"}:
         return {"左侧", "右侧"}
-    if re.fullmatch(r"(?:左侧|中间|右侧)(?:[和与、](?:左侧|中间|右侧))+(?:都在说(?:话)?)?", text):
-        return set(re.findall(r"左侧|中间|右侧", text))
-    return None
+    pieces = re.split(r"[和与、]", re.sub(r"都在说(?:话)?$", "", text))
+    return set(pieces) if len(pieces) >= 2 and all(x in _MOUTH_POSITIONS for x in pieces) else None
 
 
 def _parse_mouth_observations(
-    content: str, frame_count: int,
+    content: str, frame_count: int, *, by_role: bool = False,
 ) -> tuple[set[str], set[str], set[str], bool] | None:
-    """保留逐人遮挡状态，区分不可判定与明确的说话人错位。"""
+    """Validate complete rows; keep one person's uncertainty separate from others."""
     try:
         body = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", content.strip()))
         if not isinstance(body, dict) or body.get("can_see_images") is not True or type(body.get("complete")) is not bool:
             return None
         people = body.get("people")
-        if not isinstance(people, list) or not 1 <= len(people) <= 3:
+        if not isinstance(people, list) or not 1 <= len(people) <= 4:
             return None
+        positions: set[str] = set()
         cast: set[str] = set()
         speaking: set[str] = set()
-        unknown: set[str] = set()
+        unknown = _MouthUnknowns()
         for person in people:
-            if not isinstance(person, dict):
+            if (not isinstance(person, dict)
+                    or not {"position", "mouth_states", "speaking_motion", "evidence"}.issubset(person)):
                 return None
-            side = person.get("position")
-            if side not in {"左侧", "中间", "右侧"} or side in cast:
+            position = person.get("position")
+            if position not in _MOUTH_POSITIONS or position in positions:
                 return None
-            states = person.get("mouth_states")
-            motion = person.get("speaking_motion")
-            evidence = person.get("evidence")
-            if (
-                not isinstance(states, list) or len(states) != frame_count
-                or any(not isinstance(state, str) or state not in {"闭合", "微张", "张开", "露齿", "遮挡", "不清晰", "无法判断"} for state in states)
-                or not isinstance(evidence, str) or not evidence.strip()
-            ):
+            positions.add(position)
+            side = position
+            role_unknown = False
+            if by_role:
+                role = person.get("role")
+                if role not in _MOUTH_ROLES | {"unknown"}:
+                    return None
+                role_unknown = role == "unknown"
+                side = f"unknown:{position}" if role_unknown else f"role:{role}"
+            if side in cast:
+                return None
+            states, motion, evidence = person.get("mouth_states"), person.get("speaking_motion"), person.get("evidence")
+            if (not isinstance(states, list) or len(states) != frame_count
+                    or any(not isinstance(state, str) or state not in {"闭合", "微张", "张开", "露齿", "遮挡", "不清晰", "无法判断"} for state in states)
+                    or not isinstance(evidence, str) or not evidence.strip()
+                    or (motion is not None and type(motion) is not bool)):
                 return None
             cast.add(side)
-            if any(state in {"遮挡", "不清晰", "无法判断"} for state in states):
-                if motion is not None:
-                    return None
+            obscured = any(state in {"遮挡", "不清晰", "无法判断"} for state in states)
+            contradictory = (obscured and motion is not None) or (motion is True and len(set(states)) == 1)
+            if contradictory or role_unknown or (motion is None and not obscured):
                 unknown.add(side)
-            elif type(motion) is not bool or motion != (len(set(states)) > 1):
-                return None
+                unknown.ambiguous.add(side)
+            elif role_unknown or obscured or motion is None:
+                unknown.add(side)
             elif motion:
                 speaking.add(side)
-        if len(cast) == 2 and cast != {"左侧", "右侧"}:
+        if len(positions) == 2 and positions != {"左侧", "右侧"}:
+            return None
+        if len(positions) == 3 and positions != {"左侧", "中间", "右侧"}:
+            return None
+        if len(positions) == 4 and positions not in (
+                {"最左侧", "左中", "右中", "最右侧"}, {"左侧", "中间", "右侧", "最右侧"}):
             return None
         return speaking, cast, unknown, body["complete"]
     except (ValueError, TypeError):
@@ -1858,8 +1889,27 @@ class AgnesClipProvider(ClipProvider):
             sides.update(observed)
         return sides
 
+    def _record_mouth_recheck_evidence(
+        self, reply: str, *, finish: str | None, frames: list[str], batch_index: int,
+        expected_side: str | None, expected_role: str | None, parsed: bool,
+    ) -> None:
+        job_id = getattr(self, "_active_job_id", None)
+        if not isinstance(job_id, int) or job_id <= 0:
+            return
+        try:
+            path = get_settings().root_dir / "data" / "media" / str(job_id) / "mouth-recheck-evidence.jsonl"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            record = {"at": datetime.now(timezone.utc).isoformat(), "batch_index": batch_index,
+                      "frame_hashes": [hashlib.sha256(frame.encode()).hexdigest() for frame in frames],
+                      "finish_reason": finish, "expected_side": expected_side, "expected_role": expected_role,
+                      "protocol_valid": parsed, "raw_reply": reply}
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except (OSError, TypeError, AttributeError):
+            logger.warning("mouth recheck evidence persistence failed", exc_info=True)
+
     def _recheck_mouth_motion(
-        self, frames: list[str], *, expected_side: str | None = None,
+        self, frames: list[str], *, expected_side: str | None = None, expected_role: str | None = None,
     ) -> set[str] | None:
         """OpenCode Go 独立复检一次；不用直连 DeepSeek，也不循环问到通过。"""
         if len(frames) < 2 or not get_settings().opencode_go_api_key:
@@ -1872,7 +1922,9 @@ class AgnesClipProvider(ClipProvider):
         uncertain = False
         expected_known_all = expected_side is not None
         unknown_sides: set[str] = set()
-        for batch in _vl_frame_batches(frames):
+        ambiguous = False
+        expected_identity = expected_side
+        for batch_index, batch in enumerate(_vl_frame_batches(frames)):
             self._raise_if_job_cancelled()
             try:
                 with llm_call_context(job_id=self._active_job_id, stage="mouth_recheck"):
@@ -1892,14 +1944,28 @@ class AgnesClipProvider(ClipProvider):
                 logger.warning("mouth recheck OpenCode Go unavailable (%s)", type(exc).__name__)
                 return None
             self._raise_if_job_cancelled()
-            parsed = _parse_mouth_observations(reply, len(batch)) if finish == "stop" else None
+            try:
+                body = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", reply.strip()))
+                rows = body.get("people") if isinstance(body, dict) else None
+                use_roles = isinstance(rows, list) and any(isinstance(row, dict) and "role" in row for row in rows)
+                # Four people cannot be matched to a legacy left/middle/right actor hint.
+                if isinstance(rows, list) and len(rows) == 4 and not use_roles and expected_role is not None:
+                    use_roles = True
+            except (ValueError, TypeError):
+                use_roles = False
+            expected_identity = f"role:{expected_role}" if use_roles and expected_role is not None else expected_side
+            parsed = _parse_mouth_observations(reply, len(batch), by_role=use_roles) if finish == "stop" else None
+            self._record_mouth_recheck_evidence(reply, finish=finish, frames=batch, batch_index=batch_index,
+                                                expected_side=expected_side, expected_role=expected_role,
+                                                parsed=parsed is not None)
             if parsed is None:
                 logger.warning("mouth recheck OpenCode Go evidence incomplete: %s", reply[:500])
                 return None
             observed, people, unknown, complete = parsed
+            ambiguous |= bool(getattr(unknown, "ambiguous", set()))
             uncertain |= not complete or bool(unknown)
             unknown_sides.update(unknown)
-            expected_known_all &= expected_side in people and expected_side not in unknown
+            expected_known_all &= expected_identity in people and expected_identity not in unknown
             if cast is not None and people != cast:
                 logger.warning("mouth recheck OpenCode Go cast changed across batches")
                 return None
@@ -1908,11 +1974,13 @@ class AgnesClipProvider(ClipProvider):
             logger.info("mouth recheck OpenCode Go evidence: %s", reply)
         if uncertain:
             # 可见的错误发言者优先；遮挡不等于静音，也不等于说话人错位。
-            wrong_speaker = expected_side is not None and bool(speaking - {expected_side})
-            missing_speech = expected_known_all and expected_side not in speaking
+            wrong_speaker = expected_identity is not None and bool(speaking - {expected_identity})
+            missing_speech = expected_known_all and expected_identity not in speaking
             if wrong_speaker or missing_speech:
                 return speaking
-            if expected_side is not None and cast and expected_side in cast and unknown_sides:
+            if ambiguous:
+                return None
+            if expected_identity is not None and cast and expected_identity in cast and unknown_sides:
                 return _MouthMotionNotApplicable(speaking)
             return None
         return speaking
@@ -1934,11 +2002,14 @@ class AgnesClipProvider(ClipProvider):
             question = (
                 "这些图按时间顺序取自同一段视频 "
                 f"{start:.1f}-{end:.1f} 秒。逐人对比跨帧嘴部变化，谁有说话口型变化？"
-                f"回答「左侧」「中间」「右侧」「多人」「无人」或「无法判断」。"
+                "按实际人数位置回答；四人依次为最左侧、左中、右中、最右侧；多人用顿号列出，无人或无法判断也可。"
             )
             with llm_call_context(resource=f"segment:{segment_index} window:{start:g}-{end:g}"):
                 sides = self._ask_vl_speaking_sides(question, frames)
-            expected_side = label[:2]
+            expected_side = _mouth_expected_position(label)
+            expected_role = next((role for role in _MOUTH_ROLES if label.endswith(role)), None)
+            if expected_side is None:
+                raise AgnesI2VError(f"clip {segment_index}: 口型质检未完成，无法识别预期人物位置")
             ok = sides == {expected_side}
             logger.info(
                 "clip %s mouth verify %.1f-%.1fs expect=%s vl=%s: %s",
@@ -1953,7 +2024,7 @@ class AgnesClipProvider(ClipProvider):
                 # 原样复用初检的 640px 抽帧，仅换独立模型，不放大、不重新抽帧。
                 # 遮挡/不清晰记为不适用；接口或证据格式错误仍保留候选待处理。
                 with llm_call_context(resource=f"segment:{segment_index} window:{start:g}-{end:g}"):
-                    rechecked = self._recheck_mouth_motion(frames, expected_side=expected_side)
+                    rechecked = self._recheck_mouth_motion(frames, expected_side=expected_side, expected_role=expected_role)
                 if rechecked is None:
                     raise AgnesI2VError(f"clip {segment_index}: 口型复检未完成，未取得完整有效证据")
                 if isinstance(rechecked, _MouthMotionNotApplicable):
@@ -1967,7 +2038,8 @@ class AgnesClipProvider(ClipProvider):
                         action="not_applicable", reason="mouth_occluded_or_unclear", attempt=1,
                     )
                     continue
-                ok = rechecked == {expected_side}
+                expected = {f"role:{expected_role}"} if any(x.startswith("role:") for x in rechecked) else {expected_side}
+                ok = rechecked == expected
                 logger.info(
                     "clip %s mouth recheck %.1f-%.1fs expect=%s opencode=%s: %s",
                     segment_index, start, end, label,
