@@ -1679,13 +1679,46 @@ _FACT_MATERIAL_SEED_SYSTEM = (
 ) + _SOURCE_ADAPTATION_RULES
 
 
+_H3B_ASSIGNED_PUBLIC_SPEECH_RULES = (
+    "【既定公开发言边界】仅在scene_contract已明确分配且完整来源支持时，"
+    "普通公开问题或感叹可由另一孩子承接，保留原问题对象和事实所有者；"
+    "演员标签爸爸/妈妈本身不赋予该普通发言监护权限。"
+    "这不是新增提问，也不允许自行增加另一孩的反应或更换未分配的发言。"
+    "父母专属身份、监护权、训导、指令与私有体验仍归原角色；"
+    "被亲吻、受罚、责任、物权、本人确认和实际动作不能随公开发言迁移。"
+    "SC分配只是待审计划，不是来源批准；实际seed仍须fresh H4独立事实审核，"
+    "后续完整性、语义和质量门槛不变。若SC不受来源支持，应报告冲突，不能补事实或静默改派。"
+)
+
+
+def _has_assigned_source_kids(contract: dict[str, Any]) -> bool:
+    ledger = contract.get("source_role_ledger")
+    return (contract.get("source_grounded") is True
+            and isinstance(ledger, dict) and ledger.get("source_actor_registry") is True
+            and contract.get("material_plan") is not True
+            and {beat.get("speaker") for beat in contract.get("beat_chain") or []
+                 if isinstance(beat, dict) and beat.get("speaker") in {"昭昭", "灿灿"}} == {"昭昭", "灿灿"})
+
+
+def _assigned_source_seed_system() -> str:
+    # Qualify the generic identity rules only in H3b's already allocated plan.
+    # Collection and independent H4 keep their existing source/ownership rules.
+    system = _FACT_MATERIAL_SEED_SYSTEM
+    for old, new in (
+        ("原片一句问题只保留原发起者", "原片已有问题按SC明确分配保留提问对象与事实主体"),
+        ("家长原有发言仍归家长；", "父母专属身份、监护权、训导与指令仍归原角色；"),
+        ("原家长发言仍归家长。", "原家长专属身份、监护权和指令仍归原角色。"),
+        ("不能借共享绑定转移家长发言或新增剧情。", "不能借共享绑定转移父母专属身份、监护权、指令、私有体验或新增剧情。"),
+    ):
+        system = system.replace(old, new)
+    return system + _H3B_ASSIGNED_PUBLIC_SPEECH_RULES
+
+
 def _source_seed_system(contract: dict[str, Any]) -> str:
     ledger = contract.get("source_role_ledger")
     if contract.get("source_grounded") is True and isinstance(ledger, dict) and ledger.get("source_actor_registry") is True:
-        assigned_children = {beat.get("speaker") for beat in contract.get("beat_chain") or []
-                             if isinstance(beat, dict) and beat.get("speaker") in {"昭昭", "灿灿"}}
-        if contract.get("material_plan") is not True and assigned_children == {"昭昭", "灿灿"}:
-            return _FACT_MATERIAL_SEED_SYSTEM + (
+        if _has_assigned_source_kids(contract):
+            return _assigned_source_seed_system() + (
                 "【既定两孩分工】本次scene_contract.beat_chain已将来源已有的对白功能分给两孩，"
                 "你只落实这份分工，不再独立重分角色，也不为交替或凑人数更换现有素材的speaker/addressee。"
                 "按source_refs和实际含义对应已有拍，保留对应拍的实际目标演员和受话人；同一来源事实内的不同问答不能混同。"
@@ -2360,7 +2393,8 @@ def build_dialogue_seed(
             return build_dialogue_seed(story_raw=story_raw, h3=h3, scene_contract=contract,
                 video_title=video_title, source_transcript=source_transcript, _child_split_repaired=True,
                 source_feedback=source_feedback + "\n【双孩素材分配返修，只此一次】保留原孩子所有不同对白意图与问答顺序，"
-                    "把其已有素材单元自然分给昭昭、灿灿；不增加旁观空话或新事实，不转移家长台词。"
+                    + (_H3B_ASSIGNED_PUBLIC_SPEECH_RULES if _has_assigned_source_kids(contract) else
+                       "把其已有素材单元自然分给昭昭、灿灿；不增加旁观空话或新事实，不转移家长台词。") +
                     "按发言功能和上下文分配，不按奇偶行换人。责任、受伤、既有经历、物权与第一人称认错仍归原当事人；"
                     "另一孩子可承接原有共享观察、评价、请求或现有独立分句，不能冒认他人的私有经历。"
                     "上一版实际种子：" + json.dumps(seed, ensure_ascii=False))

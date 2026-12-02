@@ -573,7 +573,7 @@ def test_formal_source_seed_uses_fact_material_protocol_and_preserves_action_typ
     def chat(system,user,**kwargs):
         calls.append(system)
         assert system==llm._source_seed_system(contract)
-        assert system.startswith(llm._FACT_MATERIAL_SEED_SYSTEM)
+        assert system.startswith(llm._assigned_source_seed_system())
         assert "【既定两孩分工】" in system
         return {"dialogue_seed":copy.deepcopy(rows),"dialogue_confidence":.9}
     monkeypatch.setattr(llm,"_chat_json",chat);monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
