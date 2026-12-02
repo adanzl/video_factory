@@ -44,6 +44,10 @@ def parent_line_looks_preachy(line: str) -> bool:
     # Asking someone to report what happened is ordinary interaction, not
     # instruction. Keep other preaching markers and actual 教 usages intact.
     speech = re.sub(r"告诉(?:我(?:们)?|妈妈|爸爸|大家)", "", text)
+    # Relaying an existing message to a third person is the same interaction
+    # whether the recipient is named 妈妈 or referred to as 她. Other clauses
+    # still undergo the ordinary preaching check below.
+    speech = re.sub(r"(?:去|帮我|替我|代我)告诉(?:他(?:们)?|她(?:们)?)", "", speech)
     speech = re.sub(
         r"(?:谁|有人|没有人|没人)[^，,。！？?!：:]{0,6}告诉(?:你(?:们)?|他(?:们)?|她(?:们)?|昭昭|灿灿)",
         "", speech,

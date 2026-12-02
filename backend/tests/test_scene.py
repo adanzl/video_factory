@@ -2592,3 +2592,18 @@ def test_free_seed_retains_existing_spoken_template_cleanup():
     from app.services.gold_story.scene import looks_like_narration_line
     prepared=_prepare_expansion_seed([{"speaker":"昭昭","intent":"抽抽搭搭抹眼泪，瞪灿灿一眼不说话。"}],source_grounded=False,structure_type="N",k_close_mode="")
     assert not looks_like_narration_line(prepared[0]["intent"])
+
+
+@pytest.mark.parametrize('line,expected', [
+    ('我做不来，只吃得来妈妈做的饭，去告诉她。', False),
+    ('你去告诉他，我今天不吃饭了。', False),
+    ('帮我告诉她们，饭已经做好了。', False),
+    ('替我告诉他，这次不用等我。', False),
+    ('去告诉她，孩子应该听话。', True),
+    ('你去告诉他，记住我说的话。', True),
+    ('去告诉她怎么教孩子。', True),
+    ('我告诉你，你应该听大人的。', True),
+])
+def test_parent_relay_pronoun_is_not_automatically_a_lecture(line, expected):
+    from app.services.gold_story.scene import parent_line_looks_preachy
+    assert parent_line_looks_preachy(line) is expected

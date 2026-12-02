@@ -7746,3 +7746,55 @@ def test_canonical_planning_errors_do_not_fall_back_to_unaudited_old_plan(monkey
     with pytest.raises(llm.ModelOutputError, match='provider planning failure'):
         gc._rebuild_h3a_h3b_on_convert(row)
     assert writes == [] and row == before
+
+
+@pytest.mark.parametrize('speaker', ['爸爸', '妈妈'])
+@pytest.mark.parametrize('source', [True, False])
+@pytest.mark.parametrize('role', ['content', 'reaction'])
+def test_parent_continuation_requires_two_actual_source_content_rows(speaker, source, role):
+    first = {'speaker': speaker, 'source_plan': source, 'role': role, 'source_seed_ids': [1]}
+    second = {'speaker': speaker, 'source_plan': True, 'role': 'content', 'source_seed_ids': [2]}
+    assert bool(gex._source_parent_continuation(first, second)) is (source and role == 'content')
+    if source and role == 'content':
+        for key, value in [('speaker', '昭昭'), ('source_seed_ids', []), ('source_seed_ids', [True]),
+                           ('source_seed_ids', [0]), ('source_plan', 'true')]:
+            assert not gex._source_parent_continuation({**first, key: value}, second)
+
+
+def test_parent_continuous_source_units_do_not_expand_nineteen_slots_into_thirty():
+    from copy import deepcopy
+    speakers = ['爸爸'] * 3 + ['昭昭', '爸爸', '灿灿'] + ['爸爸'] * 3 + ['昭昭', '灿灿'] + ['爸爸'] * 8
+    seed = [{'speaker': who, 'intent': f'这是第{i}项已有不同发言。', 'material_kind': 'speech',
+             'addressee': '昭昭' if who == '爸爸' else '爸爸', 'source_refs': [i]}
+            for i, who in enumerate(speakers, 1)]
+    contract = {'source_grounded': True, 'story_type': 'J', 'characters': ['爸爸', '昭昭', '灿灿'],
+                'mom_lines_max': 0, 'dad_lines_max': 15, 'parent_lines_max': 15,
+                'beat_chain': [{'beat': i, 'min_turns': 1, **unit} for i, unit in enumerate(seed, 1)]}
+    before = deepcopy((contract, seed))
+    plan, visuals = gex._source_material_skeleton(contract, contract['beat_chain'], seed)
+    assert len(plan) == 19 and visuals == []
+    assert all(item['role'] == 'content' for item in plan)
+    assert [item['source_seed_ids'] for item in plan] == [[i] for i in range(1, 20)]
+    assert [(item['speaker'], item['intent'], item['addressee']) for item in plan] == [
+        (item['speaker'], item['intent'], item['addressee']) for item in seed]
+    assert not gex._validate_line_plan(plan, scene_contract=contract,
+        beat_chain=contract['beat_chain'], target_lines=19, validate_intents=False)
+    # Existing parent quotas remain hard: this is not a budget exemption.
+    tight = {**contract, 'beat_chain': [], 'dad_lines_max': 11, 'parent_lines_max': 11}
+    assert any('上限' in error for error in gex._validate_line_plan(plan, scene_contract=tight,
+        beat_chain=contract['beat_chain'], target_lines=19, validate_intents=False))
+    assert (contract, seed) == before
+
+
+@pytest.mark.parametrize('mode', ['child', 'creative_parent', 'parent_reaction'])
+def test_same_speaker_rule_still_rejects_children_creative_and_reaction_rows(mode):
+    who = '昭昭' if mode == 'child' else '爸爸'
+    rows = [{'beat': 1, 'speaker': who, 'intent': '这是第一项原有内容。', 'role': 'content',
+             'source_plan': mode != 'creative_parent', 'source_seed_ids': [1]},
+            {'beat': 2, 'speaker': who, 'intent': '这是第二项不同内容。',
+             'role': 'reaction' if mode == 'parent_reaction' else 'content',
+             'source_plan': mode != 'creative_parent', 'source_seed_ids': [] if mode == 'parent_reaction' else [2]}]
+    contract = {'story_type': 'J', 'characters': [who], 'dad_lines_max': 2, 'parent_lines_max': 2,
+                'beat_chain': [{'speaker': who, 'intent': row['intent']} for row in rows]}
+    assert any('同一说话人' in error for error in gex._validate_line_plan(rows,
+        scene_contract=contract, beat_chain=contract['beat_chain'], target_lines=2, validate_intents=False))

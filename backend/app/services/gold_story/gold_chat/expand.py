@@ -1843,6 +1843,15 @@ def _merge_line_plan_intents(
     ]
 
 
+def _source_parent_continuation(first: dict[str, Any], second: dict[str, Any]) -> bool:
+    """Existing parent speech may span lines without inventing a child's interruption."""
+    return (first.get("speaker") == second.get("speaker") in {"爸爸", "妈妈"}
+            and all(row.get("source_plan") is True and row.get("role") == "content"
+                    and isinstance(row.get("source_seed_ids"), list) and row["source_seed_ids"]
+                    and all(type(no) is int and no > 0 for no in row["source_seed_ids"])
+                    for row in (first, second)))
+
+
 def _validate_line_plan(
     plan: list[dict[str, Any]],
     *,
@@ -1882,7 +1891,7 @@ def _validate_line_plan(
         speaker = row["speaker"]
         if speaker not in allowed:
             errors.append(f"第{idx}句说话人「{speaker}」不在场")
-        if speaker == prev_speaker:
+        if speaker == prev_speaker and not (idx > 1 and _source_parent_continuation(plan[idx - 2], row)):
             errors.append(f"第{idx}句与第{idx - 1}句同一说话人")
         prev_speaker = speaker
         counts[speaker] = counts.get(speaker, 0) + 1
@@ -2238,7 +2247,8 @@ def _source_material_skeleton(
         if not rows:
             rows = [reaction(bid, owner, str(beats[bid - 1].get("intent") or ""))]
         for row in rows:
-            if plan and plan[-1]["speaker"] == row["speaker"]:
+            if (plan and plan[-1]["speaker"] == row["speaker"]
+                    and not _source_parent_continuation(plan[-1], row)):
                 other = next((k for k in kids if k != row["speaker"]), "")
                 if not other:
                     raise GoldChatContractError("perbeat: 素材单元之间没有合法的接话角色")
