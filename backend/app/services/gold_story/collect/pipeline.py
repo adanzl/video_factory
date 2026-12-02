@@ -7,7 +7,7 @@ import copy
 import json
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import requests
 
@@ -218,8 +218,10 @@ def _saved_clip_input(candidate: VideoCandidate, config: Config, row: dict[str, 
     if not isinstance(clip,dict) or clip.get("source_id",candidate.source_id)!=candidate.source_id:
         raise ValueError("saved source clip identity mismatch")
     start,end=clip.get("start_sec"),clip.get("end_sec")
-    if (type(start) not in (int,float) or type(end) not in (int,float)
-            or not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end or end-start>120):
+    if type(start) not in (int,float) or type(end) not in (int,float):
+        raise ValueError("saved source clip range invalid")
+    start,end=cast(float,start),cast(float,end)
+    if (not math.isfinite(start) or not math.isfinite(end) or not 0 <= start < end or end-start>120):
         raise ValueError("saved source clip range invalid")
     workspace=config.gold_story_media_workspace
     candidates=[workspace/"downloads"/(candidate.source_id+".mp4"),
@@ -373,12 +375,13 @@ def process_candidate(
                         "speaker_attribution_status": "source_record_then_actual_mapping_H4",
                         "source_evidence": record["evidence"]}
         self_id = int(existing_row["id"]) if existing_row and existing_row.get("id") else None
-        near = repo_gold_story.find_near_duplicate(story_raw_text, exclude_id=self_id)
+        near = repo_gold_story.find_near_duplicate(story_raw_text, exclude_id=self_id, source_fact_record=record)
         if near:
-            return {**base, "action": "skip", "reason": "duplicate_similar_story",
+            return {**base, **h0c_meta, "action": "skip", "reason": "duplicate_similar_story",
                     **({"id": self_id} if self_id is not None else {}),
                     "duplicate_id": near["id"], "similar_source_id": near["source_id"],
-                    "similar_ratio": near["ratio"], "similar_lcs": near["lcs"]}
+                    "similar_ratio": near["ratio"], "similar_lcs": near["lcs"],
+                    **({"duplicate_evidence": near["duplicate_evidence"]} if near.get("duplicate_evidence") else {})}
         def build_mapping(source_feedback: str = "", *, budget_replanned: bool = False, roles_replanned: bool = False, previous_structure: dict[str, Any] | None = None, previous_contract: dict[str, Any] | None = None):
             h3 = copy.deepcopy(previous_structure) if previous_structure is not None else _checkpoint_call(
                 h0c_meta["collection_stage_records"], "H3", llm_steps.structurize_story,

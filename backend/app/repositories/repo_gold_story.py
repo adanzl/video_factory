@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 import uuid
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
@@ -28,6 +29,7 @@ _GOLD_STORY_COLUMNS = (
 _MIN_AUTO_SCORE = 0.51
 _COMPACT_STORY_RE = re.compile(r"[\s\W_]+", re.UNICODE)
 NEAR_DUP_LCS_MIN = 16
+_SOURCE_MEDIA_DUP_MAX_CANDIDATES = 3
 # H0/H1 先入库占位；H5 pick 只取 active/promoted，不会命中
 PENDING_MECHANISM = "PENDING"
 PENDING_STRUCTURE = "P"
@@ -65,15 +67,19 @@ def is_near_duplicate_story(left: str, right: str) -> bool:
     return longest >= NEAR_DUP_LCS_MIN
 
 
-def find_near_duplicate(story_raw: str, *, exclude_id: int | None = None) -> dict[str, Any] | None:
+def find_near_duplicate(
+    story_raw: str, *, exclude_id: int | None = None,
+    source_fact_record: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     """库内近重复：转载换 BV、LLM 抽稿措辞不同仍能命中。"""
     compact_new = compact_story_raw(story_raw)
-    if len(compact_new) < NEAR_DUP_LCS_MIN:
+    if len(compact_new) < NEAR_DUP_LCS_MIN and not isinstance(source_fact_record, dict):
         return None
     rows = sql.fetchall(
         """
         SELECT id, source_id, title,
-               json_extract(payload_json, '$.story_raw') AS story_raw
+               json_extract(payload_json, '$.story_raw') AS story_raw,
+               json_extract(payload_json, '$.source_fact_record') AS source_fact_record
         FROM gold_story WHERE (? IS NULL OR id != ?)
         """,
         (exclude_id, exclude_id),
@@ -95,7 +101,55 @@ def find_near_duplicate(story_raw: str, *, exclude_id: int | None = None) -> dic
             cand["lcs"] == best["lcs"] and cand["ratio"] > best["ratio"]
         ):
             best = cand
-    return best
+    if best is not None or not isinstance(source_fact_record, dict):
+        return best
+    current_source = source_fact_record.get("source")
+    current_evidence = source_fact_record.get("evidence")
+    if not isinstance(current_source, dict) or not isinstance(current_evidence, dict):
+        return None
+    summary = current_source.get("source_story")
+    summary = summary if isinstance(summary, str) else ""
+    prepared_sha = current_evidence.get("prepared_sha256")
+    candidates: list[tuple[float, int, dict[str, Any], dict[str, Any]]] = []
+    for raw_row in rows:
+        row = dict(raw_row)
+        record_raw = row.get("source_fact_record")
+        try:
+            record = json.loads(record_raw) if isinstance(record_raw, str) else record_raw
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(record, dict):
+            continue
+        prior_source, prior_evidence = record.get("source"), record.get("evidence")
+        if not isinstance(prior_source, dict) or not isinstance(prior_evidence, dict):
+            continue
+        left_duration, right_duration = current_evidence.get("prepared_duration_sec"), prior_evidence.get("prepared_duration_sec")
+        if type(left_duration) in (int, float) and type(right_duration) in (int, float):
+            left_seconds, right_seconds = cast(float, left_duration), cast(float, right_duration)
+            if abs(left_seconds - right_seconds) > max(0.8, max(left_seconds, right_seconds) * 0.015):
+                continue
+        prior_summary = prior_source.get("source_story")
+        prior_summary = prior_summary if isinstance(prior_summary, str) else ""
+        ratio, longest = story_raw_similarity(summary, prior_summary)
+        same_bytes = (isinstance(prepared_sha, str) and re.fullmatch(r"[0-9a-f]{64}", prepared_sha) is not None
+                      and prepared_sha == prior_evidence.get("prepared_sha256"))
+        # Summary matches only recall suspects; generic actor templates are not a verdict.
+        if not same_bytes and longest < NEAR_DUP_LCS_MIN:
+            continue
+        candidate = {"id": int(row["id"]), "source_id": str(row["source_id"] or ""),
+                     "title": row["title"], "ratio": ratio, "lcs": longest}
+        candidates.append((2.0 if same_bytes else ratio, longest, candidate, record))
+    if not candidates:
+        return None
+    from app.services.gold_story.collect.source_duplicate import confirm_same_source_event
+    deadline = time.monotonic() + 8.0
+    for _, _, candidate, record in sorted(candidates, key=lambda item: (item[0], item[1]), reverse=True)[:_SOURCE_MEDIA_DUP_MAX_CANDIDATES]:
+        if time.monotonic() >= deadline:
+            break
+        evidence = confirm_same_source_event(source_fact_record, record, deadline=deadline)
+        if isinstance(evidence, dict) and evidence.get("same_underlying_event") is True:
+            return {**candidate, "duplicate_evidence": evidence}
+    return None
 
 
 def _funny_signal_from_payload(payload: dict[str, Any]) -> float | None:
@@ -882,7 +936,7 @@ def insert_or_skip(
             "id": int(dup["id"]),
         }
 
-    near = find_near_duplicate(story_raw)
+    near = find_near_duplicate(story_raw, source_fact_record=payload.get("source_fact_record"))
     if near:
         return {
             "action": "skip",
@@ -891,6 +945,7 @@ def insert_or_skip(
             "similar_source_id": near["source_id"],
             "similar_ratio": near["ratio"],
             "similar_lcs": near["lcs"],
+            **({"duplicate_evidence": near["duplicate_evidence"]} if near.get("duplicate_evidence") else {}),
         }
 
     existing = sql.fetchone(
@@ -1210,7 +1265,10 @@ def collection_rejection_audit(outcome: dict[str, Any]) -> dict[str, Any]:
     return {
         "pass": False, "stage": outcome.get("stage") or "pipeline",
         "reason_code": outcome.get("reason"), "reject_reasons": [detail],
-        **({"duplicate_id": outcome["duplicate_id"]} if outcome.get("duplicate_id") else {}),
+        **{key: outcome[key] for key in ("duplicate_id", "similar_source_id", "similar_ratio", "similar_lcs")
+           if key in outcome and outcome[key] is not None},
+        **({"duplicate_evidence": outcome["duplicate_evidence"]}
+           if isinstance(outcome.get("duplicate_evidence"), dict) else {}),
         **({"diagnostics": outcome["diagnostics"]} if outcome.get("diagnostics") else {}),
     }
 
@@ -1232,11 +1290,12 @@ def collection_source_snapshot(outcome: dict[str, Any], *, previous_payload: dic
     record = outcome.get("source_fact_record")
     source = record.get("source") if isinstance(record, dict) else None
     usable = outcome.get("transcript_status") == "source_video_facts" and isinstance(source, dict)
+    source_data = source if isinstance(source, dict) else {}
     snapshot.update(
-        story_raw="\n".join(str(fact["text"]) for fact in source.get("facts", [])) if usable else "",
-        source_type=source.get("source_type") if usable else None,
+        story_raw="\n".join(str(fact["text"]) for fact in source_data.get("facts", [])) if usable else "",
+        source_type=source_data.get("source_type") if usable else None,
         perspective="source_facts" if usable else None,
-        extract_confidence=source.get("confidence") if usable else None,
+        extract_confidence=source_data.get("confidence") if usable else None,
         source_fidelity_audit=None,
         candidate_generation_state="previous_attempt" if (previous_payload or {}).get("scene_contract") or
             (previous_payload or {}).get("dialogue_seed") else "not_generated",

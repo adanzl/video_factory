@@ -226,16 +226,31 @@ def compile_ledger(record: dict[str, Any]) -> dict[str, Any]:
     roles={row["id"]:{"id":row["id"],"kind":row["kind"],"description":row["label"],"appearance":row["label"],
                       "entity_type":row.get("entity_type", "human"), "participation":row.get("participation", "active")}
            for row in data["actors"]}
+    required=sorted({i for i,row in enumerate(data["facts"],1) if row["required"]} | set(data["closing_fact_indices"]))
+    # Explicit required performers also include an essential passive body (for
+    # example a child being carried). Stale participation must not hide it from
+    # casting capacity. actor_ids alone still describe affected/mentioned people.
+    required_performers={actor for i in required
+                         for actor in data["facts"][i-1].get("performer_ids", [])}
+    participation_repairs={}
+    for actor in sorted(required_performers):
+        role=roles[actor]
+        if role["entity_type"] == "human" and role["participation"] != "active":
+            participation_repairs[actor]=role["participation"]
+            role["source_participation"]=role["participation"]
+            role["participation"]="active"
     turns=[{"id":i,"source_line":i,"quote":row["text"],"role":"unknown","kind":"narration",
             "literal_only":False,"source_fact_kind":row["kind"],"fact_actor_ids":row["actor_ids"],
             "evidence_time_sec":row["evidence_time_sec"], "performer_ids":row.get("performer_ids",row["actor_ids"])} for i,row in enumerate(data["facts"],1)]
-    required=sorted({i for i,row in enumerate(data["facts"],1) if row["required"]} | set(data["closing_fact_indices"]))
     required_actors=sorted({actor for i in required
         for actor in data["facts"][i-1].get("performer_ids", data["facts"][i-1]["actor_ids"])
         if castable_role(roles[actor])})
     kinds=[roles[actor]["kind"] for actor in required_actors]
     if len(required_actors)>4 or kinds.count("parent")>2 or kinds.count("child")>2:
-        raise SourceRejected("source_cast_capacity_unavailable: 固定四人无法一一承接本事件必需人物；不能合并对立方或把家长交给孩子")
+        raise SourceRejected("source_cast_capacity_unavailable: 固定四人无法一一承接本事件必需人物；不能合并对立方或把家长交给孩子",
+            diagnostics={"required_source_actor_ids":required_actors,
+                         "explicit_required_performer_ids":sorted(required_performers),
+                         "participation_repairs":participation_repairs})
     approved = (record.get("review") or {}).get("casting") or {}
     if approved.get("source_record_hash") != record["record_hash"]:
         approved = {}

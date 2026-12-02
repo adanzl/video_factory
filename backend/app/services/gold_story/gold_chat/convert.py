@@ -2623,6 +2623,9 @@ def convert_gold_chat(
         record_gold_chat_success_timing,
     )
 
+    from app.services.gold_story.gold_chat.source_guard import require_convertible_source
+    require_convertible_source(row)
+
     gid_for_status = int(row.get("id") or 0)
     publication_task_id = row.get("_gold_chat_task_id")
     publication_owner_id = int(row.get("_gold_chat_task_owner_id") or 0) or None

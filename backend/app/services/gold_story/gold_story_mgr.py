@@ -789,6 +789,9 @@ class GoldStoryMgr:
         if row is None:
             raise KeyError("金故事不存在")
 
+        from app.services.gold_story.gold_chat.source_guard import require_convertible_source
+        require_convertible_source(row)
+
         sid = str(row.get("source_id") or "").strip()
         export = load_gold_chat_for_row(row, config=cfg) if not force else None
         if export is not None:
