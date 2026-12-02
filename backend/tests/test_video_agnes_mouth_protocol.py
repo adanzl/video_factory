@@ -489,3 +489,23 @@ def test_legacy_three_person_reply_without_roles_still_works(tmp_path) -> None:
         ) is True
     chat.assert_called_once()
     decision.assert_not_called()
+
+
+
+def test_actual_role_identified_three_person_reply_ignores_unused_ordinal_convention():
+    payload = body(closed("最左侧"), closed("左中"),
+                   person("最右侧", ["张开", "闭合", "张开", "闭合"], True))
+    for item, role in zip(payload["people"], ["男孩", "爸爸", "女孩"]): item["role"] = role
+    assert _parse_mouth_observations(encode(payload), 4, by_role=True) == (
+        {"role:女孩"}, {"role:男孩", "role:爸爸", "role:女孩"}, set(), True)
+    # The same ordinal labels cannot silently satisfy a position-only reviewer.
+    assert _parse_mouth_observations(encode(payload), 4) is None
+
+
+def test_role_mode_still_rejects_duplicate_or_unknown_position_syntax():
+    payload = body(closed("最左侧"), closed("左中"), closed("最右侧"))
+    for item, role in zip(payload["people"], ["男孩", "爸爸", "女孩"]): item["role"] = role
+    payload["people"][2]["position"] = "左中"
+    assert _parse_mouth_observations(encode(payload), 4, by_role=True) is None
+    payload["people"][2]["position"] = "随便哪里"
+    assert _parse_mouth_observations(encode(payload), 4, by_role=True) is None

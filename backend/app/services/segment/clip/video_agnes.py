@@ -389,11 +389,11 @@ def _parse_mouth_observations(
                 unknown.add(side)
             elif motion:
                 speaking.add(side)
-        if len(positions) == 2 and positions != {"左侧", "右侧"}:
+        if not by_role and len(positions) == 2 and positions != {"左侧", "右侧"}:
             return None
-        if len(positions) == 3 and positions != {"左侧", "中间", "右侧"}:
+        if not by_role and len(positions) == 3 and positions != {"左侧", "中间", "右侧"}:
             return None
-        if len(positions) == 4 and positions not in (
+        if not by_role and len(positions) == 4 and positions not in (
                 {"最左侧", "左中", "右中", "最右侧"}, {"左侧", "中间", "右侧", "最右侧"}):
             return None
         return speaking, cast, unknown, body["complete"]
