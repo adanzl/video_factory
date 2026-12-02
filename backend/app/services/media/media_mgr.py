@@ -57,6 +57,25 @@ def _greenlet_app_context():
         return nullcontext()
 
 
+def _restore_script_segment_speakers(segments: list[dict], job: dict | None) -> None:
+    """DB segment rows omit the script cast metadata used by image preparation."""
+    from app.utils.job_info import CONTENT_STYLE_DAILY_STORY, content_style_from_job
+    if not isinstance(job, dict) or content_style_from_job(job) != CONTENT_STYLE_DAILY_STORY:
+        return
+    script = job.get("script_json")
+    rows = script.get("segments") if isinstance(script, dict) else None
+    if not isinstance(rows, list):
+        return
+    by_index = {row.get("segment_index"): row for row in rows if isinstance(row, dict)}
+    from app.services.daily_story.speaker import allowed_cast_from_segment
+    for seg in segments:
+        source = by_index.get(seg.get("segment_index"))
+        raw = source.get("speakers") if isinstance(source, dict) else None
+        if isinstance(raw, list) and raw:
+            allowed = allowed_cast_from_segment(source)
+            seg["speakers"] = [name for name in raw if isinstance(name, str) and name in allowed]
+
+
 def _agnes_i2v_backpressure_active() -> bool:
     """Agnes 视频侧是否有未消散的上游冷却（队列满/5xx）。
 
@@ -517,6 +536,7 @@ class MediaMgr:
         from app.utils.job_info import resolve_segment_video_size
 
         clip_width, clip_height = resolve_segment_video_size(job, settings=settings)
+        _restore_script_segment_speakers(segments, job)
         clips_dir = media_dir / "segments"
         clips_dir.mkdir(parents=True, exist_ok=True)
 

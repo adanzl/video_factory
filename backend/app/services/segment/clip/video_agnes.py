@@ -658,7 +658,8 @@ def _cast_lock_hint(
         return None
     cast = "、".join(names)
     n = len(names)
-    layout = f"从左到右是{cast}" if n >= 3 else cast
+    # A partial three-person layout cannot establish the order of four people.
+    layout = f"从左到右是{cast}" if n == 3 else f"{cast}各自保持首帧站位" if n >= 4 else cast
     parts = [
         f"{n}人同框全程可见，{layout}，人数与静图完全一致",
         f"{n}人全部在场、位置固定、不被裁切",
@@ -699,6 +700,11 @@ def _stabilize_motion_prompt(
             "非发言者保持原有动作和闭嘴"
         )
     cast_hint = _cast_lock_hint(text, image_prompt, speakers)
+    cast_count = len(_cast_names_from_motion(text, image_prompt, speakers))
+    if cast_count >= 4:
+        # Correct only stale whole-frame count locks, never two-person actions.
+        text = re.sub(r"(?:两|二|三|[23])人(?=同框|全程在画面内|全程可见|全部在场|均在画面内)",
+                      f"{cast_count}人", text)
     chunks: list[str] = []
     if not _has_clean_visual_prefix(text):
         chunks.append(_CLEAN_VISUAL_STYLE_HINT)
