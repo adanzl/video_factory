@@ -1635,6 +1635,26 @@ class AgnesImageProvider(ImageProvider):
         return content or reasoning
 
     @staticmethod
+    def _absent_role_hidden_clothes(
+        answer: str, cid: str, check_ids: list[str], answers: dict[int, str],
+    ) -> bool:
+        """全hidden仅表示已明确缺失角色的附属属性；不是衣服合格。"""
+        if cid not in _ROLE_CLOTHES_IDS:
+            return False
+        count_id = cid.removesuffix("_clothes") + "_count"
+        if count_id not in check_ids:
+            return False
+        count = AgnesImageProvider._parse_person_count(answers.get(check_ids.index(count_id) + 1, ""))
+        if count != 0:
+            return False
+        try:
+            clothes = json.loads(answer)
+        except (ValueError, TypeError):
+            return False
+        return (isinstance(clothes, dict) and set(clothes) == set(_CLOTHES_VALUES)
+                and all(clothes[field] == "hidden" for field in _CLOTHES_VALUES))
+
+    @staticmethod
     def _evaluate_verify_response(
         content: str,
         check_ids: list[str],
@@ -1673,7 +1693,9 @@ class AgnesImageProvider(ImageProvider):
         }
         if unknown_items:
             results = [
-                AgnesImageProvider._evaluate_verify_response(
+                True if AgnesImageProvider._absent_role_hidden_clothes(
+                    raw_answers.get(i, ""), cid, check_ids, raw_answers,
+                ) else AgnesImageProvider._evaluate_verify_response(
                     f"项1: {raw_answers.get(i, '')}", [cid], cast_max=cast_max,
                 )
                 for i, cid in enumerate(check_ids, start=1) if i not in unknown_items
@@ -1724,6 +1746,9 @@ class AgnesImageProvider(ImageProvider):
                 ):
                     return None
                 if all(clothes[field] == "hidden" for field in _CLOTHES_VALUES):
+                    if AgnesImageProvider._absent_role_hidden_clothes(raw, cid, check_ids, raw_answers):
+                        parsed_any = True
+                        continue  # 对应count=0仍使整体明确失败，不能放行。
                     return None
                 if any(clothes[field] not in {expected, "hidden"}
                        for field, expected in _ROLE_CLOTHES[cid].items()):
@@ -1918,37 +1943,56 @@ class AgnesImageProvider(ImageProvider):
         ))
         self._raise_if_job_cancelled()
         logger.info("[out=%s] image recheck evidence: %s", image_path.name, reply)
+        def reject(reason: str) -> None:
+            # 无答复沿用主检/网关错误记录；只保存实际返回的复检证据，避免空记录重复。
+            if reply:
+                self._record_verify_failure(
+                    image_path, reason=reason, content=reply, check_ids=check_ids,
+                    finish_reason="stop", retry=0,
+                    key_label="opencode_go", phase="recheck", message=None,
+                )
+            return None
+
         try:
             body = json.loads(re.sub(r"^```(?:json)?\s*|\s*```$", "", str(reply or "").strip()))
             if not isinstance(body, dict) or body.get("complete") is not True:
-                return None
+                return reject("独立复检协议不完整：complete不是true")
             rows = body.get("items")
             if not isinstance(rows, list) or len(rows) != len(check_ids):
-                return None
+                return reject("独立复检协议不完整：检查项数量不匹配")
             answers: dict[int, str] = {}
+            # 先验证全体编号和证据，明确失败也不能放过残缺协议。
             for row in rows:
                 if not isinstance(row, dict):
-                    return None
+                    return reject("独立复检协议无效：检查项不是对象")
                 number, value, evidence = row.get("number"), row.get("answer"), row.get("evidence")
-                if (type(number) is not int or not 1 <= number <= len(check_ids) or number in answers
-                        or not isinstance(evidence, str) or not evidence.strip()):
-                    return None
+                if type(number) is not int or not 1 <= number <= len(check_ids) or number in answers:
+                    return reject("独立复检协议无效：检查项编号缺失、越界或重复")
+                if not isinstance(evidence, str) or not evidence.strip():
+                    return reject(f"独立复检协议不完整：项{number}({check_ids[number - 1]})缺少evidence")
                 answer = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+                if "\n" in answer:
+                    return reject(f"独立复检协议无效：项{number}答案不是单行")
+                answers[number] = answer
+            for number, answer in answers.items():
                 cid = check_ids[number - 1]
                 explicit_unknown = (
                     answer.strip() == "无法判断"
                     and cid not in {"people", "cast_count"}
                     and cid not in _ROLE_COUNT_IDS | _ROLE_CLOTHES_IDS | _ARM_COUNT_IDS | _LEG_COUNT_IDS
                 )
-                if "\n" in answer or (
-                    not explicit_unknown
-                    and self._evaluate_verify_response(f"项1: {answer}", [cid]) is None
-                ):
-                    return None
-                answers[number] = answer
-            return "\n".join(f"项{i}: {answers[i]}" for i in range(1, len(check_ids) + 1))
+                absent_clothes = self._absent_role_hidden_clothes(answer, cid, check_ids, answers)
+                if (not explicit_unknown and not absent_clothes
+                        and self._evaluate_verify_response(f"项1: {answer}", [cid]) is None):
+                    return reject(f"独立复检协议无效：项{number}({cid})字段或答案无法校验")
+            normalized = "\n".join(f"项{i}: {answers[i]}" for i in range(1, len(check_ids) + 1))
+            outcome = self._evaluate_verify_response(normalized, check_ids)
+            if outcome is not True:
+                reject("独立复检明确不合格" if outcome is False else "独立复检仍有无法判断项")
+            return normalized
         except (ValueError, TypeError):
-            return None
+            return reject("独立复检协议无效：JSON无法解析")
+
 
     def _verify_image(
         self,

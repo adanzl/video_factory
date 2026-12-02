@@ -2143,3 +2143,133 @@ def test_incomplete_main_qc_uses_independent_evidence_on_same_image(tmp_path,ind
             assert provider._verify_image('场景',image)is(independent=='项1: 是')
             assert post.call_count==recheck.call_count==1
     assert image.read_bytes()==original
+
+
+# 161 segment3, 2026-12-02 14:55:14 journal原始25项，零模型回归。
+_ACTUAL161_CHECK_IDS = ['people', 'scene', 'zhao_count', 'zhao_clothes', 'can_count', 'can_clothes', 'mom_count', 'mom_clothes', 'dad_count', 'dad_clothes', 'zhao_hair', 'can_hair', 'can_one', 'height_can', 'mom_adult', 'no_text', 'zhao_arms', 'can_arms', 'mom_arms', 'dad_arms', 'zhao_legs', 'can_legs', 'mom_legs', 'dad_legs', 'cast_count']
+_ACTUAL161_RECHECK = {'complete': True,
+ 'items': [{'number': 1,
+            'answer': '[{"position":"画面左侧","appearance":"黑色超短发，蓝色短袖T恤，深色长裤","posture":"站立，右手举着卷子"},{"position":"画面中间","appearance":"黑色单侧高马尾，粉色连帽卫衣，蓝色长裤","posture":"站立，左手捏着成绩单"},{"position":"画面右侧","appearance":"黑色短发露耳，深灰圆领卫衣，藏青休闲裤，黑色运动鞋","posture":"站立，双手插在口袋里"}]',
+            'evidence': '画面从左到右依次为蓝衣短发男孩、粉卫衣马尾女孩、灰衣短发成年男性，共三个清晰完整人物。'},
+           {'number': 2, 'answer': '是', 'evidence': '画面为客厅场景，浅色蜡笔轻涂，左侧男孩举卷子，中间女孩举成绩单，右侧爸爸站在沙发边，主体与核心场景一致。'},
+           {'number': 3, 'answer': '1', 'evidence': '画面中只有左侧一个黑色超短发小男孩。'},
+           {'number': 4,
+            'answer': '{"upper_color":"blue","lower_color":"blue","upper_style":"short_sleeve","lower_style":"trousers"}',
+            'evidence': '左侧短发男孩穿蓝色短袖T恤，下身穿深蓝色长裤。'},
+           {'number': 5, 'answer': '1', 'evidence': '画面中只有中间一个扎马尾的小女孩。'},
+           {'number': 6,
+            'answer': '{"upper_color":"pink","lower_color":"blue","upper_style":"hoodie","lower_style":"trousers"}',
+            'evidence': '中间扎马尾女孩穿粉色连帽卫衣，下身穿蓝色长裤。'},
+           {'number': 7, 'answer': '0', 'evidence': '画面中没有黑长发成年女性。'},
+           {'number': 8,
+            'answer': '{"upper_color":"hidden","lower_color":"hidden","upper_style":"hidden","lower_style":"hidden"}',
+            'evidence': '画面中不存在黑长发成年女性，无法报告其衣服。'},
+           {'number': 9, 'answer': '1', 'evidence': '画面右侧只有一个黑色短发成年男性。'},
+           {'number': 10,
+            'answer': '{"upper_color":"gray","lower_color":"blue","upper_style":"long_sleeve","lower_style":"trousers"}',
+            'evidence': '右侧短发成年男性穿深灰色长袖圆领卫衣，下身穿藏青色长裤。'},
+           {'number': 11, 'answer': '是', 'evidence': '左侧男孩为黑色超短发，双耳与后颈清晰可见，符合男孩超短发特征。'},
+           {'number': 12, 'answer': '是', 'evidence': '中间女孩为单侧高马尾，头发通体黑色，无彩色挑染或高光块。'},
+           {'number': 13, 'answer': '是', 'evidence': '画面中穿粉色卫衣的女孩只有中间一个，无额外漂浮女孩头或脸。'},
+           {'number': 14, 'answer': '是', 'evidence': '两人均为站姿且身体可比较，女孩灿灿比男孩昭昭略高，符合姐姐与弟弟的年龄感及体型关系。'},
+           {'number': 15, 'answer': '无妈妈', 'evidence': '画面中没有成年女性角色。'},
+           {'number': 16, 'answer': '否', 'evidence': '左侧男孩举着的卷子上有可辨认的数字和文字痕迹。'},
+           {'number': 17, 'answer': '2', 'evidence': '左侧蓝衣短发男孩可见右手举卷子、左手自然下垂，共两条手臂。'},
+           {'number': 18, 'answer': '2', 'evidence': '中间粉卫衣女孩可见左手捏成绩单、右手插在卫衣口袋，共两条手臂。'},
+           {'number': 19, 'answer': '0', 'evidence': '画面中不存在米色上衣的黑长发成年女性。'},
+           {'number': 20, 'answer': '2', 'evidence': '右侧灰衣短发成年男性双手插在口袋里，可见两条手臂。'},
+           {'number': 21, 'answer': '2', 'evidence': '左侧蓝衣短发男孩可见两条腿，末端为深色长裤和鞋子形态。'},
+           {'number': 22, 'answer': '2', 'evidence': '中间粉卫衣女孩可见两条腿，末端为蓝色长裤和鞋子形态。'},
+           {'number': 23, 'answer': '0', 'evidence': '画面中不存在米色上衣的黑长发成年女性。'},
+           {'number': 24, 'answer': '2', 'evidence': '右侧灰衣短发成年男性可见两条腿，末端为黑色运动鞋。'},
+           {'number': 25, 'answer': '3', 'evidence': '画面中清晰完整的主体人头共三个：左侧男孩、中间女孩、右侧成年男性。'}]}
+
+def _replay_recheck(provider, tmp_path, ids, body):
+    path = tmp_path / "recheck.png"
+    if not path.exists():
+        PILImage.new("RGB", (2, 2), "white").save(path)
+    with (
+        patch.object(provider, "_run_blocking_cancellable", side_effect=lambda fn: fn()),
+        patch("app.services.segment.image.image_agnes.opencode_visual_review",
+              return_value=json.dumps(body, ensure_ascii=False)) as model,
+    ):
+        reply = provider._recheck_image("检查", "data", ids, path)
+    model.assert_called_once()
+    return reply
+
+
+def test_actual161_25_items_absent_mom_is_definite_failure(tmp_path):
+    import copy
+    provider = AgnesImageProvider()
+    body = copy.deepcopy(_ACTUAL161_RECHECK)
+    assert len(body["items"]) == len(_ACTUAL161_CHECK_IDS) == 25
+    reply = _replay_recheck(provider, tmp_path, _ACTUAL161_CHECK_IDS, body)
+    assert reply is not None
+    assert provider._evaluate_verify_response(reply, _ACTUAL161_CHECK_IDS, cast_max=4) is False
+    assert body == _ACTUAL161_RECHECK
+
+
+@pytest.mark.parametrize("role", ["zhao", "can", "mom", "dad"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("unknown", [False, True])
+def test_absent_role_hidden_clothes_context_survives_order_and_unknown(tmp_path, role, reverse, unknown):
+    provider = AgnesImageProvider()
+    pairs = [(role + "_count", 0),
+             (role + "_clothes", {key: "hidden" for key in ("upper_color", "upper_style", "lower_color", "lower_style")})]
+    if reverse:
+        pairs.reverse()
+    if unknown:
+        pairs.insert(0, ("height_can", "无法判断"))
+    ids = [cid for cid, _ in pairs]
+    body = {"complete": True, "items": [
+        {"number": i, "answer": answer, "evidence": "明确无该角色，因此衣服不可见" if cid != "height_can" else "景深不可比较"}
+        for i, (cid, answer) in enumerate(pairs, 1)]}
+    reply = _replay_recheck(provider, tmp_path, ids, body)
+    assert reply is not None
+    assert provider._evaluate_verify_response(reply, ids) is False
+
+
+@pytest.mark.parametrize("mutation", [
+    "present", "duplicate_people", "unknown_count", "no_count",
+    "missing_item", "duplicate_number", "no_evidence", "missing_field",
+    "garbage_enum", "extra_field", "incomplete", "garbage_unknown",
+])
+def test_absent_role_hidden_clothes_never_accepts_broken_protocol(tmp_path, mutation):
+    provider = AgnesImageProvider()
+    ids = ["mom_count", "mom_clothes", "height_can"]
+    rows = [
+        {"number": 1, "answer": 0, "evidence": "画面无妈妈"},
+        {"number": 2, "answer": {key: "hidden" for key in ("upper_color", "upper_style", "lower_color", "lower_style")},
+         "evidence": "缺妈妈，衣服不可见"},
+        {"number": 3, "answer": "无法判断", "evidence": "景深无法比较"},
+    ]
+    body = {"complete": True, "items": rows}
+    if mutation == "present": rows[0]["answer"] = 1
+    elif mutation == "duplicate_people": rows[0]["answer"] = 2
+    elif mutation == "unknown_count": rows[0]["answer"] = "看不清"
+    elif mutation == "no_count":
+        ids = ids[1:]; rows.pop(0)
+        for i, row in enumerate(rows, 1): row["number"] = i
+    elif mutation == "missing_item": rows.pop()
+    elif mutation == "duplicate_number": rows[2]["number"] = 1
+    elif mutation == "no_evidence": rows[1]["evidence"] = ""
+    elif mutation == "missing_field": rows[1]["answer"].pop("upper_color")
+    elif mutation == "garbage_enum": rows[1]["answer"]["upper_color"] = "invisible"
+    elif mutation == "extra_field": rows[1]["answer"]["unverified"] = "hidden"
+    elif mutation == "incomplete": body["complete"] = False
+    else: rows[2]["answer"] = "否，不过看不清"
+    assert _replay_recheck(provider, tmp_path, ids, body) is None
+    evidence = tmp_path / "recheck.png.verify_failures.jsonl"
+    records = [json.loads(line) for line in evidence.read_text().splitlines()]
+    assert records[-1]["phase"] == "recheck"
+    assert records[-1]["answer"] == json.dumps(body, ensure_ascii=False)
+
+
+def test_unknown_does_not_hide_absence_but_bad_clothes_remains_unknown():
+    hidden = json.dumps({key: "hidden" for key in ("upper_color", "upper_style", "lower_color", "lower_style")})
+    ids = ["mom_clothes", "height_can", "mom_count"]
+    assert AgnesImageProvider._evaluate_verify_response(
+        f"项1: {hidden}\n项2: 无法判断\n项3: 0", ids) is False
+    bad = json.dumps({"upper_color": "hidden"})
+    assert AgnesImageProvider._evaluate_verify_response(
+        f"项1: {bad}\n项2: 无法判断\n项3: 0", ids) is None
