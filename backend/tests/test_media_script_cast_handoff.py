@@ -43,3 +43,20 @@ def test_script_metadata_is_joined_by_index_not_list_order():
     _restore_script_segment_speakers(rows, job)
     assert rows[0]["speakers"] == ["昭昭", "灿灿", "爸爸"]
     assert rows[1]["speakers"] == ["昭昭", "灿灿", "妈妈", "爸爸"]
+
+
+
+def test_silent_parent_not_forced_into_every_shot_by_sticky_roster():
+    from app.services.script.image_prompt import _daily_speakers_of
+    roster = ["昭昭", "灿灿", "妈妈", "爸爸"]
+    speaking = {"segment_index": 3, "speakers": roster, "cast": ["爸爸"],
+                "dialogue": [{"speaker": "妈妈", "text": "这次成绩如何？"}]}
+    silent = {"segment_index": 6, "speakers": roster, "cast": ["爸爸"],
+              "dialogue": [{"speaker": "爸爸", "text": "你考了几分？"}]}
+    job = {"info": {"daily_story_id": 1}, "script_json": {"segments": [speaking, silent]}}
+    rows = [{"segment_index": 3}, {"segment_index": 6}]
+    _restore_script_segment_speakers(rows, job)
+    assert set(rows[0]["speakers"]) == {"昭昭", "灿灿", "妈妈", "爸爸"}
+    assert set(rows[1]["speakers"]) == {"昭昭", "灿灿", "爸爸"}
+    assert rows[0]["speakers"] == _daily_speakers_of(speaking)
+    assert rows[1]["speakers"] == _daily_speakers_of(silent)

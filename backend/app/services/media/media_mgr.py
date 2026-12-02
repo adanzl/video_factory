@@ -67,13 +67,15 @@ def _restore_script_segment_speakers(segments: list[dict], job: dict | None) -> 
     if not isinstance(rows, list):
         return
     by_index = {row.get("segment_index"): row for row in rows if isinstance(row, dict)}
-    from app.services.daily_story.speaker import allowed_cast_from_segment
+    from app.services.script.image_prompt import _daily_speakers_of
     for seg in segments:
         source = by_index.get(seg.get("segment_index"))
-        raw = source.get("speakers") if isinstance(source, dict) else None
-        if isinstance(raw, list) and raw:
-            allowed = allowed_cast_from_segment(source)
-            seg["speakers"] = [name for name in raw if isinstance(name, str) and name in allowed]
+        if not isinstance(source, dict):
+            continue
+        if isinstance(source.get("cast"), list) or isinstance(source.get("speakers"), list):
+            # Match the exact per-shot image cast, including actual speaking parents;
+            # a sticky whole-scene roster is not a requirement that everyone is visible.
+            seg["speakers"] = _daily_speakers_of({**source, **seg})
 
 
 def _agnes_i2v_backpressure_active() -> bool:
