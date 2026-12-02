@@ -179,15 +179,17 @@ def trim_terminal_no_reply_rows(rows: list[Any] | None) -> tuple[list[Any], list
     return out, notes
 
 
-def _canonical_source_event_plan(contract: dict[str, Any]) -> bool:
-    """Recognize the program-supplied canonical event ledger before H3b alignment.
+def _canonical_source_event_plan(
+    contract: dict[str, Any], *, include_aligned: bool = False,
+) -> bool:
+    """Recognize canonical event ledgers, excluding H3b alignment by default.
 
     This grants no source/content approval: current record binding and completeness
     still require the independent H4 and final validators. Model flags alone fail closed.
     """
     if (contract.get("source_grounded") is not True
             or contract.get("material_plan") is True
-            or contract.get("source_execution_plan_version") == "seed_execution_v1"):
+            or (not include_aligned and contract.get("source_execution_plan_version") == "seed_execution_v1")):
         return False
     ledger = contract.get("source_role_ledger")
     if (not isinstance(ledger, dict) or ledger.get("version") != "source_facts_v1"
@@ -3545,7 +3547,8 @@ def normalize_beat_min_turns(
             declared.append(BEAT_MIN_TURNS_MIN)
     notes: list[str] = []
     total = sum(declared)
-    if _canonical_source_event_plan(contract):
+    # H3b alignment does not turn a canonical source into a twelve-line creative plan.
+    if _canonical_source_event_plan(contract, include_aligned=True):
         min_total = BEAT_MIN_TURNS_MIN
     if total < min_total and any(v < BEAT_MIN_TURNS_MAX for v in declared):
         slot = 0

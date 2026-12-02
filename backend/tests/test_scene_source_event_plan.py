@@ -105,3 +105,26 @@ def test_existing_material_and_execution_terminal_behavior_unchanged(source_cont
     assert ("beat_chain_terminal_no_reply_not_dialogue" in errors) == (mode == "execution")
     out, removed = normalize_scene_dialogue_beats(source_contract)
     assert removed and len(out["beat_chain"]) == 2
+
+
+
+def test_aligned_canonical_plan_does_not_reintroduce_twelve_turn_minimum(source_contract):
+    source_contract["source_execution_plan_version"] = "seed_execution_v1"
+    before = copy.deepcopy(source_contract)
+    out, notes = normalize_beat_min_turns(source_contract)
+    assert notes == []
+    assert out == source_contract == before
+    assert sum(x["min_turns"] for x in out["beat_chain"]) == 3
+
+
+@pytest.mark.parametrize("mutation", ["flag_only", "bad_hash", "no_registry", "material"])
+def test_aligned_flag_alone_cannot_waive_turn_minimum(source_contract, mutation):
+    source_contract["source_execution_plan_version"] = "seed_execution_v1"
+    if mutation == "flag_only": source_contract.pop("source_role_ledger")
+    elif mutation == "bad_hash": source_contract["source_role_ledger"]["source_hash"] = "bad"
+    elif mutation == "no_registry": source_contract["source_role_ledger"].pop("source_actor_registry")
+    else: source_contract["material_plan"] = True
+    out, notes = normalize_beat_min_turns(source_contract)
+    assert notes
+    # Three beats can rise only to the existing per-beat maximum of three.
+    assert sum(x["min_turns"] for x in out["beat_chain"]) == 9
