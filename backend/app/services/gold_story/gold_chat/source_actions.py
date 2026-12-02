@@ -269,12 +269,17 @@ def _path(context: dict[str, Any]) -> Path:
     return Path(get_settings().gold_story_media_workspace) / "source_action_projection" / (_hash({"version": VERSION, "input": context}) + ".json")
 
 
-def _read(path: Path, context: dict[str, Any]) -> list[dict[str, Any]]:
+def _read_receipt(path: Path, context: dict[str, Any]) -> dict[str, Any]:
     from app.services.gold_story.collect.llm import ModelOutputError
     data = json.loads(path.read_text())
     if (data.get("version") != VERSION or data.get("input_hash") != _hash(context)
             or data.get("evidence_hash") != _hash({key: data.get(key) for key in ("proposal", "review")})):
         raise ModelOutputError("mixed source action cached identity mismatch")
+    return data
+
+
+def _read(path: Path, context: dict[str, Any]) -> list[dict[str, Any]]:
+    data = _read_receipt(path, context)
     return _approved(context, data.get("proposal"), data.get("review"))
 
 
@@ -285,6 +290,36 @@ def cached_source_action_projection(row: dict[str, Any] | None) -> list[dict[str
         return []
     path = _path(context)
     return _read(path, context) if path.exists() else []
+
+
+def check_cached_source_action_rejections(row: dict[str, Any] | None) -> None:
+    """Reject explicitly denied action units before dialogue planning; never call a model."""
+    from app.services.gold_story.gold_chat.repair import GoldChatContractError
+
+    context = _context(row)
+    if context is None:
+        return
+    path = _path(context)
+    if not path.exists():
+        return
+    # Reuse the same identity, evidence hash and verdict validation as visual reads.
+    data = _read_receipt(path, context)
+    _approved(context, data.get("proposal"), data.get("review"))
+    units = {unit["seed_id"]: unit for unit in context["action_units"]}
+    rejected = [
+        {"seed_id": verdict["seed_id"], "source_fact": verdict["source_fact"],
+         "reason": verdict["reason"], "voice_required": verdict.get("voice_required")}
+        for verdict in data["review"]["reviews"]
+        if verdict["pass"] is False
+        and units[verdict["seed_id"]].get("material_kind") == "action"
+    ]
+    if rejected:
+        raise GoldChatContractError(
+            "perbeat: 动作投影已被独立审核否决，不能回退为对白；"
+            + json.dumps({"source_record_hash": context["source_record_hash"],
+                          "input_hash": data["input_hash"], "cache_path": str(path),
+                          "rejected_actions": rejected}, ensure_ascii=False)
+        )
 
 
 def ensure_source_action_projection(row: dict[str, Any] | None) -> None:

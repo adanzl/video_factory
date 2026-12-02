@@ -43,13 +43,8 @@ RE_CLEAR_STATEMENT_HAOBU = re.compile(
 )
 
 RE_COMPOUND_PAD = re.compile(r"(?:不行了吧|真的了呢|了吧真的)")
-# 与 sanitize_pad_stack_line 的裸「不行」去尾保持同一前视排除表：
-# 「行不行」的「不行」前一字是「行」（正反问），不是垫字；两处口径不一致会
-# 判成 clear_pad 却又清理不动，终端报「句尾叠语气词/不通」的假阳性。
-RE_GLUED_BU_XING = re.compile(
-    r"(?<=[\u4e00-\u9fff])(?<![还就再真都也说行])不行"
-    r"(?=[，,！!。？?…]|$)",
-)
+# 裸「不行」可以表达条件或完整否定，不能仅凭邻接汉字和标点当垫字删除。
+# 仅保留上方明确的重复/叠语气词判定；清理后留下的「不行」同样须保留。
 
 # 与 length 原 _RE_PAD_SUFFIX_STACK 等价，供 patch 门控
 RE_PAD_SUFFIX_STACK = RE_PARTICLE_STACK
@@ -81,8 +76,6 @@ def classify_pad_line(line: str) -> PadLineKind:
     if _RE_KID_TYPO_LINE.search(line):
         return "uncertain"
     if RE_PARTICLE_STACK.search(line) or RE_COMPOUND_PAD.search(line):
-        return "clear_pad"
-    if RE_GLUED_BU_XING.search(line):
         return "clear_pad"
     if RE_HAOBU_TAIL.search(line):
         if is_genuine_haobu_question(line):
@@ -196,12 +189,6 @@ def sanitize_pad_stack_line(line: str) -> str:
     out = re.sub(r"嘛呀([！。？…!?])$", r"\1", out)
     out = re.sub(r"真的(?:呀|呢|吧)?([！。？…!?])$", r"\1", out)
     out = re.sub(r"不行嘛([！。？…!?])$", r"不行\1", out)
-    out = re.sub(
-        r"(?<=[\u4e00-\u9fff])(?<![还就再真都也说行])不行"
-        r"(?![呢])(?=[，,！!。？?…]|$)",
-        "",
-        out,
-    )
     out = re.sub(r"[，,]{2,}", "，", out).strip("，, ")
     if out and out[-1] not in "！。？…!?" and line[-1:] in "！。？…!?":
         out += line[-1]

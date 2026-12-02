@@ -6038,8 +6038,13 @@ def _generate_perbeat_candidate(
     payload_seed = ((row or {}).get("payload") or {}).get("dialogue_seed")
     if (scene_contract.get("source_grounded") is True and isinstance(seed, list)
             and seed == payload_seed):
-        from app.services.gold_story.gold_chat.source_actions import ensure_source_action_projection, cached_source_action_projection
+        from app.services.gold_story.gold_chat.source_actions import (
+            ensure_source_action_projection, cached_source_action_projection,
+            check_cached_source_action_rejections,
+        )
+        check_cached_source_action_rejections(row)
         ensure_source_action_projection(row)
+        check_cached_source_action_rejections(row)
         from app.services.gold_story.gold_chat.source_actions import pure_action_seed_ids
         visual_seed_ids = pure_action_seed_ids(cached_source_action_projection(row))
     line_cap = chat_line_cap(structure_type)

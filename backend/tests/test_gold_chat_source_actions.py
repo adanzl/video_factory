@@ -336,3 +336,120 @@ def test_joint_event_cannot_remove_speech_even_when_other_reference_is_pure_acti
     result=actions._approved(actions._context(row),p,r)
     assert len(result)==1 and result[0]["seed_id"]==1 and not result[0].get("pure_action")
     assert actions.pure_action_seed_ids(result)=={2}
+
+
+def write_cached_receipt(row, proposal, review):
+    context = actions._context(row)
+    path = actions._path(context)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = {"version": actions.VERSION, "input_hash": actions._hash(context),
+            "proposal": proposal, "review": review}
+    data["evidence_hash"] = actions._hash({key: data[key] for key in ("proposal", "review")})
+    path.write_text(json.dumps(data, ensure_ascii=False))
+    return path
+
+
+@pytest.mark.parametrize("reason", [
+    "追加复核：同一摘录无法分别支撑扯衣假揍和装害怕两个动作",
+    "只有提议，没有本场执行证据",
+    "承诺稍后执行，不代表已执行",
+    "这是过去转述，不是本场动作",
+])
+def test_cached_denied_action_blocks_before_planning_without_model(monkeypatch, tmp_path, reason):
+    from app.services.gold_story.gold_chat import expand
+    from app.services.gold_story.gold_chat.repair import GoldChatContractError
+    row, proposal, review = fixture_data(monkeypatch, tmp_path)
+    proposal["actions"][0]["voice_required"] = False
+    review["reviews"][0].update({"pass": False, "voice_required": False, "reason": reason})
+    path = write_cached_receipt(row, proposal, review)
+    before = path.read_bytes(), copy.deepcopy(row)
+    monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: pytest.fail("cached rejection must not call model"))
+    monkeypatch.setattr(expand, "_build_line_plan", lambda **k: pytest.fail("must stop before line planning"))
+    with pytest.raises(GoldChatContractError) as caught:
+        expand._generate_perbeat_candidate(scene_contract=row["payload"]["scene_contract"],
+            beat_chain=[], seed=row["payload"]["dialogue_seed"], row=row)
+    assert reason in str(caught.value) and str(path) in str(caught.value)
+    assert '"seed_id": 2' in str(caught.value) and '"source_fact": 1' in str(caught.value)
+    assert before == (path.read_bytes(), row)
+
+
+def test_cached_approved_mixed_voice_remains_content(monkeypatch, tmp_path):
+    from app.services.gold_story.gold_chat import expand
+    row, proposal, review = fixture_data(monkeypatch, tmp_path)
+    proposal["actions"][0]["voice_required"] = True
+    review["reviews"][0]["voice_required"] = True
+    write_cached_receipt(row, proposal, review)
+    monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: pytest.fail("cache read must not call model"))
+    actions.check_cached_source_action_rejections(row)
+    actions.ensure_source_action_projection(row)
+    visual_ids = actions.pure_action_seed_ids(actions.cached_source_action_projection(row))
+    assert visual_ids == set()
+    contract = {**row["payload"]["scene_contract"], "characters": ["昭昭", "灿灿"]}
+    beats = [{"speaker": unit["speaker"], "intent": unit["intent"]}
+             for unit in row["payload"]["dialogue_seed"]]
+    plan, _ = expand._source_material_skeleton(contract, beats,
+        row["payload"]["dialogue_seed"], source_beats=[1, 2, 3], visual_seed_ids=visual_ids)
+    assert any(slot["role"] == "content" and slot["source_seed_ids"] == [2] for slot in plan)
+
+
+def test_rejection_guard_ignores_stale_cache_and_rejected_speech(monkeypatch, tmp_path):
+    row, proposal, review = fixture_data(monkeypatch, tmp_path)
+    review["reviews"][0].update({"pass": False, "reason": "不支持该发言"})
+    row["payload"]["dialogue_seed"][1]["material_kind"] = "speech"
+    row["payload"]["dialogue_seed"][0]["material_kind"] = "action"
+    write_cached_receipt(row, proposal, review)
+    actions.check_cached_source_action_rejections(row)
+    row["payload"]["dialogue_seed"][1]["material_kind"] = "action"
+    actions.check_cached_source_action_rejections(row)  # Changed seed has a different cache key.
+
+
+def test_rejection_guard_rejects_tampered_receipt(monkeypatch, tmp_path):
+    row, proposal, review = fixture_data(monkeypatch, tmp_path)
+    path = write_cached_receipt(row, proposal, review)
+    data = json.loads(path.read_text())
+    data["review"]["reviews"][0]["pass"] = False
+    path.write_text(json.dumps(data))
+    with pytest.raises(llm.ModelOutputError, match="cached identity mismatch"):
+        actions.check_cached_source_action_rejections(row)
+
+
+def test_joint_first_review_passes_then_denial_blocks_fill_without_fourth_call(monkeypatch, tmp_path):
+    from app.services.gold_story.gold_chat import expand
+    from app.services.gold_story.gold_chat.repair import GoldChatContractError
+    row, proposal, review = joint_action_fixture(monkeypatch, tmp_path)
+    calls = []
+    reason = "追加复核：同一句概括不能分别证明两个具体动作"
+    def respond(system, user, **kwargs):
+        calls.append(json.loads(user))
+        if len(calls) == 1:
+            return copy.deepcopy(proposal)
+        if len(calls) == 2:
+            return copy.deepcopy(review)
+        assert len(calls) == 3
+        denied = copy.deepcopy(review)
+        for verdict in denied["reviews"]:
+            verdict.update({"pass": False, "voice_required": False, "reason": reason})
+        return denied
+    monkeypatch.setattr(llm, "_chat_json", respond)
+    actions.ensure_source_action_projection(row)
+    assert len(calls) == 3
+    monkeypatch.setattr(expand, "_build_line_plan", lambda **k: pytest.fail("must not plan denied actions"))
+    with pytest.raises(GoldChatContractError, match=reason):
+        expand._generate_perbeat_candidate(scene_contract=row["payload"]["scene_contract"],
+            beat_chain=[], seed=row["payload"]["dialogue_seed"], row=row)
+    assert len(calls) == 3
+    receipt = json.loads(actions._path(actions._context(row)).read_text())
+    assert all(v["pass"] is False and v["voice_required"] is False for v in receipt["review"]["reviews"])
+
+
+def test_fresh_denial_is_checked_before_planning(monkeypatch, tmp_path):
+    from app.services.gold_story.gold_chat import expand
+    from app.services.gold_story.gold_chat.repair import GoldChatContractError
+    row, proposal, review = fixture_data(monkeypatch, tmp_path)
+    review["reviews"][0].update({"pass": False, "reason": "本次审核否决"})
+    replies = iter([proposal, review])
+    monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: copy.deepcopy(next(replies)))
+    monkeypatch.setattr(expand, "_build_line_plan", lambda **k: pytest.fail("must not plan denied actions"))
+    with pytest.raises(GoldChatContractError, match="本次审核否决"):
+        expand._generate_perbeat_candidate(scene_contract=row["payload"]["scene_contract"],
+            beat_chain=[], seed=row["payload"]["dialogue_seed"], row=row)

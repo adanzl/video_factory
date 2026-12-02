@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import pytest
+
 from app.services.daily_story.prompts import DAILY_STORY_BODY_CHARS_MIN
 from app.services.daily_story.review import collect_pad_stack_issues
 from app.services.gold_story.gold_chat import convert as gc
@@ -394,3 +396,48 @@ def test_pad_cleanup_leaves_normal_lines_untouched():
     for ln in normal:
         assert ln in kept
 
+
+@pytest.mark.parametrize("line", [
+    "实在不行，让妈妈教你吧。",
+    "实在不行,让妈妈教你吧。",
+    "昭昭，实在不行，让妈妈去教你吧。",
+    "实在不行让妈妈教你。",
+    "这样不行。",
+    "这样不行，得重新来。",
+    "这个办法不行！",
+    "现在不行，明天再说。",
+    "今天不行",
+    "不行！",
+    "我说不行就不行！",
+    "你说这样行不行？",
+])
+def test_bare_buxing_is_meaningful_not_automatic_pad(line):
+    """条件、完整否定和正反问不能仅凭裸“不行”判为垫字并删除。"""
+    assert classify_pad_line(line) == "none"
+    assert sanitize_pad_stack_line(line) == line
+    story = {"dialogue": [{"speaker": "灿灿", "line": line}]}
+    out, changed = apply_clear_pad_sanitize(story)
+    assert not changed
+    assert out == story
+    assert collect_pad_stack_issues(story) == []
+    patched, changed = gc.patch_sanitize_pad_suffix(story)
+    assert not changed
+    assert patched == story
+
+
+@pytest.mark.parametrize(("line", "expected"), [
+    ("这样不行呢呢。", "这样不行呢。"),
+    ("这样不行不行！", "这样不行！"),
+    ("实在不行，让妈妈教你吧呢。", "实在不行，让妈妈教你吧。"),
+    ("这样不行嘛呀！", "这样不行！"),
+    ("不行了呢！", "不行！"),
+])
+def test_explicit_particle_cleanup_preserves_remaining_negation(line, expected):
+    """仍清理明确叠词/叠语气词；清理后留下的实义“不行”不能再被吞掉。"""
+    assert classify_pad_line(line) == "clear_pad"
+    assert sanitize_pad_stack_line(line) == expected
+    story = {"dialogue": [{"speaker": "昭昭", "line": line}]}
+    out, changed = apply_clear_pad_sanitize(story)
+    assert changed
+    assert out["dialogue"][0]["line"] == expected
+    assert story["dialogue"][0]["line"] == line
