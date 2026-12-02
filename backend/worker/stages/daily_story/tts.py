@@ -215,7 +215,8 @@ class DailyTtsStage(StageExecutor):
             script_segments=script['segments'],
         )
         min_audio_duration = source_audio_min_duration(job, segments)
-        tts_report = check_tts_audio(result['audio_path'], sum(timeline_durations), subtitle_cues=result['subtitle_cues'], segments=segments, loudness=loudness, silence=silence, min_duration_sec=min_audio_duration)
+        quality_segments = [{**seg, 'duration_sec': duration} for seg, duration in zip(segments, timeline_durations, strict=True)]
+        tts_report = check_tts_audio(result['audio_path'], sum(timeline_durations), subtitle_cues=result['subtitle_cues'], segments=quality_segments, loudness=loudness, silence=silence, min_duration_sec=min_audio_duration)
         if min_audio_duration is not None and not source_cues_complete(segments, result['subtitle_cues']):
             tts_report = QualityReport(level='major', step='tts', fail_stage='tts', details={'reason': 'source dialogue subtitle cues incomplete'})
         with atomic():
