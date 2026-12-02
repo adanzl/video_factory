@@ -2605,7 +2605,9 @@ def convert_gold_chat(
     """
     from app.services.gold_story.gold_chat.finalize import run_gold_chat_finalize
     from app.services.gold_story.gold_chat.repair import GoldChatRepairBudget
-    from app.services.gold_story.gold_chat.repair import GoldChatContractError, GoldChatFillError
+    from app.services.gold_story.gold_chat.repair import (
+        GoldChatContractError, GoldChatFillError, GoldChatSourceMappingUnavailable,
+    )
     from app.services.llm.llm_mgr import (
         llm_deadline, LLMTimeBudgetExceeded, LLMDeadlineExpired, start_llm_deadline_timer, llm_usage_context,
     )
@@ -2855,7 +2857,8 @@ def convert_gold_chat(
                 finish_stage(current_stage)
                 from app.services.gold_story.gold_chat.finalize import GoldChatAcceptanceIncomplete
 
-                if isinstance(exc, (LLMTimeBudgetExceeded, GoldChatAcceptanceIncomplete)):
+                if isinstance(exc, (LLMTimeBudgetExceeded, GoldChatAcceptanceIncomplete,
+                                    GoldChatSourceMappingUnavailable)):
                     raise
                 if isinstance(exc, GoldChatContractError) and contract_retry_used:
                     raise

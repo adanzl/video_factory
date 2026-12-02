@@ -2287,6 +2287,10 @@ def _source_material_skeleton(
                 and not _source_parent_continuation(plan[-1], row)
                 and not (single_child_mainline and row["speaker"] in _KID_NAMES
                          and _source_content_continuation(plan[-1], row))):
+            if scene_contract.get("source_grounded") is True and row["speaker"] in _KID_NAMES:
+                from app.services.gold_story.gold_chat.repair import GoldChatSourceMappingUnavailable
+
+                raise GoldChatSourceMappingUnavailable(previous=plan[-1], following=row)
             other = next((k for k in kids if k != row["speaker"]), "")
             if not other:
                 raise GoldChatContractError("perbeat: 素材单元之间没有合法的接话角色")

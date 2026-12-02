@@ -23,6 +23,28 @@ class GoldChatSourceMappingError(GoldChatContractError):
     """仅凭角色顺序无法唯一对齐素材，需要显式语义分配。"""
 
 
+class GoldChatSourceMappingUnavailable(GoldChatContractError):
+    """来源交替需要一条无依据发言；重填词或重抽同一计划不能补出事实。"""
+
+    reason_code = "source_mapping_unavailable"
+    retryable = False
+
+    def __init__(self, *, previous: dict[str, Any], following: dict[str, Any]) -> None:
+        from copy import deepcopy
+
+        keys = ("beat", "speaker", "addressee", "source_seed_ids", "role", "intent")
+        self.diagnostics = {
+            "reason_code": self.reason_code,
+            "detail": "alternation_requires_unsupported_speech",
+            "previous": deepcopy({key: previous.get(key) for key in keys}),
+            "following": deepcopy({key: following.get(key) for key in keys}),
+        }
+        super().__init__(
+            "source_mapping_unavailable: 相邻儿童来源发言无法交替，"
+            "不得凭空插入另一孩子的答话；须保留来源事实、受话人与先后顺序"
+        )
+
+
 class GoldChatFillError(ValueError):
     """逐拍填词失败，保留候选和具体失败槽，交唯一外层重试。"""
 

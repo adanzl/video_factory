@@ -7837,6 +7837,12 @@ def test_single_source_mainline_does_not_extend_to_other_existing_cases(mode):
     elif mode == 'balanced':
         seed[5]['speaker'] = '灿灿';sc['beat_chain'][5]['speaker'] = '灿灿'
     else: sc['source_role_ledger']['source_actor_registry'] = False
+    if mode != 'creative':
+        # 旧预期靠无源reaction打断儿童连说；来源计划现在须明确报无法映射。
+        from app.services.gold_story.gold_chat.repair import GoldChatSourceMappingUnavailable
+        with pytest.raises(GoldChatSourceMappingUnavailable):
+            gex._source_material_skeleton(sc, sc['beat_chain'], seed)
+        return
     plan, _ = gex._source_material_skeleton(sc, sc['beat_chain'], seed)
     assert not gex._source_single_child_mainline(sc, plan)
     assert any(row['role'] == 'reaction' for row in plan)
