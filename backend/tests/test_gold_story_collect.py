@@ -13,7 +13,7 @@ from app.services.gold_story.collect import (
 
 def _set_source(monkeypatch, text):
     from app.services.gold_story.collect import source_record
-    data = {"version":source_record.VERSION,"record_hash":"fixed","input_video_sha256":"a"*64,"evidence":{},
+    data = {"version":source_record.VERSION,"record_hash":"fixed","input_video_sha256":"a"*64,"event_window":None,"evidence":{},
             "source":{"has_complete_event":True,"confidence":.9,"source_type":"field","source_story":"unused summary",
                 "actors":[],"facts":[{"text":text,"actor_ids":[],"kind":"spoken","required":True,"evidence_time_sec":0}],
                 "closing_fact_indices":[1],"critical_uncertainties":[],"reason":"synthetic source"}}
@@ -29,6 +29,22 @@ def source_model_boundary(monkeypatch):
     monkeypatch.setattr(source_media,"chat_json",unexpected)
     monkeypatch.setattr(llm,"_chat_json",unexpected)
     monkeypatch.setattr(llm,"_fact_text_model",lambda:"qwen-test")
+
+
+@pytest.fixture(autouse=True)
+def native_admission_boundary(monkeypatch):
+    # These are collection orchestration tests. Native generation and its state
+    # transitions have dedicated tests; never let this suite send real requests.
+    from flask import has_app_context
+    from app.services.gold_story.collect import admission
+    from app.repositories import repo_gold_story as repo
+    def admitted(gid, *, config):
+        if has_app_context():
+            row = repo.get_story(gid)
+            repo.update_story_status(gid, status="active", audit=(row.get("payload") or {}).get("audit") or {"pass": True})
+        return {"action": "ok", "status": "active", "reason": None,
+                "production_admission": {"phase": "passed", "test_native_boundary": True}}
+    monkeypatch.setattr(admission, "admit_collected_story", admitted)
 
 
 def test_engagement_norm():
@@ -2215,3 +2231,15 @@ def test_early_terminal_export_failure_reports_persistence_without_regeneration(
     assert len(calls) == 1 and repo.get_by_source_id(source_id=sid)["status"] == "rejected"
     assert result["action"] == "error" and result["stage"] == "export" and result["persisted"] is True
     assert result["retryable"] is False and result["error"] == "export storage unavailable"
+
+
+@pytest.mark.parametrize("score,expected", [(0.5, "rejected"), (0.51, "processing")])
+def test_processing_native_admission_keeps_original_auto_score_gate(app_ctx, score, expected):
+    from app.repositories import repo_gold_story as repo
+    gid = _pending_source("BV1ADMIT0001")
+    repo.update_story_from_pipeline(gid, mechanism="M6", structure_type="A",
+        title="native admission source", conflict_core="source event", story_raw="same complete source event",
+        payload={"audit": {"pass": True}}, auto_score=score, status="processing")
+    row = repo.get_story(gid)
+    assert row["status"] == expected
+    if expected == "rejected": assert row["payload"]["audit"]["pass"] is False

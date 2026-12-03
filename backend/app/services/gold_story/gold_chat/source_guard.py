@@ -2,6 +2,23 @@
 from __future__ import annotations
 
 from typing import Any
+from contextlib import contextmanager
+from contextvars import ContextVar
+
+
+_collection_admission_id: ContextVar[int | None] = ContextVar("collection_admission_id", default=None)
+
+
+@contextmanager
+def collection_admission_execution(gold_story_id: int):
+    """Only the current collector may complete its unpublished admission draft."""
+    if int(gold_story_id) <= 0:
+        raise ValueError("Collection admission requires a positive source id")
+    token = _collection_admission_id.set(int(gold_story_id))
+    try:
+        yield
+    finally:
+        _collection_admission_id.reset(token)
 
 
 class GoldChatSourceNotEligible(ValueError):
@@ -12,6 +29,12 @@ class GoldChatSourceNotEligible(ValueError):
 def require_convertible_source(row: dict[str, Any]) -> None:
     payload = row.get("payload") or {}
     audit = payload.get("audit") or {}
+    admission = payload.get("collection_production_admission") or {}
+    if admission and not isinstance(admission, dict):
+        raise GoldChatSourceNotEligible("source_not_eligible: 采集制作准入状态无效")
+    if (admission and admission.get("phase") != "passed"
+            and _collection_admission_id.get() != int(row.get("id") or 0)):
+        raise GoldChatSourceNotEligible("source_not_eligible: 采集尚未通过成稿制作准入，请等待采集完成或重试采集")
     # Legacy/in-memory callers may omit collection status/audit entirely.
     # An explicit rejection is authoritative; force only replaces an export.
     if row.get("status") not in ("rejected", "archived") and audit.get("pass") is not False:

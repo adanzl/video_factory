@@ -301,6 +301,17 @@ def process_candidate(
             "reason": title_reason,
         }
 
+    if (existing_row and not force_transcript
+            and (clip_transcript is None or clip_transcript.get("existing_scope") is True)):
+        from .admission import resume_completed_admission
+        resumed = resume_completed_admission(existing_row, config=cfg)
+        if resumed is not None:
+            gid = int(existing_row["id"])
+            fresh = repo_gold_story.get_story(gid)
+            return {**base, **resumed, "id": gid, "audit_pass": True,
+                    "resumed_completed_admission": True, "persisted": True,
+                    **_export_collection_result(fresh, cfg)}
+
     # 自动搜索保留资源门控；手动长素材先选连续片段再识别，不以时长判断内容价值。
     max_duration = int(getattr(cfg, "gold_story_max_duration_sec", 0) or 0)
     duration_sec = int(candidate.duration_sec or 0)
@@ -583,6 +594,11 @@ def process_candidate(
                 "audit_reasons": audit.get("reject_reasons") or [], "source_clip": clip_transcript.get("source_clip")}
 
     transcript_backend = "qwen-omni-source-facts"
+    from .admission import admission_pending, admit_collected_story, persist_admission_stages
+    persist_status = insert_status
+    if insert_status == "active":
+        payload["collection_production_admission"] = admission_pending(record)
+        persist_status = "processing"
 
     if overwrite_existing and existing_row:
         gid = int(existing_row["id"])
@@ -598,16 +614,25 @@ def process_candidate(
             transcript_path=str(transcript_path) if transcript_text else None,
             engagement_score=float(norm),
             engagement_norm=norm,
-            status=insert_status,
+            status=persist_status,
             expected_row=existing_row,
         )
         fresh = repo_gold_story.get_story(gid)
         insert_status = str(updated.get("status") or insert_status)
         if updated.get("reason") == "auto_score_below_threshold":
             audit = (fresh.get("payload") or {}).get("audit") or audit
+        admission_result = {}
+        if insert_status == "processing":
+            admission_result = _checkpoint_call(
+                h0c_meta["collection_stage_records"], "production_admission",
+                admit_collected_story, gid, config=cfg)
+            persist_admission_stages(gid, admission_result, h0c_meta["collection_stage_records"])
+            fresh = repo_gold_story.get_story(gid)
+            insert_status = str(admission_result["status"])
+            audit = (fresh.get("payload") or {}).get("audit") or audit
         export_result = _export_collection_result(fresh, cfg)
-        action = "ok" if insert_status == "active" else "reject"
-        reason = updated.get("reason")
+        action = admission_result.get("action") or ("ok" if insert_status == "active" else "reject")
+        reason = admission_result.get("reason") or updated.get("reason")
         if action == "reject" and reason is None:
             reason = (
                 "low_audience_laugh"
@@ -620,12 +645,16 @@ def process_candidate(
             "action": action,
             "reason": reason,
             "status": insert_status,
-            "audit_pass": audit.get("pass"),
+            "audit_pass": insert_status == "active" and audit.get("pass"),
             "audit_reasons": audit.get("reject_reasons") or [],
             "transcript_chars": len(transcript_text),
             "transcript_repaired_chars": len(transcript_for_h2),
             "story_raw_chars": len(story_raw_text),
             "auto_score": updated.get("auto_score"),
+            **({"production_admission": admission_result["production_admission"], "stage": "production_admission", "persisted": True}
+               if admission_result else {}),
+            **{key: admission_result[key] for key in ("error", "retryable", "failure_kind", "reason_code")
+               if key in admission_result},
             **export_result,
         }
 
@@ -644,10 +673,24 @@ def process_candidate(
         engagement_norm=norm,
         transcript_backend=transcript_backend,
         transcript_path=str(transcript_path) if transcript_text else None,
-        status=insert_status,
+        status=persist_status,
     )
     if result.get("action") == "insert" and result.get("id"):
         row = repo_gold_story.get_story(int(result["id"]))
+        if persist_status == "processing":
+            admission_result = _checkpoint_call(
+                h0c_meta["collection_stage_records"], "production_admission",
+                admit_collected_story, int(result["id"]), config=cfg)
+            persist_admission_stages(int(result["id"]), admission_result, h0c_meta["collection_stage_records"])
+            insert_status = str(admission_result["status"])
+            result.update(status=insert_status, production_admission=admission_result["production_admission"],
+                          stage="production_admission", persisted=True)
+            if admission_result["action"] != "ok":
+                result.update(action=admission_result["action"], reason=admission_result["reason"])
+                result.update({key: admission_result[key] for key in ("error", "retryable", "failure_kind", "reason_code")
+                               if key in admission_result})
+            row = repo_gold_story.get_story(int(result["id"]))
+            audit = (row.get("payload") or {}).get("audit") or audit
         result.update(_export_collection_result(row, cfg))
     action = result.get("action")
     if action == "insert" and insert_status == "rejected":
@@ -662,7 +705,7 @@ def process_candidate(
         if result.get("reason") in {"duplicate_content_hash", "duplicate_similar_story"}:
             result["duplicate_id"] = result.pop("id", None)
         return {**base, **result, "audit_pass": audit.get("pass")}
-    return {**base, **result, "audit_pass": audit.get("pass"), "status": insert_status}
+    return {**base, **result, "audit_pass": insert_status == "active" and audit.get("pass"), "status": insert_status}
 
 
 def _build_candidate_from_bvid(

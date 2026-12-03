@@ -770,7 +770,7 @@ def update_story_from_pipeline(
         )
     )
     payload = dict(payload)
-    score_rejected = status == "active" and score < _MIN_AUTO_SCORE
+    score_rejected = status in {"active", "processing"} and score < _MIN_AUTO_SCORE
     if score_rejected:
         status = "rejected"
         audit = dict(payload.get("audit") or {})
