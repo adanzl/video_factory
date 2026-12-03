@@ -22,9 +22,11 @@
         删除{{ selectedIds.length ? `（${selectedIds.length}）` : "" }}
       </el-button>
       <el-checkbox v-model="batchForce" size="small">已导出也重跑</el-checkbox>
-      <el-checkbox v-model="filterExcludeArchived" size="small" @change="onFilterChange">
-        包含已归档
-      </el-checkbox>
+      <el-select v-model="filterStatuses" multiple clearable collapse-tags collapse-tags-tooltip
+        placeholder="全部状态" aria-label="状态筛选" size="small" class="w-64" @change="onFilterChange">
+        <el-option v-for="status in STORY_STATUSES" :key="status" :value="status"
+          :label="formatStoryStatus(status)" />
+      </el-select>
       <el-radio-group v-model="filterHasStory" size="small" @change="onFilterChange">
         <el-radio-button value="">全部</el-radio-button>
         <el-radio-button value="yes">已导入日常</el-radio-button>
@@ -141,9 +143,6 @@
           <el-button type="primary" link size="small" @click.stop="viewItem(row)">
             查看
           </el-button>
-          <el-button type="primary" link size="small" @click.stop="viewTranscript(row)">
-            逐字稿
-          </el-button>
           <el-button
             v-if="row.status !== 'archived'"
             type="warning"
@@ -246,6 +245,26 @@ const transcriptTitle = ref<string | null>(null);
 const FILTER_HAS_STORY_KEY = "goldChatFilterHasStory";
 const FILTER_HAS_STORY_VALUES = ["", "yes", "no"];
 const FILTER_EXCLUDE_ARCHIVED_KEY = "goldChatFilterExcludeArchived";
+const FILTER_STATUSES_KEY = "goldChatFilterStatuses";
+const STORY_STATUSES = ["active", "pending", "processing", "failed", "rejected", "archived", "promoted", "retired"];
+
+function readStoredStatuses(): string[] {
+  const raw = localStorage.getItem(FILTER_STATUSES_KEY);
+  if (raw !== null) {
+    try {
+      const stored: unknown = JSON.parse(raw);
+      if (Array.isArray(stored)) {
+        return [...new Set(stored.filter((value): value is string =>
+          typeof value === "string" && STORY_STATUSES.includes(value)))];
+      }
+    } catch {
+      // Fall back to the previous archive preference if storage is invalid.
+    }
+  }
+  return localStorage.getItem(FILTER_EXCLUDE_ARCHIVED_KEY) === "false"
+    ? STORY_STATUSES.filter((status) => status !== "archived")
+    : [];
+}
 
 function readStoredChoice(key: string, allowed: string[]): string {
   const raw = localStorage.getItem(key);
@@ -265,9 +284,7 @@ const page = ref(readStoredPositiveInt(PAGE_KEY, 1));
 const pageSize = ref(readStoredPositiveInt(PAGE_SIZE_KEY, 15));
 const total = ref(0);
 const filterHasStory = ref(readStoredChoice(FILTER_HAS_STORY_KEY, FILTER_HAS_STORY_VALUES));
-const filterExcludeArchived = ref(
-  localStorage.getItem(FILTER_EXCLUDE_ARCHIVED_KEY) !== "false",
-);
+const filterStatuses = ref<string[]>(readStoredStatuses());
 const batchForce = ref(false);
 const collectPhase = ref("");
 const collectEnqueued = ref(0);
@@ -681,7 +698,7 @@ async function fetchItems(opts?: { quiet?: boolean; allowPageClamp?: boolean }) 
     const res = await listGoldChats({
       limit: pageSize.value,
       offset: (page.value - 1) * pageSize.value,
-      exclude_archived: !filterExcludeArchived.value,
+      status: filterStatuses.value.length ? filterStatuses.value.join(",") : undefined,
       ...(filterHasStory.value === "yes"
         ? { has_story: true }
         : filterHasStory.value === "no"
@@ -779,7 +796,7 @@ async function pollReimportStatus() {
 
 function onFilterChange() {
   localStorage.setItem(FILTER_HAS_STORY_KEY, filterHasStory.value);
-  localStorage.setItem(FILTER_EXCLUDE_ARCHIVED_KEY, String(filterExcludeArchived.value));
+  localStorage.setItem(FILTER_STATUSES_KEY, JSON.stringify(filterStatuses.value));
   page.value = 1;
   persistPage();
   selectedIds.value = [];
@@ -808,13 +825,6 @@ function onRowClick(row: GoldChatListItem, _column: unknown, event: MouseEvent) 
   const target = event.target as HTMLElement | null;
   if (target?.closest(".el-checkbox, .el-button, a")) return;
   viewItem(row);
-}
-
-function viewTranscript(row: GoldChatListItem) {
-  transcriptId.value = row.id;
-  transcriptSourceId.value = row.source_id;
-  transcriptTitle.value = row.title;
-  showTranscript.value = true;
 }
 
 function openTranscriptFromDetail(payload: {

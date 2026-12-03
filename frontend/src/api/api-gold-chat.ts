@@ -278,6 +278,8 @@ export function formatGoldChatQualityScores(
 }
 
 export async function listGoldChats(params: {
+  /** 状态筛选，多选时用逗号分隔；不传表示全部 */
+  status?: string;
   /** true=已导入日常故事；false=未导入 */
   has_story?: boolean;
   /** 排除已归档条目 */

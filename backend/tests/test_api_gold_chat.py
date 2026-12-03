@@ -414,6 +414,37 @@ def test_api_archive(app_ctx):
     assert gid not in hidden_ids
 
 
+@pytest.mark.parametrize("selected,expected", [
+    ("failed,archived", ["failed", "archived", "failed"]),
+    (" failed , archived , failed ", ["failed", "archived", "failed"]),
+    ("active", ["active"]),
+    (",,", []),
+    ("failed') OR 1=1 --", []),
+])
+def test_api_list_multiple_statuses_keeps_total_and_pagination(app_ctx, selected, expected):
+    from app.repositories import sql_exec as sql
+    for index, status in enumerate(["active", "failed", "archived", "rejected", "failed"]):
+        sql.execute(
+            "INSERT INTO gold_story (source, source_id, url, status, mechanism, "
+            "structure_type, auto_score, content_hash, payload_json) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            ("bili", f"BV1STATUS{index}", "", status, "M6", "A", .8, f"status-{index}", "{}"),
+        )
+    sql.commit()
+    client = app_ctx.test_client()
+    pages = []
+    for offset in (0, 2):
+        response = client.get("/v_factory/api/gold_chat/list", query_string={
+            "status": selected, "limit": 2, "offset": offset,
+        })
+        assert response.status_code == 200
+        body = response.get_json()
+        assert body["total"] == len(expected)
+        pages.extend(body["items"])
+    assert [row["status"] for row in pages] == expected
+    assert [row["id"] for row in pages] == sorted((row["id"] for row in pages), reverse=True)
+
+
 def test_api_collect(app_ctx, monkeypatch):
     from app.services.gold_story import gold_story_mgr as mgr_mod
 

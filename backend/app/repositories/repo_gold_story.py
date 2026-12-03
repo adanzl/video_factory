@@ -307,8 +307,15 @@ def _list_where(
     clauses: list[str] = []
     params: list[Any] = []
     if status:
-        clauses.append("status = ?")
-        params.append(status)
+        statuses = list(dict.fromkeys(value.strip() for value in status.split(",") if value.strip()))
+        if len(statuses) == 1:
+            clauses.append("status = ?")
+            params.append(statuses[0])
+        elif statuses:
+            clauses.append("status IN (" + ",".join("?" for _ in statuses) + ")")
+            params.extend(statuses)
+        else:
+            clauses.append("1 = 0")
     if structure_type:
         clauses.append("structure_type = ?")
         params.append(structure_type)
