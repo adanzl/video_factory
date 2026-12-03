@@ -138,25 +138,27 @@
           </el-tooltip>
         </template>
       </el-table-column>
-      <el-table-column label="操作" width="220" fixed="right">
+      <el-table-column label="操作" width="140" fixed="right">
         <template #default="{ row }">
-          <el-button type="primary" link size="small" @click.stop="viewItem(row)">
-            查看
-          </el-button>
-          <el-button
-            v-if="row.status !== 'archived'"
-            type="warning"
-            link
-            size="small"
-            :loading="archivingId === row.id"
-            @click.stop="handleArchiveOne(row)"
-          >
-            归档
-          </el-button>
-          <el-button type="danger" link size="small" :loading="deletingId === row.id"
-            @click.stop="handleDeleteOne(row)">
-            删除
-          </el-button>
+          <div class="gold-chat-actions flex items-center gap-1">
+            <el-button type="primary" link size="small" @click.stop="viewItem(row)">
+              查看
+            </el-button>
+            <el-button
+              v-if="row.status !== 'archived'"
+              type="warning"
+              link
+              size="small"
+              :loading="archivingId === row.id"
+              @click.stop="handleArchiveOne(row)"
+            >
+              归档
+            </el-button>
+            <el-button type="danger" link size="small" :loading="deletingId === row.id"
+              @click.stop="handleDeleteOne(row)">
+              删除
+            </el-button>
+          </div>
         </template>
       </el-table-column>
     </el-table>
@@ -1186,6 +1188,10 @@ usePageRefresh(() => void fetchItems({ quiet: true }));
 </script>
 
 <style scoped>
+:deep(.gold-chat-actions .el-button + .el-button) {
+  margin-left: 0;
+}
+
 :deep(.gold-chat-row) {
   cursor: pointer;
 }
