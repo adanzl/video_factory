@@ -522,3 +522,30 @@ def validate_execution_plan(contract: dict[str, Any], seed: list[Any]) -> None:
             or contract.get("source_execution_seed_hash") != _hash(seed)
             or contract.get("beat_chain") != _execution_beats(seed)):
         raise ModelOutputError("source execution plan differs from actual seed")
+
+
+EXECUTION_MATERIAL_MODEL = "reviewed_authorized_material"
+
+def execution_source_record(row: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Original AV facts stay immutable; reviewed adaptations bind a separate execution source."""
+    payload = (row or {}).get("payload") or {}
+    original = payload.get("source_fact_record")
+    adaptation = payload.get("gold_chat_adaptation")
+    prepared = adaptation.get("pipeline_preparation") if isinstance(adaptation, dict) else None
+    record = prepared.get("execution_source_record") if isinstance(prepared, dict) else None
+    if record is None:
+        return original if isinstance(original, dict) else None
+    from app.services.gold_story.gold_chat.status import gold_chat_source_text
+    from app.services.gold_story.gold_chat.adaptation import _review_passes
+    actual_text = gold_chat_source_text(row or {})
+    if (not isinstance(record, dict) or not isinstance(original, dict)
+            or record.get("version") != VERSION or record.get("model") != EXECUTION_MATERIAL_MODEL
+            or original.get("record_hash") != _content_hash(original)
+            or record.get("record_hash") != _content_hash(record)
+            or (record.get("evidence") or {}).get("original_record_hash") != original.get("record_hash")
+            or record.get("input_video_sha256") != original.get("input_video_sha256")
+            or (record.get("source") or {}).get("material_text_hash") != _hash(actual_text)
+            or not isinstance(prepared, dict) or not _review_passes(prepared.get("review"))
+            or prepared.get("candidate_hash") != _hash({"story_raw": actual_text, "beat": prepared.get("beat")})):
+        raise ModelOutputError("授权改编执行来源未绑定当前原始事实、授权正文及独立审核")
+    return record

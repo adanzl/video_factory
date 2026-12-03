@@ -42,7 +42,7 @@ def _hash(value: Any) -> str:
 def _context(row: dict[str, Any] | None) -> dict[str, Any] | None:
     from app.services.gold_story.collect import source_record, source_roles
     payload = (row or {}).get("payload") or {}
-    record = payload.get("source_fact_record")
+    record = source_record.execution_source_record(row)
     sc = payload.get("scene_contract") or {}
     if (not isinstance(record, dict) or not isinstance(sc, dict) or sc.get("source_grounded") is not True
             or (payload.get("audit") or {}).get("pass") is not True

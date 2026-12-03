@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from typing import Any
+from app.services.gold_story.collect import source_record
 
 VERSION = "source_structure_evidence_v1"
 
@@ -205,11 +206,11 @@ def verified_source_role_mapping(row: dict[str, Any] | None) -> str | None:
     payload = (row or {}).get("payload") or {}
     if not isinstance(payload, dict):
         return None
-    record = payload.get("source_fact_record")
+    record = source_record.execution_source_record(row)
     audit = payload.get("audit")
     if not isinstance(record, dict) or not isinstance(audit, dict) or audit.get("pass") is not True:
         return None
-    from app.services.gold_story.collect import source_record, source_roles
+    from app.services.gold_story.collect import source_roles
     contract = payload.get("scene_contract") or {}
     ledger = contract.get("source_role_ledger") if isinstance(contract, dict) else None
     cast = contract.get("source_role_cast") if isinstance(contract, dict) else None
@@ -228,7 +229,6 @@ def prepare_source_structure_review(chat: dict[str, Any], row: dict[str, Any] | 
     payload = (row or {}).get("payload") or {}
     approval = payload.get("audit") if isinstance(payload, dict) else None
     if isinstance(payload, dict) and chat.get("gold_source_grounded") is True and isinstance(approval, dict) and approval.get("pass") is True:
-        from app.services.gold_story.collect import source_record
         if payload.get("source_fact_record") is not None or payload.get("source_flow_version") == source_record.VERSION:
             from app.services.gold_story.gold_chat.status import gold_chat_source_text
             actual_source = gold_chat_source_text(row or {})
@@ -240,7 +240,7 @@ def prepare_source_structure_review(chat: dict[str, Any], row: dict[str, Any] | 
                 chat = {**chat, "source_raw": actual_source, "quality": quality}
     if not isinstance(payload, dict) or not is_source_grounded_dialogue(chat):
         return prepare_source_visual_actions(chat, row)
-    record = payload.get("source_fact_record")
+    record = source_record.execution_source_record(row)
     audit = payload.get("audit")
     if not isinstance(record, dict) or not isinstance(audit, dict) or audit.get("pass") is not True:
         return prepare_source_visual_actions(chat, row)
@@ -261,7 +261,7 @@ def source_visual_actions_for_plan(plan: list[dict[str, Any]], row: dict[str, An
     from app.services.gold_story.collect import source_record, source_roles
 
     payload = (row or {}).get("payload") or {}
-    record = payload.get("source_fact_record")
+    record = source_record.execution_source_record(row)
     contract = payload.get("scene_contract") or {}
     if (not isinstance(record, dict) or not isinstance(contract, dict)
             or (payload.get("audit") or {}).get("pass") is not True
@@ -442,8 +442,7 @@ def source_visual_actions_for_segments(chat: dict[str, Any], segments: list[dict
 def project_source_dialogue_material(row: dict[str, Any]) -> dict[str, Any]:
     """Pure, currently unhooked projection; no repository or production writes."""
     from copy import deepcopy
-    from app.services.gold_story.collect import source_record
-    payload=row['payload'];record=payload.get('source_fact_record') or {};contract=payload.get('scene_contract') or {}
+    payload=row['payload'];record=source_record.execution_source_record(row) or {};contract=payload.get('scene_contract') or {}
     ledger=contract.get('source_role_ledger') or {}
     if (contract.get('source_grounded') is not True or (payload.get('audit') or {}).get('pass') is not True
             or record.get('version')!=source_record.VERSION

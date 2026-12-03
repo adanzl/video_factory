@@ -645,7 +645,7 @@ function clearCollectListFiltersReset() {
 function formatReimportDone(res: GoldStoryReimportResult): string {
   return (
     `重新导入完成：成功 ${res.ok ?? 0}，覆盖 ${res.updated ?? 0}，` +
-    `新建 ${res.inserted ?? 0}，驳回 ${res.rejected ?? 0}，跳过 ${res.skipped ?? 0}，失败 ${res.failed ?? 0}`
+    `新建 ${res.inserted ?? 0}，未入选 ${res.rejected ?? 0}，跳过 ${res.skipped ?? 0}，失败 ${res.failed ?? 0}`
   );
 }
 

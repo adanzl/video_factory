@@ -2367,3 +2367,59 @@ def test_projected_source_plan_reaches_semantic_audit_without_inventing_fourth_f
         assert not passed and any('source execution plan differs' in reason for reason in reasons)
     else:
         assert not passed and any('speaker' in reason for reason in reasons)
+
+
+def test_reviewed_adaptation_preserves_location_literal_and_actual_last_speaker(monkeypatch):
+    from copy import deepcopy
+    contract = _grounded_contract(); contract["location"] = "车内及饮品店外"
+    contract["object"] = "护士阿姨与沪上阿姨"
+    calls = []
+    def chat(system, user):
+        calls.append(user); return deepcopy(contract)
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    result = llm_steps.build_scene_contract(story_raw="车内及饮品店外，妈妈问，两个孩子回答，以孩子揭晓收束。",
+        h3={"structure_type": "N", "reviewed_material": True})
+    assert result["location"] == contract["location"]
+    assert result["beat_chain"][-1]["speaker"] == contract["beat_chain"][-1]["speaker"]
+    assert len(result["beat_chain"]) == len(contract["beat_chain"])
+    assert result["closing_intent"] == contract["closing_intent"]
+    assert result["object"] == contract["object"] and result["facts"] == []
+    assert result["reviewed_material"] is True and result.get("source_grounded") is not True
+    assert "不套家长服软" in calls[0]
+
+
+def test_reviewed_adaptation_still_rejects_turns_over_existing_cap(monkeypatch):
+    from copy import deepcopy
+    contract = _grounded_contract(); contract["beat_chain"] *= 5
+    calls = []
+    def chat(*args, **kw):
+        calls.append(1); return deepcopy(contract)
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    with pytest.raises(llm_steps.SourceRejected, match="source_mapping_unavailable"):
+        llm_steps.build_scene_contract(story_raw="妈妈问，两个孩子回答。",
+            h3={"structure_type": "N", "reviewed_material": True})
+    assert len(calls) == 2
+
+
+def test_reviewed_adaptation_seed_keeps_child_question_and_last_response(monkeypatch):
+    from copy import deepcopy
+    contract = _grounded_contract(); contract["reviewed_material"] = True
+    seed = [{"speaker": r["speaker"], "intent": r["intent"]} for r in contract["beat_chain"]]
+    monkeypatch.setattr(llm_steps, "_chat_json", lambda *a, **kw: {
+        "dialogue_seed": deepcopy(seed), "dialogue_confidence": .9, "closing_intent": contract["closing_intent"]})
+    result = llm_steps.build_dialogue_seed(story_raw="\n".join(r["speaker"] + "：" + r["intent"] for r in seed),
+        h3={"structure_type": "N"}, scene_contract=contract)
+    assert [(r["speaker"], r["intent"]) for r in result["dialogue_seed"]] == [(r["speaker"], r["intent"]) for r in seed]
+
+
+def test_reviewed_material_h3_uses_existing_text_route_without_hidden_reasoning(monkeypatch):
+    calls = []
+    monkeypatch.setattr(llm_steps, "_fact_text_model", lambda: "deepseek-test")
+    def chat(system, user, **kw):
+        calls.append(kw)
+        return {"mechanism": "M1", "structure_type": "A", "beat": ["起因", "争抢", "受阻", "收束"],
+                "structure_confidence": .9, "structure_mapping_note": "根据当前素材"}
+    monkeypatch.setattr(llm_steps, "_chat_json", chat)
+    result = llm_steps.structurize_story(title="测试", story_raw="姐弟争抢同一个玩具，最后各退一步。", reviewed_material=True)
+    assert calls[0]["model"] == "deepseek-test" and calls[0]["thinking_enabled"] is False
+    assert result["structure_confidence"] == .9

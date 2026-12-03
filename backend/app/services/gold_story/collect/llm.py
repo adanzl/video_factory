@@ -1737,6 +1737,7 @@ def structurize_story(
     source_feedback: str = "",
     source_transcript: str = "",
     source_role_ledger: dict[str, Any] | None = None,
+    reviewed_material: bool = False,
 ) -> dict[str, Any]:
     """H3：story_raw → mechanism + beat。"""
     user = _H3_USER.format(
@@ -1756,7 +1757,9 @@ def structurize_story(
         user += "\n原文为保真保留未知标签；已确认的功能关系见账本，不因标签未知而否定已确认的问答关系。结构是否适配仍按实际事件判断，不预设通过。"
     source_model = (_fact_text_model() if source_role_ledger and source_role_ledger.get("source_actor_registry") is True
                     else get_settings().gold_story_transcript_repair_model if source_transcript else None)
-    if source_model:
+    if reviewed_material:
+        data = _chat_json(_H3_SYSTEM, user, thinking_enabled=False, model=_fact_text_model(), max_tokens=4096)
+    elif source_model:
         # 固定事实用可见JSON输出，避免DS把输出预算耗尽在推理内容上。
         fact_mode=bool(source_role_ledger and source_role_ledger.get("source_actor_registry") is True)
         data = _chat_json(_H3_SYSTEM, user, thinking_enabled=False, model=source_model,
@@ -1826,6 +1829,7 @@ def build_scene_contract(
     material_plan: bool = False,
 ) -> dict[str, Any]:
     """H3a：story_raw → 可拍场景契约。"""
+    reviewed_material = h3.get("reviewed_material") is True
     material_plan = bool(material_plan and source_grounded and source_role_ledger and source_role_ledger.get("source_actor_registry") is True)
     from app.services.gold_story.scene import remap_story_raw_sibling_roles
     from functools import partial
@@ -1839,9 +1843,15 @@ def build_scene_contract(
         h3_json=json.dumps(h3, ensure_ascii=False, indent=2),
         story_raw=story_raw[:4000],
         source_type=source_type or "field",
-        gold_scene_snippet="" if source_grounded else GOLD_H3A_SCENE_SNIPPET,
-        place_catalog=format_place_catalog_for_prompt(),
+        gold_scene_snippet="" if source_grounded or reviewed_material else GOLD_H3A_SCENE_SNIPPET,
+        place_catalog=("保留已审核素材中的实际功能场景，不替换成目录房间" if reviewed_material else format_place_catalog_for_prompt()),
     )
+    if reviewed_material:
+        base_user += ("\n【已独立审核的授权改编素材】只按当前素材分拍，不进行第二次创意改写。"
+                      "location保留素材的车内、店外等实际功能场景，facts为空数组，原始来源和完整事实已另外保留。"
+                      "原有否认/怀疑不能写成已证实事件；普通追问仍由素材中的实际角色承接。"
+                      "逐条保留已有问答、名称、代词指向和实际最后回应，不套家长服软、不另加收束拍。"
+                      "两孩都必须有素材支持的拍，min_turns合计遵守正常类型预算。")
     if source_feedback:
         base_user += "\n【上轮来源事实审核失败，重建契约须纠正且不得补造事实】\n" + source_feedback[:2000]
     if source_grounded:
@@ -1936,6 +1946,10 @@ def build_scene_contract(
         base_user = json.dumps({"source_role_ledger": source_role_ledger, "source_cast_review": reviewed_cast,
                                 "structure_candidate": h3, "source_type": source_type,
                                 "feedback": source_feedback, "material_plan": True}, ensure_ascii=False) + "\n" + _SOURCE_FACT_RULES
+    if reviewed_material:
+        system += ("\n本次是已独立审核素材的分拍任务，不是重新创作。以提供的实际地点、问答归属和最后回应为准，"
+                   "覆盖通用示例中的房间选择、怪词替换和家长服软收束模板；不新增剧情和第二份事实声明。"
+                   "仍须遵守正常角色、句数预算和结构类型要求，不能以已授权为由声称通过任何检测。")
     planning_feedback = ""
     for attempt in range(2):
         user = base_user + (age_retry_hint if attempt and last_age_errs else "")
@@ -1999,7 +2013,11 @@ def build_scene_contract(
         data["source_type"] = str(
             data.get("source_type") or source_type or "field"
         ).lower()
-        data["facts"] = ([] if source_role_ledger and source_role_ledger.get("source_actor_registry") is True
+        if reviewed_material:
+            data["reviewed_material"] = True
+        else:
+            data.pop("reviewed_material", None)
+        data["facts"] = ([] if reviewed_material or (source_role_ledger and source_role_ledger.get("source_actor_registry") is True)
                          else normalize_fact_attributions(data.get("facts")))
         title_conflicts = fact_title_conflict_notes(
             data["facts"],
@@ -2025,7 +2043,7 @@ def build_scene_contract(
         )
         if claim_notes:
             logger.info("H3a fact claim missing beats=%s", claim_notes)
-        if not material_plan:
+        if not material_plan and not reviewed_material:
             data, _loc_notes = normalize_scene_contract_location(
                 data,
                 activity_context=story_raw[:800],
@@ -2045,7 +2063,7 @@ def build_scene_contract(
                 logger.info("H3a beat ownership normalize=%s", _owner_notes[:4])
             # N + 家长当追问方：单孩源不拆双孩，装饰性旁观角色退出角色表
             # 孩子台词必须两孩交替（禁同人连说）：插反应拍而不是删第二孩
-            if not source_grounded:
+            if not source_grounded and not reviewed_material:
                 data, _n_two_notes = ensure_n_two_kid_alternation(data)
                 if _n_two_notes:
                     logger.info("H3a N alternation=%s", _n_two_notes[:4])
@@ -2056,17 +2074,17 @@ def build_scene_contract(
                 logger.info("H3a cast normalize=%s", _cast_notes[:4])
             # N 公式槽：契约须写明「一本正经自洽」与「愣住/接不住收束」，
             # 否则按契约写的稿必然被类型闸门判不合格（#87 实测）
-            if not source_grounded:
+            if not source_grounded and not reviewed_material:
                 data, _formula_notes = normalize_n_formula_slots(data)
                 if _formula_notes:
                     logger.info("H3a N formula slots=%s", _formula_notes[:4])
             # 怪词中性化：有实物含义的词（水果/品牌）会和剧情物件打架
-            data, _neutral_notes = neutralize_mechanism_token(data)
+            data, _neutral_notes = (data, []) if reviewed_material else neutralize_mechanism_token(data)
             if _neutral_notes:
                 logger.info("H3a token neutralize=%s", _neutral_notes[:3])
             # 出厂设定（唯一执行点）：永远不允许只有一个孩子出场。
             # 放在契约归一化最后一环，下游就再也见不到单孩契约。
-            if not source_grounded:
+            if not source_grounded and not reviewed_material:
                 data, _two_kid_notes = enforce_two_kid_cast(data)
                 if _two_kid_notes:
                     logger.info("H3a two-kid cast=%s", _two_kid_notes[:2])
@@ -2087,7 +2105,7 @@ def build_scene_contract(
             if child_dialogue_aliases(source_role_ledger, data.get("source_role_cast") or {}):
                 data["characters"] = list(dict.fromkeys([*(data.get("characters") or []), "昭昭", "灿灿"]))
         errors = validate_scene(data)
-        if source_grounded:
+        if source_grounded or reviewed_material:
             speakers = {row.get("speaker") for row in data.get("beat_chain", []) if isinstance(row, dict)}
             from .source_record import child_dialogue_aliases
             source_split_allowed = bool(source_role_ledger and child_dialogue_aliases(
@@ -2103,14 +2121,14 @@ def build_scene_contract(
                 or re.fullmatch(r"scene_contract_illegal_character:[\w ]+|beat_chain\[\d+\]_speaker_illegal:'[\w ]+'", error)
                 for error in errors
             )
-            if source_grounded and attempt == 0 and source_planning_errors:
+            if (source_grounded or reviewed_material) and attempt == 0 and source_planning_errors:
                 planning_feedback = (
                     "; ".join(errors) + "。回到完整来源重新规划；原事件角色保持来源支持，不为凑角色补无意义旁观反应；其它来源的额外旁观位才标witness_only，"
                     "允许将同一说话人连续且未被对方回应隔开的信息按原序放在一拍的不同分句中，不为每句原话各立一拍；不得合并不同角色的独立问答，不删不同事实/否定/因果/收束，不插空话或改结局。"
                     "上一版契约：" + json.dumps(data, ensure_ascii=False)
                 )
                 continue
-            if source_grounded and source_planning_errors:
+            if (source_grounded or reviewed_material) and source_planning_errors:
                 raise SourceRejected(
                     "H3a source_mapping_unavailable: 定向重规划后未得到保留完整来源且满足本阶段角色与预算的结构；"
                     + "; ".join(errors[:5]),
@@ -2200,6 +2218,7 @@ def build_dialogue_seed(
     """H3b：scene_contract → dialogue_seed。"""
     contract = scene_contract or {}
     source_grounded = contract.get("source_grounded") is True
+    preserve_material = source_grounded or contract.get("reviewed_material") is True
     role_ledger = contract.get("source_role_ledger")
     material_plan = contract.get("material_plan") is True
     fact_material = source_grounded and isinstance(role_ledger, dict) and role_ledger.get("source_actor_registry") is True
@@ -2212,9 +2231,9 @@ def build_dialogue_seed(
         scene_contract_json=json.dumps(contract, ensure_ascii=False, indent=2),
         h3_json=json.dumps(h3, ensure_ascii=False, indent=2),
         story_raw=story_raw[:4000],
-        gold_seed_snippet="" if source_grounded else GOLD_H3B_SEED_SNIPPET,
+        gold_seed_snippet="" if preserve_material else GOLD_H3B_SEED_SNIPPET,
     )
-    if source_grounded:
+    if preserve_material:
         user += (
             "\n【来源契约逐拍落实】按契约原顺序保留两孩的真实功能和所有不同问答；"
             "不补固定旁观套话，不增加见证经历、追问、承诺、改变事件状态的动作或末尾服软；普通视线与表情按中性表演边界处理。"
@@ -2222,7 +2241,7 @@ def build_dialogue_seed(
         )
     if material_plan:
         user += "\n本次为原故事素材单元，原有一个孩子可以只保留一个；不要为双孩、正文句数或家长成品台词额度补话或删事实。正式生成对话时才拆给两个孩子。"
-    elif source_grounded:
+    elif preserve_material:
         user += "\n素材种子逐项保留真实语义单元，可在既有24回合上限内完整表达；不要为常规4–16条建议删掉不同问答或收束。"
     if source_feedback:
         user += "\n【上轮来源事实审核失败，重建素材单元须纠正且不得补造事实】\n" + source_feedback[:2000]
@@ -2236,7 +2255,7 @@ def build_dialogue_seed(
             "原文没有明确说出的嘟囔内容不能替角色编一句抱怨，旁观者仅对当前对话作无新增事实的短反应。\n"
             + json.dumps(constraints.get("previous_plan_error") if isinstance(constraints, dict) else None, ensure_ascii=False)
         )
-    if source_grounded and source_transcript:
+    if preserve_material and source_transcript:
         user += _source_transcript_context(source_transcript)
     if role_ledger and role_ledger.get("source_actor_registry") is True:
         user += "\n【固定原片人物与事实】\n" + json.dumps(role_ledger, ensure_ascii=False) + "\n" + _SOURCE_FACT_RULES
@@ -2250,6 +2269,10 @@ def build_dialogue_seed(
     if material_plan and role_ledger and role_ledger.get("source_actor_registry") is True:
         user += ("\n只把契约中保留的关键素材组织成种子。required=false且非收束的旁观或插话可省略，"
                  "不要额外从来源全文捞出非核心成人职业身份、年龄或资格给儿童念；不得改变已保留事实或删掉必要原因与收束。")
+    if contract.get("reviewed_material") is True:
+        seed_system += ("\n本次只把已审核素材与契约组织为素材种子，保留当前普通追问的实际孩子，不重新分派给家长，"
+                        "不拆词造问答，不新增家长服软或其它结尾。实际最后一句及地点优先于通用创作模板。"
+                        "所有正常角色、句数与后续H4和全文质量检测继续适用，不得自贴已通过标签。")
     data = chat(seed_system, user)
     if role_ledger and contract.get("source_role_cast"):
         from .source_roles import align_seed_cast
@@ -2266,7 +2289,7 @@ def build_dialogue_seed(
         if address_errors:
             raise ModelOutputError("H3b角色关系不合格：" + "；".join(address_errors))
     seed = _seed_rows(data)
-    seed, _silent_seed_notes = (seed, []) if role_ledger else trim_terminal_no_reply_rows(seed)
+    seed, _silent_seed_notes = (seed, []) if role_ledger or preserve_material else trim_terminal_no_reply_rows(seed)
     seed, unintelligible_notes = drop_unintelligible_seed_rows(seed)
     if unintelligible_notes:
         logger.info(
@@ -2341,7 +2364,7 @@ def build_dialogue_seed(
     # 单孩+家长稿：补齐同侧第二孩，免得模型自编第二个孩子的立场。
     # 例外：N 类家长当追问方时契约为两人手（家长×单孩），此时补第二孩会与契约
     # 直接冲突——补了又被删，seed 反复增删（#87 实测）。
-    if not source_grounded and needs_second_kid(contract):
+    if not preserve_material and needs_second_kid(contract):
         seed, _kid_side_notes = align_seed_two_kids_vs_parent(
             seed,
             characters=contract.get("characters") or [],
@@ -2353,34 +2376,34 @@ def build_dialogue_seed(
         if _witness_notes:
             logger.info("H3b supplemental kid seed=%s", _witness_notes[:3])
     # N 类家长当追问方：不补第二孩（两人手），避免旁观接管追问稀释破功
-    seed, _two_hander_notes = (seed, []) if source_grounded else trim_n_decorative_kid_seed(seed, contract=contract)
+    seed, _two_hander_notes = (seed, []) if preserve_material else trim_n_decorative_kid_seed(seed, contract=contract)
     if _two_hander_notes:
         logger.info("H3b N two-hander seed=%s", _two_hander_notes[:3])
     # N 类：追问拍只归立规方，旁观孩子的追问 seed 改派，别让扩写把立规方架空
-    seed, _n_asker_notes = (seed, []) if source_grounded else realign_seed_viewer_questions_to_asker(
+    seed, _n_asker_notes = (seed, []) if preserve_material else realign_seed_viewer_questions_to_asker(
         seed,
         contract=contract,
     )
     if _n_asker_notes:
         logger.info("H3b N viewer question realign=%s", _n_asker_notes[:4])
     # N 类：怪词必须独占一句，别和解释塞在一起（否则模型把怪词当谓语）
-    seed, _token_split_notes = split_n_token_from_explanation(
+    seed, _token_split_notes = (seed, []) if preserve_material else split_n_token_from_explanation(
         seed,
         contract=contract,
     )
     if _token_split_notes:
         logger.info("H3b N token split=%s", _token_split_notes[:4])
     # 契约问了出处就必须有不靠编人的答案，否则该问在契约层无解
-    seed, _origin_notes = (seed, []) if source_grounded else ensure_origin_ask_answerable(seed, contract=contract)
+    seed, _origin_notes = (seed, []) if preserve_material else ensure_origin_ask_answerable(seed, contract=contract)
     if _origin_notes:
         logger.info("H3b N origin answer=%s", _origin_notes[:3])
-    seed, _silent_seed_notes2 = (seed, []) if role_ledger else trim_terminal_no_reply_rows(seed)
+    seed, _silent_seed_notes2 = (seed, []) if role_ledger or preserve_material else trim_terminal_no_reply_rows(seed)
     if not (material_plan or fact_material) and len(seed) < SEED_MIN:
         seed = seed_from_beat_chain(contract.get("beat_chain") or [])
     from app.services.gold_story.scene import mark_seed_source_origins
 
     seed = mark_seed_source_origins(seed, story_raw)
-    if source_grounded:
+    if preserve_material:
         # 只由契约中整组 witness_only 拍确定改编身份，不信任模型给 seed 自贴来源标签。
         for kid in ("昭昭", "灿灿"):
             own = [beat for beat in contract.get("beat_chain", [])
@@ -2388,7 +2411,7 @@ def build_dialogue_seed(
             if own and all(beat.get("witness_only") is True for beat in own):
                 seed = [{**row, "source_origin": "synthetic"} if row.get("speaker") == kid else row
                         for row in seed]
-    if source_grounded and not material_plan and not {"昭昭", "灿灿"}.issubset(
+    if preserve_material and not material_plan and not {"昭昭", "灿灿"}.issubset(
         {row.get("speaker") for row in seed if isinstance(row, dict)}
     ):
         if not _child_split_repaired:

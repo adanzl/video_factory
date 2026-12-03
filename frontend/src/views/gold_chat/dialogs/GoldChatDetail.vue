@@ -339,7 +339,7 @@
           @change="onStatusChoiceChange"
           >
           <el-radio-button value="normal">正常</el-radio-button>
-          <el-radio-button value="rejected">驳回</el-radio-button>
+          <el-radio-button value="rejected">未入选</el-radio-button>
           <el-radio-button value="archived">归档</el-radio-button>
         </el-radio-group>
         <div class="text-xs text-gray-400">
@@ -515,7 +515,7 @@ function formatAuditStage(stage: string): string {
   if (stage === "rules") return "规则机审";
   if (stage === "llm") return "LLM 机审";
   if (stage === "manual") {
-    return detail.value?.status === "archived" ? "人工归档" : "人工驳回";
+    return detail.value?.status === "archived" ? "人工归档" : "人工设为未入选";
   }
   if (stage === "funny_signal") return "好笑门控";
   if (stage === "pipeline") return "流水线";
@@ -682,7 +682,7 @@ async function onStatusChoiceChange(next: StatusChoice) {
     if (next === "rejected") {
       const res = await rejectGoldStories([id]);
       if (res.rejected <= 0) {
-        ElMessage.warning("未驳回");
+        ElMessage.warning("未能设为未入选");
         return;
       }
     } else if (next === "archived") {

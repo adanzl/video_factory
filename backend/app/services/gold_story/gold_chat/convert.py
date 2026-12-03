@@ -1853,13 +1853,43 @@ def _audit_rebuilt_source_mapping(
     from app.services.gold_story.collect import llm, review, source_record
 
     payload = row.get("payload") or {}
-    record = payload.get("source_fact_record")
+    record = source_record.execution_source_record(row)
     if not isinstance(record, dict) or record.get("version") != source_record.VERSION:
         if contract.get("source_execution_plan_version"):
             raise llm.ModelOutputError("source execution plan requires canonical source record")
         return None  # Legacy text-only sources have no canonical record to bind.
     if record.get("record_hash") != source_record._content_hash(record):
         raise llm.ModelOutputError("重建来源计划的规范事实记录校验失败")
+    if record.get("model") == source_record.EXECUTION_MATERIAL_MODEL:
+        ledger = contract.get("source_role_ledger") or {}
+        if ledger.get("source_hash") != record["record_hash"] or ledger.get("source_actor_registry") is not True:
+            raise llm.ModelOutputError("授权改编契约未绑定已审核执行来源")
+    if payload.get("gold_chat_adaptation") is not None:
+        # Authorized creative input has its own scope review and exact H4.
+        # Original AV facts remain provenance, never a forged dialogue ledger.
+        adapted_raw = gold_chat_source_text(row)
+        digest = source_record._hash(payload["gold_chat_adaptation"])
+        proof = payload.get("gold_chat_rebuilt_source_audit")
+        if (isinstance(proof, dict) and proof.get("source_record_hash") == record["record_hash"]
+                and proof.get("adaptation_hash") == digest
+                and proof.get("contract_hash") == source_record._hash(contract)
+                and proof.get("seed_hash") == source_record._hash(seed)
+                and (proof.get("audit") or {}).get("pass") is True):
+            return None
+        result = review.audit_story(
+            title=str(h3.get("title") or row.get("title") or ""), video_title=source_title,
+            story_raw=adapted_raw, transcript=adapted_raw, conflict_core=conflict_core,
+            h3={**h3, "conflict_core": conflict_core}, h3a=contract,
+            h3b={**seed_metadata, "dialogue_seed": seed},
+            description="用户明确授权的改编素材；仍须正常审核完整性、角色与年龄。"
+                        + str(payload["gold_chat_adaptation"].get("approval_note") or ""),
+        )
+        if result.get("pass") is not True:
+            raise llm.SourceRejected("授权改编计划未通过H4：" + "；".join(result.get("reject_reasons") or []),
+                                     diagnostics={"stage": "H4a", "rebuilt_source_audit": result})
+        return {"source_record_hash": record["record_hash"], "adaptation_hash": digest,
+                "contract_hash": source_record._hash(contract), "seed_hash": source_record._hash(seed),
+                "audit": result}
     ledger = contract.get("source_role_ledger") or {}
     if (ledger.get("source_actor_registry") is not True
             or ledger.get("source_hash") != record["record_hash"]):
@@ -1911,13 +1941,18 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
 
     payload = dict(cast(dict[str, Any], row.get("payload") or {}))
     raw0 = gold_chat_source_text(row).strip()
-    from app.services.gold_story.collect.source_record import VERSION as SOURCE_FACTS_VERSION
-    canonical = payload.get("source_fact_record")
-    has_canonical_source = isinstance(canonical, dict) and canonical.get("version") == SOURCE_FACTS_VERSION
+    from app.services.gold_story.collect.source_record import (
+        VERSION as SOURCE_FACTS_VERSION, EXECUTION_MATERIAL_MODEL, execution_source_record,
+    )
+    canonical = execution_source_record(row)
+    is_authorized_adaptation = payload.get("gold_chat_adaptation") is not None
+    has_canonical_source = (isinstance(canonical, dict) and canonical.get("version") == SOURCE_FACTS_VERSION
+                            and (not is_authorized_adaptation or canonical.get("model") == EXECUTION_MATERIAL_MODEL))
     old_contract = payload.get("scene_contract") or {}
     ledger = old_contract.get("source_role_ledger") if isinstance(old_contract, dict) else None
     source_identity_bound = has_canonical_source or (
-        isinstance(ledger, dict) and ledger.get("source_actor_registry") is True
+        not is_authorized_adaptation and isinstance(ledger, dict)
+        and ledger.get("source_actor_registry") is True
     )
     # Canonical S IDs and the explicit actor cast own identity; legacy kinship
     # replacement must not reverse the already verified source participants.
@@ -1948,7 +1983,9 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
         adaptation_digest = hashlib.sha256(raw0.encode()).hexdigest()
         if payload.get("gold_chat_adaptation_contract_sha256") != adaptation_digest:
             row = {**row, "_gold_chat_rebuild_contract": "授权重构素材已更新，必须按新素材重建契约与对白骨架"}
-            payload = {**payload, "beat": [], "scene_contract": None, "dialogue_seed": [],
+            payload = {**payload, "beat": ((adaptation.get("pipeline_preparation") or {}).get("classification") or {}).get("beat")
+                                  or (adaptation.get("pipeline_preparation") or {}).get("beat") or [],
+                       "scene_contract": None, "dialogue_seed": [],
                        "funny_why": adaptation.get("funny_why") or "",
                        "banned_literals": [], "structure_mapping_note": "用户授权重构"}
     if (isinstance(old_contract, dict) and old_contract.get("source_grounded") is True
@@ -2000,6 +2037,9 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
                 "不得把当事人的经历交给旁观者用第一人称认领。"
             ),
         }
+    if is_authorized_adaptation:
+        preparation = (payload.get("gold_chat_adaptation") or {}).get("pipeline_preparation") or {}
+        h3["reviewed_material"] = bool(preparation.get("version") and (preparation.get("review") or {}).get("pass") is True)
     # 角色分工线索用站外原视频标题（payload 优先），其次库内标题
     source_title = str(
         (adaptation.get("title") or row.get("title")) if isinstance(adaptation, dict) else
@@ -2148,20 +2188,30 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
             h3=h3,
             source_type=source_type,
             video_title=source_title,
-            source_grounded=has_canonical_source or (isinstance(existing_contract, dict) and existing_contract.get("source_grounded") is True),
+            source_grounded=has_canonical_source or (not is_authorized_adaptation and isinstance(existing_contract, dict) and existing_contract.get("source_grounded") is True),
             source_role_ledger=(compile_source_ledger(cast(dict[str, Any], canonical))
                                if has_canonical_source else
-                               existing_contract.get("source_role_ledger") if isinstance(existing_contract, dict) else None),
+                               existing_contract.get("source_role_ledger") if not is_authorized_adaptation and isinstance(existing_contract, dict) else None),
         )
     except Exception as exc:
-        if has_canonical_source or row.get("_gold_chat_rebuild_contract") or role_errors or (isinstance(existing_contract, dict) and existing_contract.get("source_role_ledger")):
-            raise
-        logger.warning(
-            "[GOLD_CHAT] H3a rebuild failed id=%s: %s; keep old contract",
-            row.get("id"),
-            exc,
-        )
-        return row
+        from app.services.gold_story.collect.llm import ModelOutputError
+        if is_authorized_adaptation and isinstance(exc, ModelOutputError) and "beat_chain_turns_exceed:" in str(exc):
+            h3a = build_scene_contract(
+                story_raw=story_raw, h3=h3, source_type=source_type, video_title=source_title,
+                source_grounded=False,
+                source_feedback=(str(exc) + "。这是用户已授权精简后的完整问答素材。回到这些实际问答重新分拍，"
+                    "一条实际问答不再重复新增追问拍；sum(min_turns)必须满足现有类型句数上限，"
+                    "两孩子正常接话，不靠无意义旁观补位；不得删核心误会、揭晓或改变收束，"
+                    "不得把不同角色的问答挤成同一个人的发言。"),
+            )
+        else:
+            if has_canonical_source or row.get("_gold_chat_rebuild_contract") or role_errors or (isinstance(existing_contract, dict) and existing_contract.get("source_role_ledger")):
+                raise
+            logger.warning(
+                "[GOLD_CHAT] H3a rebuild failed id=%s: %s; keep old contract",
+                row.get("id"), exc,
+            )
+            return row
 
     # 库表 structure_type 覆盖 LLM 可能写偏的 story_type（如 K 稿被标 C）
     _row_st = str(row.get("structure_type") or "").strip().upper()
@@ -2690,6 +2740,8 @@ def convert_gold_chat(
         _check_budget("契约准备")
         if gid_for_status > 0:
             mark_gold_chat_converting(gid_for_status)
+        from app.services.gold_story.gold_chat.adaptation import prepare_authorized_adaptation
+        row = prepare_authorized_adaptation(row)
         row = _persist_m5_h_contract_if_needed(row)
         row, structure_notes = _resolve_structure_row(row)
         row = _persist_structure_correction(row, structure_notes)
