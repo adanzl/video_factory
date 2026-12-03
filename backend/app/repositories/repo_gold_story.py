@@ -770,7 +770,9 @@ def update_story_from_pipeline(
         )
     )
     payload = dict(payload)
-    score_rejected = status in {"active", "processing"} and score < _MIN_AUTO_SCORE
+    from app.services.gold_story.collect.admission import defers_composite_score
+    score_rejected = (status in {"active", "processing"} and score < _MIN_AUTO_SCORE
+                      and not defers_composite_score(payload, status))
     if score_rejected:
         status = "rejected"
         audit = dict(payload.get("audit") or {})
@@ -910,7 +912,8 @@ def insert_or_skip(
             dialogue_confidence=dialogue_confidence,
         )
     )
-    if score < _MIN_AUTO_SCORE:
+    from app.services.gold_story.collect.admission import defers_composite_score
+    if score < _MIN_AUTO_SCORE and not defers_composite_score(payload, status):
         return {
             "action": "skip",
             "reason": "auto_score_below_threshold",

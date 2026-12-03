@@ -1991,8 +1991,10 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
             "previous_contract": deepcopy(payload.get("scene_contract")),
             "previous_dialogue_seed": deepcopy(payload.get("dialogue_seed")),
             "requirements": (
-                "旧契约无法排出合法的12句对白。请根据原稿重新拆分问答节点，"
-                "每句8–24字，避免把多个独立问题与回答挤入同一拍。"
+                ("旧契约与来源不符。按实际素材自然长度重建，每句1–24字，不设最少句数或全文字数，不补话凑数。"
+                 if source_identity_bound else
+                 "旧契约无法排出合法的12句对白。请根据原稿重新拆分问答节点，每句8–24字，避免把多个独立问题与回答挤入同一拍。")
+                +
                 "保留原稿事实、事实归属、关键包袱、顺序与收束；遵守家长额度。"
                 "两孩交替须有原稿内容支撑，不得用空泛附和凑句数，"
                 "不得把当事人的经历交给旁观者用第一人称认领。"
@@ -2139,14 +2141,17 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
                     (existing_contract or {}).get("beat_chain") or []
                 )
             return out
+    from app.services.gold_story.collect.source_record import compile_ledger as compile_source_ledger
     try:
         h3a = build_scene_contract(
             story_raw=story_raw,
             h3=h3,
             source_type=source_type,
             video_title=source_title,
-            source_grounded=isinstance(existing_contract, dict) and existing_contract.get("source_grounded") is True,
-            source_role_ledger=existing_contract.get("source_role_ledger") if isinstance(existing_contract, dict) else None,
+            source_grounded=has_canonical_source or (isinstance(existing_contract, dict) and existing_contract.get("source_grounded") is True),
+            source_role_ledger=(compile_source_ledger(cast(dict[str, Any], canonical))
+                               if has_canonical_source else
+                               existing_contract.get("source_role_ledger") if isinstance(existing_contract, dict) else None),
         )
     except Exception as exc:
         if has_canonical_source or row.get("_gold_chat_rebuild_contract") or role_errors or (isinstance(existing_contract, dict) and existing_contract.get("source_role_ledger")):

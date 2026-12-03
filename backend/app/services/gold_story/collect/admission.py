@@ -23,6 +23,17 @@ def admission_pending(record: dict[str, Any]) -> dict[str, Any]:
             "input_video_sha256": record["input_video_sha256"], "at": datetime.now(timezone.utc).isoformat()}
 
 
+def defers_composite_score(payload: dict[str, Any], status: str) -> bool:
+    """A ranking signal cannot veto the stronger native admission still to run."""
+    meta = payload.get("collection_production_admission") or {}
+    record = payload.get("source_fact_record") or {}
+    return (status == "processing" and isinstance(meta, dict)
+            and meta.get("version") == VERSION and meta.get("phase") == "pending"
+            and bool(meta.get("run_id")) and bool(record.get("record_hash"))
+            and meta.get("source_record_hash") == record.get("record_hash")
+            and (payload.get("audit") or {}).get("pass") is True)
+
+
 def admit_collected_story(gold_story_id: int, *, config: Config) -> dict[str, Any]:
     from app.services.gold_story.collect.llm import SourceRejected
     from app.services.gold_story.gold_chat.convert import convert_gold_chat
@@ -150,8 +161,7 @@ def resume_completed_admission(row: dict[str, Any], *, config: Config) -> dict[s
     if (not isinstance(admission, dict) or admission.get("version") != VERSION
             or admission.get("phase") not in {"pending", "failed"}
             or row.get("status") != "processing" or (payload.get("audit") or {}).get("pass") is not True
-            or admission.get("source_record_hash") != record.get("record_hash")
-            or float(row.get("auto_score") or 0) < repo_gold_story._MIN_AUTO_SCORE):
+            or admission.get("source_record_hash") != record.get("record_hash")):
         return None
     from app.services.gold_story.gold_chat.export import load_gold_chat_for_row
     from app.services.gold_story.gold_chat.import_story import gold_chat_production_eligibility

@@ -2243,3 +2243,19 @@ def test_processing_native_admission_keeps_original_auto_score_gate(app_ctx, sco
     row = repo.get_story(gid)
     assert row["status"] == expected
     if expected == "rejected": assert row["payload"]["audit"]["pass"] is False
+
+
+@pytest.mark.parametrize("score", [0.1, 0.4894, 0.5])
+def test_complete_native_admission_defers_composite_score_until_real_script_gate(app_ctx, score):
+    from app.repositories import repo_gold_story as repo
+    from app.services.gold_story.collect.admission import admission_pending
+    record={"record_hash":"a"*64,"input_video_sha256":"b"*64,"event_window":None}
+    payload={"audit":{"pass":True},"source_fact_record":record,
+             "collection_production_admission":admission_pending(record)}
+    inserted=repo.insert_or_skip(source="bili",source_id="BV1RANK0001",url="",mechanism="M6",structure_type="A",
+        story_raw="完整故事，等待实际成稿终验",payload=payload,auto_score=score,status="processing")
+    assert inserted["action"]=="insert"
+    gid=inserted["id"];assert repo.get_story(gid)["status"]=="processing"
+    repo.update_story_from_pipeline(gid,mechanism="M6",structure_type="A",title="完整故事",conflict_core="原有反差",
+        story_raw="完整故事，等待实际成稿终验",payload=payload,auto_score=score,status="processing")
+    row=repo.get_story(gid);assert row["status"]=="processing" and row["auto_score"]==score

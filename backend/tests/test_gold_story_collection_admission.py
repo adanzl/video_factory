@@ -154,8 +154,9 @@ def test_stage_history_is_bound_to_current_admission_owner(native):
     assert row["payload"]["collection_stage_records"][0]["stage"] == "production_admission"
 
 
-def test_crash_after_published_script_resumes_without_new_generation(native):
-    native["ready"] = True;native["row"]["auto_score"] = .8
+@pytest.mark.parametrize("score", [.1, .4894, .8])
+def test_crash_after_published_script_resumes_without_new_generation(native, score):
+    native["ready"] = True;native["row"]["auto_score"] = score
     got = admission.resume_completed_admission(deepcopy(native["row"]), config=object())
     assert got["status"] == "active" and native["calls"] == 0
 
@@ -164,3 +165,12 @@ def test_unfinished_crash_recovery_does_not_start_another_generation(native):
     native["row"]["auto_score"] = .8
     assert admission.resume_completed_admission(deepcopy(native["row"]), config=object()) is None
     assert native["calls"] == 0 and native["row"]["status"] == "processing"
+
+
+def test_composite_score_deferral_cannot_be_forged_by_bare_processing_status(native):
+    row=native["row"];p=row["payload"]
+    assert admission.defers_composite_score(p,"processing")
+    assert not admission.defers_composite_score(p,"active")
+    p["collection_production_admission"]["source_record_hash"]="wrong-source"
+    assert not admission.defers_composite_score(p,"processing")
+    assert not admission.defers_composite_score({"audit":{"pass":True}},"processing")
