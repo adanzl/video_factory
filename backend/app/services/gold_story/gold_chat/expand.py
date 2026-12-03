@@ -4565,7 +4565,7 @@ def _perbeat_check(
             {"speaker": slot.get("speaker"), "intent": source_intent})
         checks = [
             ("须保留来源完整外语句，不能只给中文翻译或拆词", foreign_ok),
-            (f"须 {minimum}–24 字并以句末标点收尾", minimum <= len(line) <= 24 and bool(re.search(r"[。！？…!?—]$", line))),
+            (f"须 {minimum}–24 字并以句末标点收尾", minimum <= len(line) <= 24 and bool(re.search(r"[。！？…!?—][”’」』\"']*$", line))),
             ("须直接说出口的对白，不能自述动作或把舞台旁白当台词", not looks_like_narration_line(line)),
             ("必须落地契约必现语义点", not _perbeat_missing_required_points(line, slot.get("_own_entry"))),
             ("必须出现契约指定词", _perbeat_words_ok(line, _perbeat_required_word_groups(slot))),

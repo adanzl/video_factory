@@ -1479,3 +1479,19 @@ def test_existing_negative_one_line_review_is_not_silently_approved_or_replaced(
     monkeypatch.setattr(llm, "_chat_json", lambda *a, **k: pytest.fail("existing false must remain until explicit re-review"))
     assert structure.ensure_source_structure_review(chat, record) == chat
     assert not structure.has_complete_source_structure(chat)
+
+
+@pytest.mark.parametrize("line", [
+    '跟我学：“你瞅啥？”', '换一句：“老娘数到三！”',
+    '跟我学：「你瞅啥？」', '跟我学："你瞅啥？"', '哈哈哈！',
+])
+def test_source_line_accepts_terminal_punctuation_inside_quote(line):
+    from app.services.gold_story.gold_chat.expand import _perbeat_check
+    assert not _perbeat_check({"source_plan": True, "speaker": "灿灿"}, line, [])
+
+
+@pytest.mark.parametrize("line", ['跟我学：“你瞅啥”', '跟我学：“你瞅啥？”然后', '字' * 25 + '。'])
+def test_source_line_still_rejects_missing_terminal_or_overlong(line):
+    from app.services.gold_story.gold_chat.expand import _perbeat_check
+    assert any('句末标点' in reason for reason in _perbeat_check(
+        {"source_plan": True, "speaker": "灿灿"}, line, []))

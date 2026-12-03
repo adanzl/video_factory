@@ -46,7 +46,12 @@
       <el-table-column prop="id" label="ID" width="60" />
       <el-table-column label="状态" width="100" align="center">
         <template #default="{ row }">
-          <el-tooltip :disabled="!row.collect_error" :content="row.collect_error?.error || ''" placement="top">
+          <el-tooltip :disabled="!getRowStatusTooltip(row)" placement="top" :show-after="300">
+            <template #content>
+              <div class="max-w-md whitespace-pre-wrap wrap-break-word text-xs">
+                {{ getRowStatusTooltip(row) }}
+              </div>
+            </template>
             <el-tag :type="getRowStatus(row).type" size="small">
               {{ getRowStatus(row).label }}
             </el-tag>
@@ -484,7 +489,7 @@ function getRowStatus(row: GoldChatListItem): {
     const idx = reimportWorkIndex(row);
     if (idx >= 0 && idx < reimportProcessed.value) {
       return {
-        label: row.status === "failed" ? formatCollectionFailure(row.collect_error?.stage) : (row.status === "rejected" ? row.review_outcome?.label : undefined) || formatStoryStatus(row.status),
+        label: formatStoryStatus(row.status),
         type: statusTagType(row.status),
       };
     }
@@ -496,9 +501,19 @@ function getRowStatus(row: GoldChatListItem): {
     }
   }
   return {
-    label: row.status === "failed" ? formatCollectionFailure(row.collect_error?.stage) : (row.status === "rejected" ? row.review_outcome?.label : undefined) || formatStoryStatus(row.status),
+    label: formatStoryStatus(row.status),
     type: statusTagType(row.status),
   };
+}
+
+function getRowStatusTooltip(row: GoldChatListItem): string {
+  if (row.status === "rejected") return row.review_outcome?.label || "";
+  if (row.collect_error) {
+    return [formatCollectionFailure(row.collect_error.stage), row.collect_error.error]
+      .filter(Boolean)
+      .join("\n");
+  }
+  return "";
 }
 
 function clearConvertingTargets() {
