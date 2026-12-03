@@ -43,7 +43,7 @@
     <el-table ref="tableRef" :data="items" stripe class="w-full gold-chat-table" v-loading="loading" row-class-name="gold-chat-row"
       @selection-change="onSelectionChange" @row-click="onRowClick" @row-dblclick="viewItem">
       <el-table-column type="selection" width="30" />
-      <el-table-column prop="id" label="ID" width="50" />
+      <el-table-column prop="id" label="ID" width="60" />
       <el-table-column label="状态" width="100" align="center">
         <template #default="{ row }">
           <el-tooltip :disabled="!row.collect_error" :content="row.collect_error?.error || ''" placement="top">
@@ -247,7 +247,7 @@ const FILTER_HAS_STORY_KEY = "goldChatFilterHasStory";
 const FILTER_HAS_STORY_VALUES = ["", "yes", "no"];
 const FILTER_EXCLUDE_ARCHIVED_KEY = "goldChatFilterExcludeArchived";
 const FILTER_STATUSES_KEY = "goldChatFilterStatuses";
-const STORY_STATUSES = ["active", "pending", "processing", "failed", "rejected", "archived", "promoted", "retired"];
+const STORY_STATUSES = ["active", "pending", "processing", "failed", "rejected", "archived"];
 
 function readStoredStatuses(): string[] {
   const raw = localStorage.getItem(FILTER_STATUSES_KEY);
