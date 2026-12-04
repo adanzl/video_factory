@@ -30,6 +30,7 @@ def row():
             "scene_contract": {"source_grounded": True, "beat_chain": [1, 2, 3]},
             "dialogue_seed": [{"speaker": "昭昭", "intent": "旧的三句稿"}],
             "gold_chat_adaptation": {"mode": "authorized_reconstruction", "approved": True,
+            "edit_type": "comment_joke_dramatization",
             "source_id": "original-video", "original_sha256": hashlib.sha256(original.encode()).hexdigest(),
             "approved_at": "2026-12-03", "approval_note": "用户允许画面和评论改编完整故事",
             "story_raw": "之前手工压缩的三句素材。" * 5}}}
@@ -44,8 +45,9 @@ def responses(monkeypatch, review=None):
     from app.services.gold_story.collect import llm
     calls = []
     candidate = {"setting": "完整故事有具体情境、逐步变化的问答和原有包袱，不能只有开头和一句段子。" * 5,
+                 "original_actor_cast": {"S1": "昭昭"},
                  "beat": ["具体情境", "不同信息推进", "下班不谈工作收束"],
-                 "dialogue_material": [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这是第{i}项不同的信息问答。"} for i in range(14)]}
+                 "dialogue_material": [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这个小积木先放我手里，再看第{i}块怎么拼。"} for i in range(14)]}
     result = approved() if review is None else review
     result["pass"] = result.pop("pass_", result.get("pass", False))
     def chat(system, user):
@@ -60,6 +62,50 @@ def test_no_authorization_keeps_regular_pipeline(monkeypatch):
     calls = responses(monkeypatch)
     assert target.prepare_authorized_adaptation(sample) is sample
     assert not calls
+
+
+def test_original_visible_ending_survives_reviewed_material_projection(monkeypatch):
+    import json
+    from app.services.gold_story.collect import llm
+    sample = row()
+    sample["payload"]["gold_chat_adaptation"]["edit_type"] = "source_dialogue_expansion"
+    record = sample["payload"]["source_fact_record"]
+    record["source"]["facts"][0]["text"] = "孩子S1拉过被子蒙住头部。"
+    record["source"]["facts"][0]["performer_ids"] = ["S1"]
+    record["record_hash"] = source_record._content_hash(record)
+    before = deepcopy(record)
+    calls = []
+    def chat(system, user):
+        calls.append(json.loads(user))
+        if system == target.REVIEW_SYSTEM:
+            assert "孩子S1拉过被子蒙住头部。" in calls[-1]["candidate"]["story_raw"]
+            return {"pass": True, **{k: True for k in ("scope_supported", "setup_complete", "progression_complete", "punchline_preserved")}, "issues": []}
+        return {"setting": "孩子躺在床上和姐姐说话。", "beat": ["追问", "收束"],
+                "original_actor_cast": {"S1": "昭昭"},
+                "dialogue_material": [{"speaker": "灿灿" if i % 2 == 0 else "昭昭",
+                    "line": f"这个小积木先放我手里，再看第{i}块怎么拼。"} for i in range(14)]}
+    monkeypatch.setattr(llm, "_chat_json", chat)
+    result = target.prepare_authorized_adaptation(sample)
+    prepared = result["payload"]["gold_chat_adaptation"]["pipeline_preparation"]
+    ending = prepared["execution_source_record"]["source"]["facts"][-1]
+    assert ending["kind"] == "observed" and ending["text"] == "孩子S2拉过被子蒙住头部。"
+    assert ending["actor_ids"] == ending["performer_ids"] == ["S2"]
+    assert ending["original_text"] == "孩子S1拉过被子蒙住头部。"
+    assert ending["original_record_hash"] == before["record_hash"]
+    assert prepared["execution_source_record"]["source"]["closing_fact_indices"] == [15]
+    assert sample["payload"]["source_fact_record"] == before
+    assert target.prepare_authorized_adaptation(result) is result
+
+
+def test_comment_dramatization_does_not_inherit_background_video_action():
+    sample = row()
+    assert target._observed_closing(sample["payload"]["source_fact_record"], sample["payload"]["gold_chat_adaptation"]) == []
+
+
+def test_explicitly_omitted_observation_is_not_reintroduced():
+    sample = row()
+    assert target._observed_closing(sample["payload"]["source_fact_record"],
+        {"edit_type": "source_condensation", "excluded_original_fact_indices": [1]}) == []
 
 
 def test_invalid_authorization_stops_before_model(monkeypatch):
@@ -134,7 +180,7 @@ def test_rejected_plan_is_repaired_from_real_feedback_then_independently_reviewe
     from app.services.gold_story.collect import llm
     candidate = {"setting": "完整情境与逐步问答，最后保留原有包袱，不只摘一问一答。" * 5,
                  "beat": ["情境", "逐步推进", "包袱"],
-                 "dialogue_material": [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这是第{i}项不同的信息问答。"} for i in range(14)]}
+                 "dialogue_material": [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这个小积木先放我手里，再看第{i}块怎么拼。"} for i in range(14)]}
     rejected = approved(); rejected["pass"] = rejected.pop("pass_"); rejected["scope_supported"] = False
     rejected["issues"] = ["混入授权排除的另一条评论"]
     accepted = approved(); accepted["pass"] = accepted.pop("pass_")
@@ -166,12 +212,12 @@ def test_one_punchline_with_long_description_cannot_replace_complete_material(mo
 
 def test_overlong_material_is_replanned_without_disabling_shape_or_scope_review(monkeypatch):
     from app.services.gold_story.collect import llm
-    material = [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这是第{i}项不同的信息问答。"} for i in range(14)]
+    material = [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这个小积木先放我手里，再看第{i}块怎么拼。"} for i in range(14)]
     valid = {"setting": "有情境、问答推进与收束的完整故事。" * 6, "beat": ["情境", "推进", "收束"],
              "dialogue_material": material}
     invalid = deepcopy(valid); invalid["dialogue_material"][2]["line"] = "长" * 25
     final = approved(); final["pass"] = final.pop("pass_")
-    answers = iter([invalid, valid, final]); calls = []
+    answers = iter([invalid, {"fixes": [{"no": 3, "line": material[2]["line"]}]}, final]); calls = []
     def chat(system, user):
         calls.append((system, user)); return deepcopy(next(answers))
     monkeypatch.setattr(llm, "_chat_json", chat)
@@ -194,7 +240,7 @@ def test_scope_review_receives_pipeline_owned_dramatization_provenance(monkeypat
 def test_short_scene_with_complete_dialogue_material_is_not_rejected_by_scene_length(monkeypatch):
     from app.services.gold_story.collect import llm
     candidate = {"setting": "孩子放学回家交流当天手工。", "beat": ["情境", "不同任务推进", "包袱"],
-        "dialogue_material": [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这是第{i}项不同的信息问答。"} for i in range(14)]}
+        "dialogue_material": [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这个小积木先放我手里，再看第{i}块怎么拼。"} for i in range(14)]}
     final = approved(); final["pass"] = final.pop("pass_")
     answers = iter([candidate, final])
     monkeypatch.setattr(llm, "_chat_json", lambda *args: deepcopy(next(answers)))
@@ -208,7 +254,7 @@ def test_deleted_dialogue_cannot_survive_in_an_unbounded_story_summary(monkeypat
     candidate = {"setting": "车内，随后到饮品店外。",
         "story_raw": "这段过长的旧问答不属于精简后的实际对白，不得再次灌给后续规划。",
         "beat": ["提出需求", "误会", "揭晓"],
-        "dialogue_material": [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这是第{i}项不同的信息问答。"} for i in range(14)]}
+        "dialogue_material": [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这个小积木先放我手里，再看第{i}块怎么拼。"} for i in range(14)]}
     final = approved(); final["pass"] = final.pop("pass_")
     answers = iter([candidate, final])
     monkeypatch.setattr(llm, "_chat_json", lambda *args: deepcopy(next(answers)))
@@ -263,7 +309,7 @@ def test_failed_classification_cannot_publish_or_replace_input(monkeypatch):
 def test_format_correction_does_not_consume_the_one_content_repair(monkeypatch):
     from app.services.gold_story.collect import llm
     good = {"setting": "放学回家。", "beat": ["起因", "推进", "核心揭晓"],
-        "dialogue_material": [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这是第{i}项不同的信息问答。"} for i in range(14)]}
+        "dialogue_material": [{"speaker": "灿灿" if i % 2 else "昭昭", "line": f"这个小积木先放我手里，再看第{i}块怎么拼。"} for i in range(14)]}
     invalid = deepcopy(good); invalid["dialogue_material"][0]["line"] = "长" * 25
     rejected = approved(); rejected["pass"] = rejected.pop("pass_")
     rejected["punchline_preserved"] = False; rejected["issues"] = ["漏掉核心揭晓"]
@@ -327,3 +373,20 @@ def test_generation_uses_automatic_event_outline_and_scope_projection_but_review
     assert "原片中的可删重复追问" not in generation["original_source"]
     assert "原片中的可删重复追问" in review["original_source"]
     assert sample["payload"]["source_fact_record"]["source"]["facts"][1]["text"] == "原片中的可删重复追问"
+
+
+def test_material_format_repair_is_llm_only_and_keeps_other_lines(monkeypatch):
+    from app.services.gold_story.collect import llm
+    material=[{"speaker":"灿灿","line":"长"*25},{"speaker":"昭昭","line":"未指定的原有回应不能更改。"}]
+    before=deepcopy(material)
+    monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:{"fixes":[{"no":1,"line":"缩短后的自然现场对白仍保留原意。"}]})
+    fixed=target._repair_material_lines(material,["第1条line须1至24字"],"固定原始事实")
+    assert material==before and fixed[1]==before[1] and fixed[0]["speaker"]==before[0]["speaker"]
+    assert 1<=len(fixed[0]["line"])<=24
+
+
+def test_material_format_repair_cannot_edit_unrequested_or_omit_invalid_lines(monkeypatch):
+    from app.services.gold_story.collect import llm
+    material=[{"speaker":"灿灿","line":"长"*25},{"speaker":"昭昭","line":"正常原句。"}]
+    monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:{"fixes":[{"no":2,"line":"修改正常原句不允许。"}]})
+    assert target._repair_material_lines(material,["第1条line须1至24字"],"固定事实") is None

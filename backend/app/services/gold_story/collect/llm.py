@@ -2639,6 +2639,8 @@ _H4A_SYSTEM = (
     "有任何一项则false；core_event_reason引用具体差异。不能仅在audit_notes建议修改却仍判一致。\n"
     "你是金故事机审员。判断站外微型故事能否迁移为"
     "昭昭(7岁弟)/灿灿(10岁姐)日常可拍短视频。\n"
+    "用途限定家庭里的场景：原故事核心事件若依赖饭店服务、商店交易、医院就诊或学校课堂等外部地点人员，source_age_compatible与pass必须false，并列出具体地点不适配原因。"
+    "不能把服务生改成爸爸或只换地点名字硬搬回家；判断事件实际地点，不按拍摄背景或提及的地点猜测。在家谈学校趣事等家庭现场互动不因此否决。"
     "主戏可以是：姐弟互怼；姐弟联手对家长；"
     "**或单孩与家长的趣味冲突**（抽签耍赖、逞强被回敬、追问破功等），"
     "家长宜配角少台词。\n"
@@ -2909,9 +2911,13 @@ def _optional_age_evidence(data: dict[str, Any], field: str, lines: list[str]) -
 _FACT_FIT_SYSTEM = (
     "你只审固定来源素材的年龄与用途适配，事实保真由紧接的独立审核负责。"
     "source_age_compatible判断是否存在保留来源亲子关系/权限且有儿童实际戏份的四人家庭绑定；"
+    "family_context_compatible必须独立判断：爸爸妈妈是已经成家的父母，昭昭7岁、灿灿10岁是姐弟；不能把四人当任意演员换身份。"
+    "地点同样属于family_context_compatible硬条件：核心事件须能自然发生在家中。饭店服务、商店交易、医院就诊、学校课堂等依赖外部场所和人员的事件必须false；不能把服务生改成爸爸、把饭店改成客厅来硬迁。"
+    "判断事件实际发生地点，不以标题关键词或拍摄背景代替证据；在家回忆或讨论外出事件且主线仍是家庭现场互动，可按该家庭主线判断。"
+    "产检孕产、成人初恋表白或相亲、成人车祸重伤救援、勒索欺凌或抽烟混混等主戏，以及必须新增婴儿第三孩的情节均不适配；不能靠孩子旁观或替成人接话通过。"
     "mapped_roles_age_compatible只判断当前实际演员是否承担其年龄与身份允许的行为。"
     "target_profiles是程序给定的演员年龄，爸爸妈妈是成年人，昭昭灿灿是儿童。"
-    "爸爸/妈妈为成年演员标签，可分别饰成人店主、裁判、长辈等来源辅助角色；不能把爸爸看成儿童或要求凭空加第五个成人。"
+    "爸爸妈妈是家庭中的成年家长，不能把爸爸看成儿童，也不能靠改为外部店主、服务生或新增第五个演员绕过家庭场景限制。"
     "演员标签不新增源中的父子、夫妻等关系，来源明确的亲属身份与权限按S编号保留。"
     "当前演员错绑只否定mapped_roles，不能由此否定来源。"
     "sibling_fit评姐弟或单孩与家长的实际主戏；age_fit评实际年龄行为；conflict_usable评真实目标受阻、预期落差、反转、反应对比等可拍事件；mapping_fit评角色功能自然度。"
@@ -2929,7 +2935,7 @@ _FACT_FIT_SYSTEM = (
     "target_actor/target_addressee是不同目标演员的真实身份，共用一个来源S编号不等于自言自语。"
     "仅提及对象和动物不应强占人类演员。对关键关系未知不猜成婚姻、驾驶、经营资格。"
     "pass只反映本轮两个年龄布尔与四维是否达到给定门槛，全部通过必须true，不可无失败维度却false。"
-    "只输出JSON：pass、source_age_compatible、mapped_roles_age_compatible（布尔），"
+    "只输出JSON：pass、source_age_compatible、mapped_roles_age_compatible、family_context_compatible（布尔），family_context_reason，"
     "sibling_fit、age_fit、conflict_usable、mapping_fit（0到1），age_reason、reject_reasons字符串数组、audit_notes；"
     "source_age_evidence_index/mapped_age_evidence_index可引用给定证据列表的1起始整数行号。"
     "单孩来源可将原有不同台词分给两名儿童；这本身不是角色年龄或资格不符。"
@@ -2939,7 +2945,11 @@ _FACT_FIT_SYSTEM = (
 
 
 _REVIEWED_CAST_FIT_SYSTEM = (
-    "你只评当前素材的用途与呈现四维。来源角色资格已由同来源哈希的独立复核确认，固定分工只读，不再次猜人。"
+    "你评当前素材的用途、呈现及固定家庭背景。旧角色资格证明不能免除家庭关系与主题筛选。"
+    "必须独立给family_context_compatible布尔和family_context_reason：爸爸妈妈是已成家的父母，昭昭7岁、灿灿10岁是姐弟，不是任意演员。"
+    "地点也是独立否决依据：核心事件须自然发生在家里；依赖饭店、商店、医院、学校课堂等外部地点和人员的故事不适配，family_context_compatible=false。旧角色复核不豁免地点，禁止换场所名字或让家长冒充服务人员硬搬。"
+    "依据原始核心事件而非标题或随手拍摄的背景判断；仅在家谈论外部地点的家庭互动不因提及地名就否决。"
+    "成人恋爱表白相亲、产检孕产、成人车祸重伤救援、勒索欺凌或抽烟混混等主戏，或必须新增婴儿第三孩均false，不得靠给孩子增加旁观戏放行。"
     "本次不重新判断来源中的成年辅导者能不能映成儿童；原始故事以婴儿为主体时仍须直接未入选，不能沿用旧角色复核绕过婴儿主体筛选。"
     "source_cast_review说明的是来源可行分工，不是当前正文已经通过；当前输出有无新增、漏失或动作归属错误由紧接的独立事实审核裁决。"
     "若原始故事以婴儿为主体，age_fit低于给定门槛、pass=false，并在reject_reasons写明；仅提及或背景婴儿不因此否决。"
@@ -2947,9 +2957,9 @@ _REVIEWED_CAST_FIT_SYSTEM = (
     "conflict_usable为真实的目标受阻、预期落差、反转、反应对比；mapping_fit为既定角色在当前素材中功能自然度。"
     "不能因素材只用一个孩子、家长原有台词多、某个可选演员未发言或不匹配单一公式扣分。"
     "普通辅导、拉家长手腕请求换人、普通提问/投诉和笑哭转头本身不是成人或婴儿专属资格。"
-    "不要求原片已是四人家庭或两孩都出场；不能把演员标签爸爸妈妈当作改变了来源身份。"
-    "只输出JSON：pass布尔、sibling_fit/age_fit/conflict_usable/mapping_fit数字0到1、reject_reasons字符串数组、audit_notes。"
-    "pass由四维与给定门槛决定；确实不满足用途或呈现须明确反映失败维度，不得无失败维度却拒绝。"
+    "不要求原片已是四人家庭或两孩都出场，但原关系必须能自然落入固定家庭；不能把父母当任意成人演员去演原有成人恋爱、勒索或事故救援身份。"
+    "只输出JSON：pass和family_context_compatible布尔、family_context_reason，sibling_fit/age_fit/conflict_usable/mapping_fit数字0到1、reject_reasons字符串数组、audit_notes。"
+    "pass由family_context_compatible与四维门槛共同决定；家庭不相容就是独立否决条件，不能因四维达标而把家庭背景否决改成通过。"
 )
 
 
@@ -2963,7 +2973,12 @@ def _fact_fit_chat_json(user: str, *, thresholds: dict[str, float], age_only: bo
                     "age_reason": "当前分工沿用同一来源哈希的独立复核；本次新增动作、对白及实际执行归属仍由独立事实审核裁决。",
                     "age_check_basis": {"kind": "source_reviewed_cast", "source_record_hash": approved_cast["source_record_hash"],
                                         "cast": approved_cast["cast"]}}
+        if data.get("family_context_compatible") is False:
+            reason = str(data.get("family_context_reason") or "原故事主题或关系与固定家庭不适配")
+            data = {**data, "pass": False, "source_age_compatible": False,
+                    "reject_reasons": [*(data.get("reject_reasons") or []), reason]}
         try:
+            _response_bool(data, "family_context_compatible", "H4a family context")
             scores = {key: _response_score(data, key, "H4a fit") for key in thresholds}
             passed = _response_bool(data, "pass", "H4a fit")
             source_age = _response_bool(data, "source_age_compatible", "H4a fit")

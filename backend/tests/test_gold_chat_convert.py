@@ -7828,12 +7828,13 @@ def _natural_source_short_story():
         '_gold_chat_mom_lines_max': 2, '_gold_chat_dad_lines_max': 0, '_gold_chat_parent_lines_max': 2}
 
 
-def test_short_source_natural_length_preserves_creative_floors_and_actual_hard_errors():
+def test_source_evidence_does_not_exempt_original_body_floors_or_hard_errors():
     from copy import deepcopy
     from app.services.gold_story.gold_chat.validate import validate_chat_hard, gold_chat_effective_min_chars
     story = _natural_source_short_story()
-    assert gold_chat_effective_min_chars(story['dialogue'], story=story) == 0
-    assert not validate_chat_hard(story)
+    assert gold_chat_effective_min_chars(story['dialogue'], story=story) == 240
+    assert any('正文总字数须≥' in reason for reason in validate_chat_hard(story))
+    assert any('对白句数须≥' in reason for reason in validate_chat_hard(story))
     creative = deepcopy(story);creative.pop('gold_source_grounded')
     assert any('正文总字数须≥' in reason for reason in validate_chat_hard(creative))
     assert any('对白句数须≥' in reason for reason in validate_chat_hard(creative))

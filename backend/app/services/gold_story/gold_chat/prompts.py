@@ -1964,8 +1964,8 @@ def format_perbeat_batch_user(
         rows.append(row)
     fb = f"\n【上一轮被打回的原因（今回必须避开）】\n{feedback}\n" if feedback else ""
     line_floor = 1 if source_mode else 8
-    length_rule = (f"原片改编按自然长度写，不设全文最少字数；最多{DAILY_STORY_BODY_CHARS_MAX}字，不补新台词、重复或空话凑篇幅。"
-                   if source_mode else f"全篇总字数目标{target_chars}字（含标点，至少{min_chars}字，最多{DAILY_STORY_BODY_CHARS_MAX}字）：按各槽目标写足表达，不能因为照抄短素材而篇幅不足。")
+    length_rule = (f"全篇总字数目标{target_chars}字（含标点，至少{min_chars}字，最多{DAILY_STORY_BODY_CHARS_MAX}字）："
+                   "来源改编同样遵守篇幅门限，画面动作不能抵扣正文；按各槽目标写足表达，禁止重复、空话、硬拆句或编造新事实凑数。")
     return (
         f"【全局卡】\n"
         f"场景：{scene_contract.get('location') or '家里'}；在场角色：{cast}\n"

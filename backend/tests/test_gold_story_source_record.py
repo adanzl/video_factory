@@ -12,6 +12,7 @@ from app.services.gold_story.collect.llm import ModelOutputError, ModelOutputTru
 def sample():
     return {"has_complete_event": True, "confidence": .9, "source_type": "field",
         "infant_centered": False, "infant_centered_reason": "学龄孩子与家长的事件",
+        "excluded_theme": "none", "theme_reason": "固定家庭日常",
         "source_story": "这是模型概述，不能覆盖固定事实", "reason": "原片含完整事件", "critical_uncertainties": [],
         "actors": [{"id":"S1","kind":"parent","label":"母亲"},{"id":"S2","kind":"child","label":"孩子"}],
         "facts": [{"actor_ids":["S1","S2"],"text":"S2读出S1的16分。","kind":"spoken","required":True,"evidence_time_sec":2},
@@ -332,7 +333,7 @@ def test_fact_age_review_uses_actual_parent_cast_and_bounded_visible_json(monkey
         if "core_event_supported" in system and "独立的改编事实审核员" in system:
             return {"missing_source_facts": [], "unsupported_output_facts": [],
                     "core_event_supported": True, "core_event_reason": "主体一致", "repair_scope": "seed"}
-        return {"pass": True, "source_age_compatible": True, "mapped_roles_age_compatible": True,
+        return {"family_context_compatible": True, "pass": True, "source_age_compatible": True, "mapped_roles_age_compatible": True,
                 "source_age_evidence_index": 1, "mapped_age_evidence_index": 1,
                 "age_reason": "考试仍由成年妈妈承担，昭昭只报告分数", "sibling_fit": .9,
                 "age_fit": .9, "conflict_usable": .9, "mapping_fit": .9, "reject_reasons": []}
@@ -352,7 +353,7 @@ def test_age_citation_is_optional_but_negative_semantic_decision_still_rejects(m
     from app.services.gold_story.collect import llm
     contract = {"source_grounded": True, "source_role_ledger": source.compile_ledger(record()),
                 "source_role_cast": {"S1": "妈妈", "S2": "昭昭"}}
-    decision = {"pass": False, "source_age_compatible": False, "mapped_roles_age_compatible": False,
+    decision = {"family_context_compatible": True, "pass": False, "source_age_compatible": False, "mapped_roles_age_compatible": False,
                 "source_age_evidence_index": index, "mapped_age_evidence_index": index,
                 "age_reason": "儿童承担成人资格行为", "sibling_fit": .2, "age_fit": .2,
                 "conflict_usable": .9, "mapping_fit": .2, "reject_reasons": ["不适龄"],
@@ -512,7 +513,7 @@ def test_reviewed_cast_never_approves_new_factual_errors(monkeypatch):
     def chat(system,user,**kwargs):
         calls.append(system)
         if len(calls)==1:
-            return {"pass":True,"sibling_fit":.9,"age_fit":.9,"conflict_usable":.9,"mapping_fit":.9,"reject_reasons":[]}
+            return {"family_context_compatible": True, "pass":True,"sibling_fit":.9,"age_fit":.9,"conflict_usable":.9,"mapping_fit":.9,"reject_reasons":[]}
         return {"core_event_supported":False,"core_event_reason":"把妈妈16分改成昭昭16分", "repair_scope":"seed", "missing_source_facts":[],
             "unsupported_output_facts":[{"output_path":"candidate.dialogue_seed[0]","difference":"成绩所有人改变"}]}
     monkeypatch.setattr(llm,"_chat_json",chat);monkeypatch.setattr(llm,"_fact_text_model",lambda:"deepseek-test")
@@ -549,7 +550,7 @@ def test_material_contract_uses_reviewed_cast_without_editing_model_beats(monkey
 @pytest.mark.parametrize("age,reasons,score", [(True,[],.8),(False,[],.8),(True,["年龄不合适"],.4)])
 def test_fit_boolean_can_only_follow_unanimous_positive_gate_dimensions(monkeypatch,age,reasons,score):
     from app.services.gold_story.collect import llm
-    response={"pass":False,"source_age_compatible":age,"mapped_roles_age_compatible":age,
+    response={"family_context_compatible": True, "pass":False,"source_age_compatible":age,"mapped_roles_age_compatible":age,
         "sibling_fit":score,"age_fit":score,"conflict_usable":score,"mapping_fit":score,"reject_reasons":reasons}
     calls=[]
     def chat(*a,**k):calls.append(1);return copy.deepcopy(response)
@@ -1192,3 +1193,13 @@ def test_collection_skips_infant_subject_before_mapping_or_extra_models(tmp_path
     assert result["source_fact_record"] is data
     assert [entry["stage"] for entry in result["collection_stage_records"]] == ["source_facts"]
     assert result.get("retryable") is not True
+
+
+@pytest.mark.parametrize("theme", ["pregnancy", "adult_romance", "adult_accident_rescue", "bullying_extortion", "family_background_mismatch", "non_home_scene"])
+def test_excluded_source_themes_cannot_be_cast_into_fixed_family(theme):
+    data = record();data["source"].update(excluded_theme=theme, theme_reason="原事件依赖不适配主题")
+    source.validate(data["source"],10)
+    with pytest.raises(SourceRejected, match="source_theme_inapplicable"):
+        source.compile_ledger(data)
+    with pytest.raises(SourceRejected, match="source_theme_inapplicable"):
+        source.execution_source_record({"payload":{"source_fact_record":data}})

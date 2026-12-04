@@ -26,6 +26,15 @@ _PROMPT = (
     "这是原始故事主体筛选，不是改编可行性判断；即便笑、哭、亲吻等普通动作能换成学龄孩子，也不能把婴儿主体判为false。"
     "婴儿仅被提及、背景出现或为旁支人物，主事件由其他人物构成时填false；不因宝宝/宝贝昵称、幼儿园孩子或没有台词就猜是婴儿。"
     "infant_centered_reason说明原片中的主体身份和所选事件依据，不凭标题猜年龄。"
+    "另按固定家庭背景判断excluded_theme，只选none/pregnancy/adult_romance/adult_accident_rescue/bullying_extortion/family_background_mismatch/non_home_scene。"
+    "non_home_scene：核心事件依赖饭店服务、商店交易、医院就诊、学校课堂等家庭以外的场所、工作人员或设施；当前用途只接受自然发生在家中的故事，不准把服务生改家长、改地点名称硬搬。"
+    "按实际核心事件地点判断，不按标题关键词或随手拍摄背景猜测；在家谈论外部地点而主线是家中互动的，不因此排除。"
+    "pregnancy：所选故事以备孕、怀孕、产检、分娩或月子等为主题；adult_romance：成人初恋表白、相亲、确认恋爱关系等主戏；"
+    "adult_accident_rescue：成人车祸、重伤流血、搬运救援等不适合学龄儿童家庭日常的主戏；family_background_mismatch：必须新增婴儿、第三孩或改变固定亲属关系才能成立。"
+    "bullying_extortion：校园或社会勒索、围堵威胁索财、抽烟混混、欺凌报复等主戏，不是普通家常拌嘴或玩具互动。"
+    "爸爸妈妈是已经成家的父母，昭昭7岁、灿灿10岁是姐弟，不是四名可任意换身份的演员；有孩子旁观或帮忙不改变成人主题。"
+    "不得把父母演未成家的恋爱双方、把成人事故救援者硬换成儿童来判断可用。仅普通儿童提问出生、普通磕碰或父母日常关怀不是这些排除主题。"
+    "theme_reason引用原片具体事件说明依据；不命中时excluded_theme=none。"
     "每个实体补entity_type=human/animal/object、participation=active/mentioned/background。动物与物品不是人类演员；仅被提及或无独立言行者不得强行出场。"
     "每个事实补performer_ids，明确真正说话或执行的主体，不把物主、受影响者及仅提及对象全部当执行者；电话两端实际不同的发声者必须分别登记。"
     "关键发话者即使不在镜头内也须登记来源人物，并在该事实actor_ids/performer_ids中列出；不能把指令只写成画外音却漏掉发话人。身份不明可用unknown，不推断职业或亲属；主体确实无法分清时记录critical_uncertainties，不强行补人。"
@@ -47,6 +56,7 @@ _PROMPT = (
     "输出一个完整JSON对象，字段不得省略："
     '{"has_complete_event":true,"confidence":0.9,"source_type":"field",'
     '"infant_centered":false,"infant_centered_reason":"所选事件的主体身份与原片依据",'
+    '"excluded_theme":"none","theme_reason":"原片具体主题与固定家庭适配依据",'
     '"source_story":"按原人物S编号写清完整事件，不凑字数",'
     '"actors":[{"id":"S1","kind":"child","entity_type":"human","participation":"active","label":"原片可见外观或原声明确的身份"}],'
     '"facts":[{"actor_ids":["S1"],"performer_ids":["S1"],"text":"原片的具体事实，明确主语、对象及是要求/答应/已发生/指控/否认",'
@@ -69,6 +79,11 @@ def validate(data: Any, duration_sec: float) -> dict[str, Any]:
             raise ModelOutputError("source record infant_centered must be boolean")
         if not isinstance(data.get("infant_centered_reason"), str) or not data["infant_centered_reason"].strip():
             raise ModelOutputError("source record infant_centered_reason missing")
+    if "excluded_theme" in data:
+        if not isinstance(data["excluded_theme"], str) or data["excluded_theme"] not in {"none", "pregnancy", "adult_romance", "adult_accident_rescue", "bullying_extortion", "family_background_mismatch", "non_home_scene"}:
+            raise ModelOutputError("source record excluded_theme invalid")
+        if not isinstance(data.get("theme_reason"), str) or not data["theme_reason"].strip():
+            raise ModelOutputError("source record theme_reason missing")
     confidence=data.get("confidence")
     if not isinstance(confidence,(int,float)) or isinstance(confidence,bool) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
         raise ModelOutputError("source record confidence invalid")
@@ -190,6 +205,8 @@ def get_record(descriptor: dict[str, Any], *, force: bool=False) -> dict[str, An
             validate(data,media["prepared_duration_sec"])
             if "infant_centered" not in data:
                 raise ModelOutputError("source record infant_centered missing boolean; classify original story subject")
+            if "excluded_theme" not in data:
+                raise ModelOutputError("source record excluded_theme missing; classify original theme against fixed family context")
             _require_declared_speakers(data)
             proof=data.pop("_source_video_evidence")
             record={"version":VERSION,"model":source_media.MODEL,"input_video_sha256":media["original_sha256"],
@@ -224,6 +241,8 @@ def require_usable(record: dict[str, Any]) -> dict[str, Any]:
     if data.get("infant_centered") is True:
         raise SourceRejected("source_infant_centered: 原始故事以婴儿为主体，直接未入选；"
                              + str(data.get("infant_centered_reason") or data.get("reason") or ""))
+    if data.get("excluded_theme", "none") != "none":
+        raise SourceRejected("source_theme_inapplicable:" + str(data["excluded_theme"]) + "：" + str(data.get("theme_reason") or "原故事主题与固定家庭背景不一致"))
     if not data["has_complete_event"]:
         raise SourceRejected("source_video_no_complete_event: "+data["reason"])
     if data["confidence"] < .35 or data["critical_uncertainties"]:
@@ -545,7 +564,8 @@ def execution_source_record(row: dict[str, Any] | None) -> dict[str, Any] | None
     """Original AV facts stay immutable; reviewed adaptations bind a separate execution source."""
     payload = (row or {}).get("payload") or {}
     original = payload.get("source_fact_record")
-    if isinstance(original, dict) and (original.get("source") or {}).get("infant_centered") is True:
+    if isinstance(original, dict) and ((original.get("source") or {}).get("infant_centered") is True
+            or (original.get("source") or {}).get("excluded_theme", "none") != "none"):
         require_usable(original)
     adaptation = payload.get("gold_chat_adaptation")
     prepared = adaptation.get("pipeline_preparation") if isinstance(adaptation, dict) else None

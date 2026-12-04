@@ -589,13 +589,11 @@ def _fix_chat_with_llm(
         from app.services.gold_story.gold_chat.source_structure import is_source_grounded_dialogue
         natural_source = is_source_grounded_dialogue(story)
         line_min = 1 if natural_source else 8
-        minimums = [] if natural_source else [int(n) for n in re.findall(r"正文总字数须≥(\d+)", errors)]
+        minimums = [int(n) for n in re.findall(r"正文总字数须≥(\d+)", errors)]
         maximums = [int(n) for n in re.findall(r"正文总字数须≤(\d+)", errors)]
         from app.services.gold_story.gold_chat.validate import gold_chat_effective_min_chars
         from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN
-        if natural_source:
-            maximums.append(DAILY_STORY_BODY_CHARS_MAX)
-        elif len(original) >= CHAT_LINE_COUNT_MIN:
+        if len(original) >= CHAT_LINE_COUNT_MIN:
             # A semantic repair must preserve the same publication length
             # limits even when the latest error mentions only semantics.
             minimums.append(gold_chat_effective_min_chars(original))
@@ -619,7 +617,7 @@ def _fix_chat_with_llm(
                               "compression_target": 22}
                              for i, row in enumerate(current, 1) if len(str(row.get("line") or "")) > 24]
             from app.services.gold_story.gold_chat.prompts import _source_growth_targets, _source_compression_targets
-            growth = {} if natural_source else _source_growth_targets(
+            growth = _source_growth_targets(
                 [{**slot, "is_filler": slot.get("role") == "reaction"} for slot in plan_rows],
                 {i: str(row.get("line") or "") for i, row in enumerate(current, 1)},
                 [(0, "全文", errors + feedback)],
@@ -6137,7 +6135,7 @@ def _generate_perbeat_candidate(
     from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN
     from app.services.gold_story.gold_chat.repair import GoldChatContractError, GoldChatFillError
 
-    if has_beats and len(slots) < CHAT_LINE_COUNT_MIN and scene_contract.get("source_grounded") is not True:
+    if has_beats and len(slots) < CHAT_LINE_COUNT_MIN:
         raise GoldChatContractError(
             f"perbeat: 契约只能排出 {len(slots)} 句，至少需要 {CHAT_LINE_COUNT_MIN} 句"
         )

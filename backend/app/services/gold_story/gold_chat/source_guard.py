@@ -28,6 +28,18 @@ class GoldChatSourceNotEligible(ValueError):
 
 def require_convertible_source(row: dict[str, Any]) -> None:
     payload = row.get("payload") or {}
+    disposition = payload.get("source_context_disposition") or {}
+    if isinstance(disposition, dict) and disposition.get("accepted") is False:
+        raise GoldChatSourceNotEligible("source_not_eligible: " + str(disposition.get("reason") or "原故事年龄或家庭背景不适配"))
+    from app.services.gold_story.collect.search import title_reject_reason
+    if any(title_reject_reason(str(title or "")) == "exclude_birth"
+           for title in [row.get("title"), payload.get("bili_title"), payload.get("source_title")]):
+        raise GoldChatSourceNotEligible("source_not_eligible: 产检及孕产主题已排除，不进入对话生成")
+    record = payload.get("source_fact_record")
+    if isinstance(record, dict) and ((record.get("source") or {}).get("infant_centered") is True
+            or (record.get("source") or {}).get("excluded_theme", "none") != "none"):
+        from app.services.gold_story.collect.source_record import require_usable
+        require_usable(record)
     audit = payload.get("audit") or {}
     admission = payload.get("collection_production_admission") or {}
     if admission and not isinstance(admission, dict):

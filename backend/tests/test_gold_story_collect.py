@@ -1113,14 +1113,13 @@ def test_invalid_model_response_is_execution_failure_not_rejected_source(app_ctx
 @pytest.mark.parametrize("title", [
     "姐姐的英语作业被弟弟写成了菜单", "弟弟问妈妈为什么要生孩子",
     "姐姐说我的世界里没有弟弟", "姐弟争论谁才是家里的王者",
-    "妈妈怀孕了，姐弟争着给宝宝起名字",
 ])
 def test_title_gate_keeps_ambiguous_family_topics(title):
     from app.services.gold_story.collect.search import title_reject_reason
     assert title_reject_reason(title) is None
 
 
-@pytest.mark.parametrize("title", ["产房实录", "待产包清单", "生娃全过程", "孕期记录", "英语启蒙教程", "游戏实况"])
+@pytest.mark.parametrize("title", ["独自产检后的零食大采购", "妈妈怀孕了，姐弟争着给宝宝起名字", "备孕日常", "孕检", "产房实录", "待产包清单", "生娃全过程", "孕期记录", "英语启蒙教程", "游戏实况"])
 def test_title_gate_still_rejects_explicit_excluded_genres(title):
     from app.services.gold_story.collect.search import title_reject_reason
     assert title_reject_reason(title) is not None

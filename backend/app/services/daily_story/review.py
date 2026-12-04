@@ -485,7 +485,7 @@ def _source_repeat_needs_semantic_review(story: dict, issue: dict) -> bool:
             return False
         refs.extend(ids)
         selected.append(item)
-    if len(set(refs)) != len(refs) or selected[0].get("speaker") != selected[1].get("speaker"):
+    if len(set(refs)) != len(refs):
         return False
     if any(sum(ref in (p.get("source_seed_ids") or []) for p in plan if isinstance(p, dict)) != 1 for ref in refs):
         return False
@@ -496,6 +496,8 @@ def _source_repeat_needs_semantic_review(story: dict, issue: dict) -> bool:
         from app.services.daily_story.story_types.n.validate import source_grounded_plan_valid
         if source_grounded_plan_valid(story):
             return True
+    if selected[0].get("speaker") != selected[1].get("speaker"):
+        return False
     if _near_duplicate(first, second):
         return True
     # 极短原句未达到近义检测的长度下限；仅接受原文中确实重复出现的逐字短句。
@@ -1455,6 +1457,9 @@ def _resolve_unverifiable_evidence(
 
 
 def _validate_source_audit(raw: dict[str, Any], story: dict[str, Any]) -> str:
+    for field in ("source_audit", "n_structure_audit", "f_structure_audit", "g_structure_audit", "source_repeat_audit"):
+        if field in raw and (not isinstance(raw[field], list) or any(not isinstance(item, dict) for item in raw[field])):
+            return field + " 必须为对象数组，不能返回字符串、对象或混合类型"
     """来源计划逐行审读不可缺项；引文必须来自实际送审行。"""
     if (story.get("source_link_review") and story.get("story_type") == "F"
             and not has_complete_source_structure(story)):
@@ -2323,6 +2328,8 @@ def build_review_prompts(
             "\n【来源复述待审，不是豁免】本地检测发现以下成稿与来源单元均近似的行对："
             + json.dumps(repeat_pairs) + "。逐对结合原文、相邻句和实际成稿，判断复述是否承担明确的追问/强调/误会笑点，"
             "或落实了原片既有的逐项分配、不同受领人、新份数及其累计后果。"
+            "不同发话者之间的示范与模仿、纠正与误听也须具体核对：保留原有错词才推进误会时，不能只因共有词多就判复读；"
+            "机械照搬、附和且没有新含义或反应仍须判false，换人说话本身不构成通过理由。"
             "同一个聚合来源事实编号可能包含多次不同对象的实际动作，编号相同不等于同一次事件；"
             "reason须指出原文实际对象、该轮新增份数或状态、当前动作如何推进事件或结局及对应绑定画面证据。"
             "涉及原片逐轮实际分配动作时，须核对当前对白与对应绑定画面均已落实该轮对象和新份数；不能只靠成稿声称多一次。"

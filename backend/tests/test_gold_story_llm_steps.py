@@ -871,7 +871,7 @@ def test_review_flags_require_json_booleans(monkeypatch, flag, stage):
         })
         call = lambda: llm_steps.extract_story_raw(title="整理书桌", transcript="真实素材")
     else:
-        call = lambda: _audit_response({"pass": flag, "sibling_fit": 0.9, "age_fit": 0.9,
+        call = lambda: _audit_response({"family_context_compatible": True, "pass": flag, "sibling_fit": 0.9, "age_fit": 0.9,
             "conflict_usable": 0.9, "mapping_fit": 0.9, "reject_reasons": []}, monkeypatch)
     with pytest.raises(ValueError, match="LLM .*boolean"):
         call()
@@ -880,12 +880,12 @@ def test_review_flags_require_json_booleans(monkeypatch, flag, stage):
 @pytest.mark.parametrize("score", [float("nan"), float("inf"), -0.1, 1.1, True, None, "bad"])
 def test_review_scores_reject_nonfinite_out_of_range_or_invalid_values(monkeypatch, score):
     with pytest.raises(ValueError, match="LLM .*score"):
-        _audit_response({"pass": True, "sibling_fit": score, "age_fit": 0.9,
+        _audit_response({"family_context_compatible": True, "pass": True, "sibling_fit": score, "age_fit": 0.9,
             "conflict_usable": 0.9, "mapping_fit": 0.9, "reject_reasons": []}, monkeypatch)
 
 
 def test_audit_reject_reasons_cannot_coexist_with_pass(monkeypatch):
-    result = _audit_response({"pass": True, "sibling_fit": 0.9, "age_fit": 0.9,
+    result = _audit_response({"family_context_compatible": True, "pass": True, "sibling_fit": 0.9, "age_fit": 0.9,
         "conflict_usable": 0.9, "mapping_fit": 0.9, "reject_reasons": ["来源不完整"]}, monkeypatch)
     assert result["pass"] is False
 
@@ -897,7 +897,7 @@ def test_source_audit_schema_failure_does_not_become_source_rejection(monkeypatc
 
 
 def _high_fit_scores(**changes):
-    return {"pass": True, "sibling_fit": 0.95, "age_fit": 0.95,
+    return {"family_context_compatible": True, "pass": True, "sibling_fit": 0.95, "age_fit": 0.95,
             "missing_source_facts": [], "unsupported_output_facts": [], "core_event_supported": True, "core_event_reason": "核心事件与来源一致",
             "conflict_usable": 0.95, "mapping_fit": 0.95, "reject_reasons": [], **changes}
 
@@ -1413,7 +1413,7 @@ def test_source_grounded_fidelity_remains_required_without_fit_scoring(monkeypat
     def chat(system, user, **kwargs):
         calls.append(system)
         if len(calls) == 1:
-            return {"pass": True, "sibling_fit": .1, "age_fit": .1,
+            return {"family_context_compatible": True, "pass": True, "sibling_fit": .1, "age_fit": .1,
                     "conflict_usable": .1, "mapping_fit": .1, "reject_reasons": [],
                     "source_age_compatible": True, "mapped_roles_age_compatible": True,
                     "source_age_evidence": "姐弟一起整理书桌。", "mapped_age_evidence": "昭昭：擦桌子",
@@ -2319,7 +2319,7 @@ def test_fit_redundant_false_follows_all_positive_dimensions_without_recalling_m
     calls=[]
     def chat(*a,**k):
         calls.append(1)
-        return {"pass":False,"source_age_compatible":True,"mapped_roles_age_compatible":True,
+        return {"family_context_compatible": True, "pass":False,"source_age_compatible":True,"mapped_roles_age_compatible":True,
             "sibling_fit":.8,"age_fit":.8,"conflict_usable":.8,"mapping_fit":.8,"reject_reasons":[]}
     monkeypatch.setattr(llm_steps,"_chat_json",chat)
     options={k:.55 for k in ["sibling_fit","age_fit","conflict_usable","mapping_fit"]}
@@ -2332,7 +2332,7 @@ def test_source_without_usable_conflict_is_not_rescued_by_classification_change(
     calls=[]
     def chat(*a,**k):
         calls.append(1)
-        return {"pass":False,"source_age_compatible":True,"mapped_roles_age_compatible":True,
+        return {"family_context_compatible": True, "pass":False,"source_age_compatible":True,"mapped_roles_age_compatible":True,
             "sibling_fit":.8,"age_fit":.8,"conflict_usable":.2,"mapping_fit":.8,"reject_reasons":["仅为展示无冲突"]}
     monkeypatch.setattr(llm_steps,"_chat_json",chat)
     result=llm_steps._fact_fit_chat_json("真实展示",thresholds={k:.55 for k in ["sibling_fit","age_fit","conflict_usable","mapping_fit"]},age_only=False)

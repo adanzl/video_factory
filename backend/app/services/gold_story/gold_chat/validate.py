@@ -3341,9 +3341,6 @@ def gold_chat_effective_min_chars(dialogue: Any, *, story: dict[str, Any] | None
     与 ``validate_chat_hard`` 同一口径，供本地补字链路复用，避免「为凑 240
     字回灌句尾粒子」反而被终检判成语病。
     """
-    from app.services.gold_story.gold_chat.source_structure import is_source_grounded_dialogue
-    if story is not None and is_source_grounded_dialogue(story):
-        return 0
     from app.services.daily_story.prompts import DAILY_STORY_BODY_CHARS_MIN
     from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN, CHAT_MAX_LINE_CHARS
 
@@ -3354,6 +3351,23 @@ def gold_chat_effective_min_chars(dialogue: Any, *, story: dict[str, Any] | None
     if len(rows) - low_info >= CHAT_LINE_COUNT_MIN:
         return DAILY_STORY_BODY_CHARS_MIN - CHAT_MAX_LINE_CHARS
     return DAILY_STORY_BODY_CHARS_MIN
+
+
+def gold_chat_body_length_errors(story: dict[str, Any]) -> list[str]:
+    """Original dialogue/character joint threshold; source evidence grants no exemption."""
+    from app.services.daily_story.prompts import DAILY_STORY_BODY_CHARS_MIN, dialogue_total_chars
+    from app.services.gold_story.scene import CHAT_LINE_COUNT_MIN
+    rows = [row for row in (story.get("dialogue") or [])
+            if isinstance(row, dict) and str(row.get("line") or "").strip()]
+    informative = len(rows) - len(gold_chat_low_info_indexes(rows))
+    total = dialogue_total_chars(story)
+    errors: list[str] = []
+    if informative < CHAT_LINE_COUNT_MIN and total < DAILY_STORY_BODY_CHARS_MIN:
+        errors.append(f"对白句数须≥{CHAT_LINE_COUNT_MIN}，当前{informative}")
+    floor = gold_chat_effective_min_chars(rows)
+    if total < floor:
+        errors.append(f"正文总字数须≥{floor}，当前{total}")
+    return errors
 
 
 # ---------------------------------------------------------------------------
@@ -3519,15 +3533,7 @@ def validate_chat_hard(
     # 联合判据（专家方案）：句数与字数达标其一即可，避免为凑字数灌空应答/垫字。
     # 句数已达标时字数下限放宽一行（CHAT_MAX_LINE_CHARS），让 234/240 这类边际稿
     # 由本地补字/重掷的自然波动过门，而不是空掷一次重生成。
-    from app.services.gold_story.gold_chat.source_structure import is_source_grounded_dialogue
-    natural_source = is_source_grounded_dialogue(story)
-    char_floor = gold_chat_effective_min_chars(rows, story=story)
-    if natural_source and not rows:
-        errors.append("来源对白不能为空")
-    if not natural_source and informative < CHAT_LINE_COUNT_MIN and total < DAILY_STORY_BODY_CHARS_MIN:
-        errors.append(f"对白句数须≥{CHAT_LINE_COUNT_MIN}，当前{informative}")
-    if total < char_floor:
-        errors.append(f"正文总字数须≥{char_floor}，当前{total}")
+    errors.extend(gold_chat_body_length_errors(story))
     if line_count > line_max:
         errors.append(f"对白句数须≤{line_max}，当前{line_count}")
     # 低信息行不超过两成（至少 2 句）：按比例而非固定除数，长稿不会因固定小额度

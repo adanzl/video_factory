@@ -288,6 +288,9 @@ def story_production_eligibility(
 ) -> dict[str, Any]:
     """统一“可制作视频”判断；不触发 LLM，只核对当前稿已有终验事实。"""
     reasons: list[str] = []
+    if story.get("gold_source_grounded") is True or story.get("gold_source_line_plan"):
+        from app.services.gold_story.gold_chat.validate import gold_chat_body_length_errors
+        reasons.extend(gold_chat_body_length_errors(story))
     quality = story.get("quality")
     if not isinstance(quality, dict):
         quality = {}

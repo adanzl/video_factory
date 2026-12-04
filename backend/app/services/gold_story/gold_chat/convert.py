@@ -2028,7 +2028,7 @@ def _rebuild_h3a_h3b_on_convert(row: dict[str, Any]) -> dict[str, Any]:
             "previous_contract": deepcopy(payload.get("scene_contract")),
             "previous_dialogue_seed": deepcopy(payload.get("dialogue_seed")),
             "requirements": (
-                ("旧契约与来源不符。按实际素材自然长度重建，每句1–24字，不设最少句数或全文字数，不补话凑数。"
+                ("旧契约与来源不符。按原有篇幅门限重建完整对白：至少12个有效句，12句达标时正文至少216字，目标240字，每句至多24字；不得拆句、重复或空话凑数。"
                  if source_identity_bound else
                  "旧契约无法排出合法的12句对白。请根据原稿重新拆分问答节点，每句8–24字，避免把多个独立问题与回答挤入同一拍。")
                 +

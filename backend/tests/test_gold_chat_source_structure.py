@@ -1310,7 +1310,7 @@ def test_source_error_answers_do_not_require_fabricated_objective_premises():
 
 
 @pytest.mark.parametrize('shorten', ['lines', 'chars'])
-def test_natural_source_reaction_pruning_is_not_blocked_by_old_length_minimum(shorten):
+def test_source_reaction_pruning_cannot_drop_below_original_character_floor(shorten):
     from app.services.gold_story.gold_chat.finalize import _drop_rejected_source_reaction
     chat, issue = _reaction_pruning_fixture()
     if shorten == 'lines':
@@ -1320,6 +1320,9 @@ def test_natural_source_reaction_pruning_is_not_blocked_by_old_length_minimum(sh
         issue['evidence'][0]['quote'] = chat['dialogue'][10]['line']
     expected = [slot['source_seed_ids'] for slot in chat['gold_source_line_plan'] if slot['role'] == 'content']
     result = _drop_rejected_source_reaction(chat, [issue])
+    if shorten == 'chars':
+        assert result is None
+        return
     assert result is not None
     assert [slot['source_seed_ids'] for slot in result['gold_source_line_plan']] == expected
     assert {row['speaker'] for row in result['dialogue']} == {row['speaker'] for row in chat['dialogue']}

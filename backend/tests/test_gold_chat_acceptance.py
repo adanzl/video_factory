@@ -4617,6 +4617,24 @@ def test_similar_expansions_of_different_source_facts_require_semantic_repeat_re
     assert any(i["kind"]=="重复" for i in collect_export_blocking_local_issues(story))
 
 
+def test_demonstration_and_misheard_reply_require_explicit_pair_review():
+    from app.services.daily_story.review import collect_export_blocking_local_issues, _source_repeat_pairs
+    story = {"source_raw": "爸爸示范：晚风轻拂澎湖湾，白浪逐沙滩。孩子跟唱：晚风轻拂澎湖湾，白浪逐沙僧。",
+        "gold_source_grounded": True,
+        "dialogue": [{"speaker": "爸爸", "line": "晚风轻拂澎湖湾，白浪逐沙滩。"},
+                     {"speaker": "灿灿", "line": "晚风轻拂澎湖湾，白浪逐沙僧。"}],
+        "gold_source_line_plan": [
+            {"line": 1, "role": "content", "speaker": "爸爸", "source_seed_ids": [1], "intent": "示范原歌词"},
+            {"line": 2, "role": "content", "speaker": "灿灿", "source_seed_ids": [2], "intent": "跟唱时误唱成沙僧"}]}
+    assert _source_repeat_pairs(story) == [[1, 2]]
+    assert not collect_export_blocking_local_issues(story)
+    # Reusing one source fact or assigning speech to an unbound actor must not
+    # become an exemption from either the local block or semantic pair review.
+    story["gold_source_line_plan"][1]["source_seed_ids"] = [1]
+    assert not _source_repeat_pairs(story)
+    assert collect_export_blocking_local_issues(story)
+
+
 def test_explicit_type_fills_missing_explanation_tag_without_changing_dialogue():
     from app.services.daily_story.story_types import repair_punchline_explain_for_story_type,story_type_tag
     story={"story_type":"N","punchline_explain":"比较对象产生反转","dialogue":[{"speaker":"昭昭","line":"原句不改。"}]}
