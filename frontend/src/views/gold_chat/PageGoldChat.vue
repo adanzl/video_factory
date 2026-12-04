@@ -40,7 +40,7 @@
       </span>
     </div>
 
-    <el-table ref="tableRef" :data="items" stripe class="w-full gold-chat-table" v-loading="loading" row-class-name="gold-chat-row"
+    <el-table ref="tableRef" :data="items" row-key="id" stripe class="w-full gold-chat-table" v-loading="loading" row-class-name="gold-chat-row"
       @selection-change="onSelectionChange" @row-click="onRowClick" @row-dblclick="viewItem">
       <el-table-column type="selection" width="30" />
       <el-table-column prop="id" label="ID" width="60" />
@@ -52,7 +52,7 @@
                 {{ getRowStatusTooltip(row) }}
               </div>
             </template>
-            <el-tag :type="getRowStatus(row).type" size="small">
+            <el-tag disable-transitions :type="getRowStatus(row).type" size="small">
               {{ getRowStatus(row).label }}
             </el-tag>
           </el-tooltip>
@@ -72,12 +72,12 @@
       </el-table-column>
       <el-table-column label="对话稿" width="76" align="center">
         <template #default="{ row }">
-          <el-tag v-if="isGoldChatConverting(row)" type="warning" size="small">
+          <el-tag disable-transitions v-if="isGoldChatConverting(row)" type="warning" size="small">
             <span class="inline-flex items-center gap-1">
               转换中
             </span>
           </el-tag>
-          <el-tag v-else-if="row.gold_chat_stale" type="warning" size="small">需重转</el-tag>
+          <el-tag disable-transitions v-else-if="row.gold_chat_stale" type="warning" size="small">需重转</el-tag>
           <el-tooltip
             v-else-if="row.gold_chat_error?.review_status === 'review_pending'"
             placement="top"
@@ -88,7 +88,7 @@
                 {{ row.gold_chat_error.error }}
               </div>
             </template>
-            <el-tag type="warning" size="small" class="cursor-default">待审核</el-tag>
+            <el-tag disable-transitions type="warning" size="small" class="cursor-default">待审核</el-tag>
           </el-tooltip>
           <el-tooltip
             v-else-if="row.has_gold_chat"
@@ -96,7 +96,7 @@
             placement="top"
             :show-after="300"
           >
-            <el-tag type="success" size="small" class="cursor-default font-mono tabular-nums">
+            <el-tag disable-transitions type="success" size="small" class="cursor-default font-mono tabular-nums">
               {{ formatGoldChatQualityScores(row.structure_score, row.humor_score) }}
             </el-tag>
           </el-tooltip>
@@ -110,9 +110,9 @@
                 {{ row.gold_chat_error.error }}
               </div>
             </template>
-            <el-tag type="danger" size="small" class="cursor-default">失败</el-tag>
+            <el-tag disable-transitions type="danger" size="small" class="cursor-default">失败</el-tag>
           </el-tooltip>
-          <el-tag v-else type="info" size="small">未导出</el-tag>
+          <el-tag disable-transitions v-else type="info" size="small">未导出</el-tag>
         </template>
       </el-table-column>
       <el-table-column label="场景" min-width="120" show-overflow-tooltip>
