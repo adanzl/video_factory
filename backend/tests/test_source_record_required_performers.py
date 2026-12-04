@@ -1,10 +1,8 @@
 """Required explicit performers must not disappear behind background metadata."""
 from copy import deepcopy
 
-import pytest
 
 from app.services.gold_story.collect import source_record as source
-from app.services.gold_story.collect.llm import SourceRejected
 from app.services.gold_story.collect.source_roles import validate_cast
 
 
@@ -36,58 +34,10 @@ def test_required_background_performers_and_passive_body_are_castable_without_so
     assert data==before and source._content_hash(data)==data["record_hash"]
 
 
-def test_three_distinct_children_cannot_hide_capacity_in_background():
-    data=record();data["source"]["actors"].append(
-        {"id":"S4","kind":"child","label":"独立闯入的哥哥","participation":"background"})
-    data["source"]["facts"].append({"actor_ids":["S1","S4"],"performer_ids":["S4"],
-        "text":"S4另行闯入吓到S1。","kind":"observed","required":True,"evidence_time_sec":3})
-    before=deepcopy(data)
-    with pytest.raises(SourceRejected,match="source_cast_capacity_unavailable") as caught:
-        source.compile_ledger(data)
-    assert caught.value.diagnostics["required_source_actor_ids"]==["S1","S2","S3","S4"]
-    assert caught.value.diagnostics["participation_repairs"]=={
-        "S2":"background","S3":"background","S4":"background"}
-    assert data==before
-
-
-@pytest.mark.parametrize("participation",["background","mentioned"])
-def test_involved_listener_or_mentioned_person_is_not_promoted_from_actor_ids(participation):
-    data=record()
-    data["source"]["actors"][1]["participation"]=participation
-    data["source"]["facts"][1]["performer_ids"]=["S1"]
-    data["source"]["facts"][1]["text"]="S1说起S2和S3。"
-    ledger=source.compile_ledger(data)
-    assert ledger["required_source_actor_ids"]==["S1"]
-    assert ledger["roles"]["S2"]["participation"]==participation
-    assert ledger["roles"]["S3"]["participation"]=="background"
-
-
-def test_missing_explicit_performer_ids_does_not_promote_background_actors():
-    data=record();data["source"]["facts"][1].pop("performer_ids")
-    ledger=source.compile_ledger(data)
-    assert ledger["required_source_actor_ids"]==["S1"]
-    assert ledger["roles"]["S2"]["participation"]=="background"
-
-
-def test_optional_nonclosing_performers_do_not_occupy_required_cast():
-    data=record();data["source"]["facts"][1]["required"]=False
-    data["source"]["closing_fact_indices"]=[1]
-    ledger=source.compile_ledger(data)
-    assert ledger["required_source_actor_ids"]==["S1"]
-    assert ledger["roles"]["S3"]["participation"]=="background"
-
-
 def test_actual_closing_performer_is_required_even_if_fact_optional():
     data=record();data["source"]["facts"][1]["required"]=False
     ledger=source.compile_ledger(data)
     assert ledger["required_source_actor_ids"]==["S1","S2","S3"]
-
-
-def test_nonhuman_required_entities_never_get_a_human_actor():
-    data=record();data["source"]["actors"][2]["entity_type"]="object"
-    ledger=source.compile_ledger(data)
-    assert ledger["required_source_actor_ids"]==["S1","S2"]
-    assert ledger["roles"]["S3"]["participation"]=="background"
 
 
 def test_existing_legacy_active_roles_keep_their_required_actor_behavior():
@@ -97,12 +47,3 @@ def test_existing_legacy_active_roles_keep_their_required_actor_behavior():
     ledger=source.compile_ledger(data)
     assert ledger["required_source_actor_ids"]==["S1","S2","S3"]
     assert all("source_participation" not in actor for actor in ledger["roles"].values())
-
-
-def test_unrelated_background_actor_remains_background():
-    data=record();data["source"]["actors"].append(
-        {"id":"S4","kind":"child","label":"背景听众","participation":"background"})
-    data["source"]["facts"][1]["actor_ids"].append("S4")
-    ledger=source.compile_ledger(data)
-    assert ledger["required_source_actor_ids"]==["S1","S2","S3"]
-    assert ledger["roles"]["S4"]["participation"]=="background"

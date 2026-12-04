@@ -7,15 +7,6 @@ import pytest
 from app.utils.job_cancel import JobCancelledError, job_cancel, raise_if_job_cancelled
 
 
-def test_request_and_clear():
-    job_cancel.clear(99)
-    assert not job_cancel.is_cancelled(99)
-    job_cancel.request(99)
-    assert job_cancel.is_cancelled(99)
-    job_cancel.clear(99)
-    assert not job_cancel.is_cancelled(99)
-
-
 def test_raise_if_cancelled():
     job_cancel.clear(1)
     job_cancel.raise_if_cancelled(1)

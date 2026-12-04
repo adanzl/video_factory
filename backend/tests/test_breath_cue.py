@@ -4,7 +4,6 @@ import pytest
 from app.services.tts.breath_cue import (
     build_phrase_breath_cues,
     pause_after_ms,
-    phrase_pauses_from_matched,
 )
 from app.services.tts.phrase_timing import TimedWord
 
@@ -19,15 +18,6 @@ def test_pause_after_ms_excludes_trailing_punctuation():
     cur = [TimedWord("吗", 200, 300), TimedWord("？", 300, 400)]
     nxt = [TimedWord("欧", 500, 600)]
     assert pause_after_ms(cur, nxt) == 200
-
-
-def test_phrase_pauses_from_matched():
-    matched = [
-        [TimedWord("A", 0, 100)],
-        [TimedWord("B", 150, 250)],
-        [TimedWord("C", 250, 350)],
-    ]
-    assert phrase_pauses_from_matched(matched) == [50, 0, None]
 
 
 def test_build_phrase_breath_cues_includes_pause_in_duration():

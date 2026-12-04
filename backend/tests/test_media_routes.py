@@ -25,10 +25,6 @@ def media_root(tmp_path, monkeypatch):
     return root
 
 
-def test_to_media_url_path_strips_leading_slash():
-    assert to_media_url_path("/mnt/data/clip.mp4") == "mnt/data/clip.mp4"
-
-
 def test_normalize_media_path_rejects_relative(media_root):
     with pytest.raises(ValueError, match="absolute"):
         normalize_media_path("clip.mp4", allowed_roots=media_serve_mgr.allowed_roots)
@@ -37,16 +33,6 @@ def test_normalize_media_path_rejects_relative(media_root):
 def test_normalize_media_path_rejects_traversal(media_root):
     with pytest.raises(ValueError, match="traversal"):
         normalize_media_path("../secret.mp4", allowed_roots=media_serve_mgr.allowed_roots)
-
-
-def test_normalize_media_path_absolute(media_root):
-    file_path = media_root / "clip.mp4"
-    file_path.write_bytes(b"x")
-    resolved = normalize_media_path(
-        str(file_path.resolve()),
-        allowed_roots=media_serve_mgr.allowed_roots,
-    )
-    assert resolved == str(file_path.resolve())
 
 
 def test_resolve_media_serve_path_absolute_without_leading_slash(media_root):

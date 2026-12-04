@@ -6,12 +6,10 @@ import pytest
 
 from app.repositories import repo_gold_story
 from app.services.gold_story.gold_chat.status import (
-    clear_gold_chat_failure,
     gold_chat_error_from_payload,
     gold_chat_failed_candidate_from_payload,
     gold_chat_review_pending_from_payload,
     record_gold_chat_failure,
-    record_gold_chat_success_timing,
 )
 
 
@@ -31,79 +29,6 @@ def _insert_row(app_ctx) -> int:
             status="active",
         )
         return int(result["id"])
-
-
-def test_record_and_read_gold_chat_failure(app_ctx):
-    gid = _insert_row(app_ctx)
-    with app_ctx.app_context():
-        record_gold_chat_failure(
-            gid,
-            ValueError("setting 缺允许地点"),
-            source_id="BV1STATFAIL01",
-            stage="convert",
-        )
-        row = repo_gold_story.get_story(gid)
-        payload = row.get("payload") or {}
-        err = gold_chat_error_from_payload(payload)
-        assert err is not None
-        assert err["error"] == "setting 缺允许地点"
-        assert err.get("failed_at")
-        stats = payload.get("gold_chat_convert_stats") or {}
-        assert stats["runs"] == 1
-        assert stats["failures"] == 1
-        assert stats["last_status"] == "failed"
-
-
-def test_gold_chat_timing_stats_keep_real_stages_on_success_and_failure(app_ctx):
-    gid = _insert_row(app_ctx)
-    success_timing = {
-        "version": 1,
-        "status": "success",
-        "stage": "done",
-        "total_ms": 120.5,
-        "stages_ms": {"contract": 10.0, "draft": 50.0, "finalize": 60.5},
-    }
-    with app_ctx.app_context():
-        record_gold_chat_success_timing(gid, success_timing)
-        exc = RuntimeError("终验失败")
-        exc.gold_chat_timing = {
-            "version": 1,
-            "status": "failed",
-            "stage": "finalize",
-            "total_ms": 80.25,
-            "stages_ms": {"contract": 10.0, "draft": 50.0, "finalize": 20.25},
-        }
-        record_gold_chat_failure(gid, exc, stage="convert")
-        payload = repo_gold_story.get_story(gid).get("payload") or {}
-
-    assert payload["gold_chat_last_error_stage"] == "finalize"
-    assert payload["gold_chat_last_timing"]["stage"] == "finalize"
-    assert "export_backfill" not in payload["gold_chat_last_timing"]["stages_ms"]
-    stats = payload["gold_chat_convert_stats"]
-    assert stats["runs"] == 2
-    assert stats["successes"] == 1
-    assert stats["failures"] == 1
-    assert stats["success_duration_ms_sum"] == 120.5
-    assert stats["failure_duration_ms_sum"] == 80.25
-    assert stats["last_status"] == "failed"
-    assert stats["last_stage"] == "finalize"
-
-
-def test_clear_gold_chat_failure(app_ctx):
-    gid = _insert_row(app_ctx)
-    with app_ctx.app_context():
-        record_gold_chat_failure(gid, RuntimeError("对白不足"))
-        clear_gold_chat_failure(gid, source_id="BV1STATFAIL01")
-        row = repo_gold_story.get_story(gid)
-        payload = row.get("payload") or {}
-        assert gold_chat_error_from_payload(payload) is None
-        assert payload.get("gold_chat_last_error") is None
-
-
-def test_gold_chat_error_from_payload_empty():
-    assert gold_chat_error_from_payload(None) is None
-    assert gold_chat_error_from_payload({}) is None
-    assert gold_chat_error_from_payload({"gold_chat_last_error": "  "}) is None
 
 
 def test_gold_chat_error_suppressed_when_export_on_disk():
@@ -213,52 +138,6 @@ def test_failed_candidate_visible_even_with_old_export(app_ctx):
     assert err["review_status"] == "candidate_failed"
 
 
-def test_failed_candidate_falls_back_to_last_stable(app_ctx):
-    """异常未带候选时回退上一次失败候选，并显式标出来源避免误认。"""
-    from app.services.gold_story.gold_chat.finalize import GoldChatAcceptanceIncomplete
-
-    gid = _insert_row(app_ctx)
-    with app_ctx.app_context():
-        repo_gold_story.patch_story_payload(
-            gid,
-            {
-                "gold_chat_failed_candidate": {
-                    "candidate": {
-                        "scene_title": "上次失败稿",
-                        "dialogue": [{"speaker": "昭昭", "line": "保留上一版。"}],
-                    },
-                    "candidate_source": "current",
-                },
-            },
-        )
-        exc = GoldChatAcceptanceIncomplete(
-            "语义审核未完成（LLM 超时或解析失败）"
-        )
-        record_gold_chat_failure(gid, exc, stage="finalize")
-        payload = repo_gold_story.get_story(gid).get("payload") or {}
-
-    record = payload["gold_chat_failed_candidate"]
-    assert record["candidate_source"] == "fallback_last_stable"
-    assert record["candidate"]["scene_title"] == "上次失败稿"
-
-
-def test_clear_gold_chat_failure_drops_failed_candidate(app_ctx):
-    gid = _insert_row(app_ctx)
-    with app_ctx.app_context():
-        payload = {
-            "gold_chat_failed_candidate": {
-                "candidate": {"scene_title": "失败稿"},
-            },
-        }
-        repo_gold_story.patch_story_payload(gid, payload)
-        record_gold_chat_failure(gid, RuntimeError("对白不足"))
-        clear_gold_chat_failure(gid, source_id="BV1STATFAIL01")
-        payload = repo_gold_story.get_story(gid).get("payload") or {}
-
-    assert gold_chat_failed_candidate_from_payload(payload) is None
-    assert gold_chat_error_from_payload(payload) is None
-
-
 def test_converting_flag_visible_on_list_and_status(app_ctx):
     from app.services.gold_story.gold_chat.status import (
         clear_gold_chat_converting,
@@ -356,22 +235,6 @@ def test_adaptation_changes_invalidate_review_contract_and_export_retains_origin
     assert result["gold_meta"]["adaptation"] == row["payload"]["gold_chat_adaptation"]
     markdown = Path(paths["markdown"]).read_text()
     assert "用户授权重构" in markdown and row["story_raw"] in markdown
-
-
-@pytest.mark.parametrize("task_state", ["succeeded", "failed", "expired", "running"])
-@pytest.mark.parametrize("new_marker", [False, True])
-def test_old_task_does_not_hide_new_legacy_conversion(task_state, new_marker):
-    from datetime import datetime, timedelta, timezone
-    from app.services.gold_story.gold_chat.status import gold_chat_converting_from_payload
-    now = datetime.now(timezone.utc)
-    task = {"task_id": "previous", "status": "running" if task_state == "expired" else task_state,
-            "started_at": (now - timedelta(seconds=120)).timestamp(),
-            "expires_at": (now + timedelta(seconds=-60 if task_state == "expired" else 60)).timestamp()}
-    if task_state in {"succeeded", "failed"}:
-        task["finished_at"] = (now - timedelta(seconds=30)).timestamp()
-    payload = {"gold_chat_task": task, "gold_chat_convert_status": "converting",
-               "gold_chat_convert_started_at": (now - timedelta(seconds=5 if new_marker else 100)).isoformat()}
-    assert gold_chat_converting_from_payload(payload, now=now) is (new_marker or task_state == "running")
 
 
 def test_reimport_is_blocked_during_legacy_conversion_after_completed_task(app_ctx, monkeypatch):

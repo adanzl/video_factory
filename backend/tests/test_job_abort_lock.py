@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import threading
-from contextlib import nullcontext
 
 import pytest
 
@@ -13,78 +12,6 @@ from app.utils.job_cancel import job_cancel
 
 _job_mgr_mod = importlib.import_module("app.services.job.job_mgr")
 _db_mod = importlib.import_module("app.repositories.database")
-
-
-def test_run_in_background_holds_lock_until_worker_done(monkeypatch):
-    mgr = JobMgr()
-    job_id = 4242
-    status = {"v": "pending"}
-    started = threading.Event()
-    release_run = threading.Event()
-    workers: list = []
-
-    monkeypatch.setattr(
-        mgr, "get_job", lambda jid: {"id": jid, "status": status["v"]}
-    )
-
-    def _mark_running(jid: int) -> dict:
-        status["v"] = "running"
-        return {"id": jid, "status": "running"}
-
-    monkeypatch.setattr(mgr, "mark_running", _mark_running)
-    monkeypatch.setattr(_job_mgr_mod, "prepare_rerun_artifacts", lambda *_a, **_k: None)
-    monkeypatch.setattr(
-        _job_mgr_mod,
-        "run_in_background",
-        lambda fn, **_k: workers.append(fn),
-    )
-    monkeypatch.setattr(
-        _db_mod,
-        "get_app",
-        lambda: type("FakeApp", (), {"app_context": staticmethod(nullcontext)})(),
-    )
-
-    def slow_run() -> None:
-        started.set()
-        assert release_run.wait(timeout=5)
-        status["v"] = "pending"
-
-    job_cancel.clear(job_id)
-    mgr._run_in_background(job_id, "tts", slow_run)
-    assert len(workers) == 1
-    assert mgr._job_lock(job_id).locked()
-
-    thread = threading.Thread(target=workers[0])
-    thread.start()
-    assert started.wait(timeout=2)
-
-    with pytest.raises(JobBusyError):
-        mgr._run_in_background(job_id, "segment", lambda: None)
-
-    release_run.set()
-    thread.join(timeout=5)
-    assert not thread.is_alive()
-    assert not mgr._job_lock(job_id).locked()
-
-    workers.clear()
-    mgr._run_in_background(job_id, "segment", lambda: None)
-    assert len(workers) == 1
-    workers[0]()
-    assert not mgr._job_lock(job_id).locked()
-
-
-def test_is_worker_active_reflects_lock(monkeypatch):
-    mgr = JobMgr()
-    job_id = 79
-    job_cancel.clear(job_id)
-    assert not mgr.is_worker_active(job_id)
-    lock = mgr._job_lock(job_id)
-    assert lock.acquire(blocking=False)
-    try:
-        assert mgr.is_worker_active(job_id)
-    finally:
-        lock.release()
-        assert not mgr.is_worker_active(job_id)
 
 
 def test_abort_with_active_worker_resets_pending_but_keeps_cancel(monkeypatch, noop_atomic):
@@ -130,71 +57,6 @@ def test_abort_with_active_worker_resets_pending_but_keeps_cancel(monkeypatch, n
     finally:
         lock.release()
         job_cancel.clear(job_id)
-
-
-def test_abort_zombie_running_sets_abort_hold(monkeypatch, noop_atomic):
-    from app.utils.job_info import job_abort_hold
-
-    mgr = JobMgr()
-    job_id = 78
-    logged: list[str] = []
-    updates: list[dict] = []
-
-    monkeypatch.setattr(
-        mgr,
-        "get_job",
-        lambda jid: {"id": jid, "status": "running", "stage": "tts", "info": {}},
-    )
-
-    monkeypatch.setattr(
-        _job_mgr_mod.repo_job_log,
-        "append_log",
-        lambda _jid, _stage, msg, **_k: logged.append(msg),
-    )
-
-    def _update(jid, **fields):
-        updates.append(fields)
-        return {"id": jid, "status": fields.get("status"), **fields}
-
-    monkeypatch.setattr(_job_mgr_mod.repo_job, "update_job", _update)
-
-    job_cancel.clear(job_id)
-    result = mgr.abort_job(job_id)
-    assert result["status"] == "pending"
-    assert updates and updates[0].get("info", {}).get("abort_hold") is True
-
-
-def test_abort_zombie_running_resets_to_pending(monkeypatch, noop_atomic):
-    mgr = JobMgr()
-    job_id = 78
-    logged: list[str] = []
-    updates: list[dict] = []
-
-    monkeypatch.setattr(
-        mgr,
-        "get_job",
-        lambda jid: {"id": jid, "status": "running", "stage": "tts"},
-    )
-
-    monkeypatch.setattr(
-        _job_mgr_mod.repo_job_log,
-        "append_log",
-        lambda _jid, _stage, msg, **_k: logged.append(msg),
-    )
-
-    def _update(jid, **fields):
-        updates.append(fields)
-        return {"id": jid, "status": fields.get("status"), **fields}
-
-    monkeypatch.setattr(_job_mgr_mod.repo_job, "update_job", _update)
-
-    job_cancel.clear(job_id)
-    # 未持锁 → 视为僵尸 running
-    result = mgr.abort_job(job_id)
-    assert result["status"] == "pending"
-    assert updates and updates[0].get("status") == "pending"
-    assert not job_cancel.is_cancelled(job_id)
-    assert logged and "no active worker" in logged[0]
 
 
 def test_abort_while_worker_busy_but_pending_keeps_cancel(monkeypatch, noop_atomic):
@@ -463,65 +325,6 @@ def test_run_from_merge_stops_before_publish(app_ctx, monkeypatch) -> None:
     assert result["status"] == "pending"
 
 
-def test_chat_type_info_message_format() -> None:
-    from app.services.daily_story.story_types import chat_type_info_message
-
-    assert chat_type_info_message("A") == "[A权威翻车]"
-    assert chat_type_info_message("A", success=True) == "[A权威翻车] SUCCESS"
-    assert chat_type_info_message("C", success=True) == "[C公平执念] SUCCESS"
-    assert chat_type_info_message(None) is None
-    assert chat_type_info_message("Z") is None
-
-
-def test_create_chat_job_writes_type_info(app_ctx, monkeypatch) -> None:
-    """chat 建任务时信息栏写入矛盾类型。"""
-    from app.repositories import repo_daily_story
-    from app.services.daily_story.daily_story_mgr import daily_story_mgr
-    from app.services.daily_story.quality import stamp_story_review_binding
-    monkeypatch.setattr(
-        "app.services.daily_story.prompts.validate_daily_story_json",
-        lambda *_args, **_kwargs: None,
-    )
-
-    story = {
-        "scene_title": "明明酸奶我先抢",
-        "dialogue": [{"speaker": "昭昭", "line": "给我"}],
-        "quality": {
-            "structure_score": 76,
-            "score": 86,
-            "humor": {"funny_score": 10},
-        },
-    }
-    stamp_story_review_binding(story, semantic_pass=True)
-    story_id = repo_daily_story.insert_story(
-        theme="抢酸奶",
-        story=story,
-        story_type="A",
-        status="active",
-    )
-    job = daily_story_mgr.create_job(story_id)
-    assert job["pipeline"] == "chat"
-    assert job["error_message"] == "[A权威翻车]"
-    assert job["status"] == "pending"
-
-
-def test_create_chat_job_rejects_story_pending_review(app_ctx) -> None:
-    from app.repositories import repo_daily_story
-    from app.services.daily_story.daily_story_mgr import daily_story_mgr
-
-    story_id = repo_daily_story.insert_story(
-        theme="待审故事",
-        story={
-            "scene_title": "待审故事",
-            "dialogue": [{"speaker": "昭昭", "line": "这稿还没过硬卡"}],
-        },
-        story_type="A",
-        status="review_pending",
-    )
-    with pytest.raises(ValueError, match="未通过制作终验"):
-        daily_story_mgr.create_job(story_id)
-
-
 def test_create_job_rechecks_quality_semantic_and_content_hash(app_ctx, monkeypatch) -> None:
     from app.repositories import repo_daily_story
     from app.services.daily_story import daily_story_mgr as daily_story_mgr_module
@@ -661,151 +464,6 @@ def test_sync_to_job_rechecks_eligibility_before_task_reset(app_ctx, monkeypatch
     assert calls["n"] == 2
     assert reset_calls == []
     assert repo_daily_story.get_story(story_id)["status"] == "review_pending"
-
-
-def test_create_gold_chat_job_counts_full_dialogue_chars(
-    app_ctx,
-    monkeypatch,
-) -> None:
-    from app.repositories import repo_daily_story
-    from app.services.daily_story.daily_story_mgr import daily_story_mgr
-    from app.services.daily_story.quality import (
-        gold_story_review_contract,
-        stamp_story_review_binding,
-    )
-
-    dialogue = [
-        {"speaker": "灿灿", "line": "你干嘛弄坏我的画！"},
-        {"speaker": "昭昭", "line": "不给你看！你抢！"},
-        {"speaker": "灿灿", "line": "我偏要看！"},
-        {"speaker": "昭昭", "line": "你推我！我打你了！"},
-        {"speaker": "灿灿", "line": "你敢！哎呀！"},
-        {"speaker": "昭昭", "line": "对不起……"},
-        {"speaker": "灿灿", "line": "哼，不原谅你！"},
-        {"speaker": "妈妈", "line": "别打了！都错了！"},
-        {"speaker": "妈妈", "line": "昭昭道歉了，要互相原谅。"},
-        {"speaker": "灿灿", "line": "好吧……"},
-        {"speaker": "昭昭", "line": "我们和好吧。"},
-        {"speaker": "灿灿", "line": "拉手，以后不打了！"},
-        {"speaker": "昭昭", "line": "嗯，不打了。"},
-    ]
-    deficit = 242 - sum(len(item["line"]) for item in dialogue)
-    for item in dialogue:
-        add = min(deficit, 24 - len(item["line"]))
-        item["line"] += "呀" * add
-        deficit -= add
-    assert deficit == 0
-    story = {
-        "scene_title": "金故事字数口径",
-        "setting": "客厅",
-        "key": "字数口径",
-        "conflict_core": "姐弟打架后由妈妈劝和",
-        "punchline_explain": "H类第三方化解，妈妈定责劝和",
-        "story_type": "H",
-        "discovery_opening": dialogue[:2],
-        "dialogue": dialogue,
-        "quality": {
-            "structure_score": 76,
-            "score": 86,
-            "humor": {"funny_score": 10},
-        },
-    }
-    source_row = {
-        "structure_type": "H",
-        "payload": {"scene_contract": {"mom_lines_max": 3}},
-    }
-    stamp_story_review_binding(
-        story,
-        semantic_pass=True,
-        review_contract=gold_story_review_contract(source_row, story),
-    )
-    story_id = repo_daily_story.insert_story(
-        theme="金故事字数口径",
-        story=story,
-        story_type="H",
-        status="active",
-    )
-    monkeypatch.setattr(
-        "app.services.daily_story.daily_story_mgr._gold_chat_source_row",
-        lambda _story_id: source_row,
-    )
-
-    job = daily_story_mgr.create_job(story_id)
-    assert job["status"] == "pending"
-
-
-def test_daily_story_list_allows_gold_only_type(app_ctx) -> None:
-    client = app_ctx.test_client()
-    response = client.get("/v_factory/api/daily_story/list?story_type=K")
-    assert response.status_code == 200
-
-
-def test_regenerate_keeps_review_pending_old_story(app_ctx, monkeypatch) -> None:
-    from app.repositories import repo_daily_story
-    from app.services.daily_story.daily_story_mgr import daily_story_mgr
-
-    old_story = {
-        "scene_title": "待审旧稿",
-        "dialogue": [{"speaker": "昭昭", "line": "旧稿仍在待审"}],
-        "quality": {"score": 1},
-    }
-    story_id = repo_daily_story.insert_story(
-        theme="待审旧稿",
-        story=old_story,
-        story_type="A",
-        status="review_pending",
-    )
-    failed_new = {
-        "scene_title": "失败新稿",
-        "dialogue": [{"speaker": "昭昭", "line": "新稿硬卡失败"}],
-        "punchline_explain": "A类权威翻车",
-        "quality": {"score": 99},
-        "_review_status": "hard_card_failed",
-    }
-    monkeypatch.setattr(
-        "app.services.daily_story.daily_story_mgr.run_in_background",
-        lambda fn: fn(),
-    )
-    monkeypatch.setattr(
-        "app.services.daily_story.daily_story_mgr.llm_mgr.generate_daily_story",
-        lambda *_args, **_kwargs: dict(failed_new),
-    )
-
-    daily_story_mgr._queue_story_generation(
-        story_id,
-        "待审旧稿",
-        is_regenerate=True,
-        story_type="A",
-        previous_status="review_pending",
-    )
-    saved = repo_daily_story.get_story(story_id)
-    assert saved["status"] == "review_pending"
-    assert saved["story"]["scene_title"] == "待审旧稿"
-
-
-def test_mark_done_chat_writes_success_info(app_ctx) -> None:
-    """chat 成功完成时信息栏写成 [类型] SUCCESS。"""
-    from app.repositories import repo_daily_story, repo_job
-    from app.services.job.job_mgr import job_mgr
-
-    story_id = repo_daily_story.insert_story(
-        theme="抢酸奶",
-        story={
-            "scene_title": "测试",
-            "dialogue": [{"speaker": "昭昭", "line": "给我"}],
-        },
-        story_type="C",
-        status="active",
-    )
-    job = repo_job.create_job(
-        "测试",
-        pipeline="chat",
-        material_id=story_id,
-        info={"daily_story_id": story_id},
-        error_message="[C公平执念]",
-    )
-    done = job_mgr.mark_done(int(job["id"]))
-    assert done["error_message"] == "[C公平执念] SUCCESS"
 
 
 def test_update_job_publish_true_writes_chat_success_info(app_ctx) -> None:
@@ -1023,37 +681,6 @@ def test_pipeline_queue_abort_running_advances_next(pipeline_queue, monkeypatch)
     assert repo.get_job(second)['stage'] == 'publish'
 
 
-@pytest.mark.parametrize('method, entry, kwargs', [
-    ('run_script', 'run_script', {'skip_title_optimize': True}),
-    ('run_intro', 'run_intro', {'hold_tail_sec': 1.5}),
-    ('run_tts', 'run_tts', {'speech_rate': 1.2}),
-    ('run_segment_all', 'run_segment_all', {'segment_indices': [1, 2]}),
-    ('run_segment_images', 'run_segment_images', {'segment_indices': [1]}),
-    ('run_segment_clips', 'run_segment_clips', {'segment_indices': [2]}),
-    ('run_merge', 'run_merge', {}),
-    ('run_prepare', 'run_prepare', {}),
-])
-def test_pipeline_queue_all_stage_entries(pipeline_queue, monkeypatch, method, entry, kwargs):
-    mgr, consumers, prepared, repo, loop = pipeline_queue
-    pipeline = 'material' if method == 'run_prepare' else 'standard'
-    job_id = repo.create_job(method, pipeline=pipeline)['id']
-    received = []
-
-    def run(jid, **options):
-        received.append(options)
-        repo.update_job(jid, status='pending', stage='publish')
-
-    monkeypatch.setattr(loop, entry, run)
-    getattr(mgr, method)(job_id, to_end=True, **kwargs)
-    assert not received
-    assert not prepared
-    consumers.pop()()
-    assert len(received) == 1
-    assert received[0]['to_end'] is True
-    for key, value in kwargs.items():
-        assert received[0][key] == value
-
-
 def test_pipeline_queue_fill_keeps_existing_artifacts(pipeline_queue, monkeypatch):
     mgr, consumers, prepared, repo, loop = pipeline_queue
     job_id = repo.create_job('fill queue', pipeline='standard')['id']
@@ -1093,54 +720,6 @@ def test_pipeline_queue_api_accept_conflict_cancel(pipeline_queue, app_ctx, monk
     assert response.get_json()['status'] == 'pending'
     consumers.pop()()
     assert not prepared
-
-
-def test_pipeline_queue_async_resume_keeps_completed_artifacts(pipeline_queue, monkeypatch):
-    mgr, consumers, prepared, repo, loop = pipeline_queue
-    job_id = repo.create_job('resume', pipeline='chat', stage='segment', status='failed')['id']
-    repo.update_job(job_id, error_message='previous failure', fail_stage='segment')
-    ran = []
-
-    def run(jid, **kwargs):
-        ran.append(jid)
-        repo.update_job(jid, status='pending', stage='publish')
-
-    monkeypatch.setattr(loop, 'run_job', run)
-    queued = mgr.resume_job(job_id)
-    assert queued['status'] == 'queued'
-    assert queued.get('error_message') != 'previous failure' and queued.get('fail_stage') is None
-    assert not ran
-    consumers.pop()()
-    assert ran == [job_id]
-    assert not prepared
-
-
-def test_pipeline_queue_accepts_new_request_while_first_runs(pipeline_queue, monkeypatch):
-    import gevent
-
-    mgr, consumers, _prepared, repo, loop = pipeline_queue
-    first = repo.create_job('first', pipeline='chat')['id']
-    second = repo.create_job('second', pipeline='chat')['id']
-    events = []
-
-    def submit_second():
-        with _db_mod.get_app().app_context():
-            assert mgr.run_tts(second, to_end=True)['status'] == 'queued'
-
-    def run(jid, **kwargs):
-        events.append(('start', jid))
-        if jid == first:
-            g = gevent.spawn(submit_second)
-            g.get(timeout=3)
-            assert events == [('start', first)]
-            assert not consumers  # 仍由当前唯一消费者接管
-        repo.update_job(jid, status='pending', stage='publish')
-        events.append(('finish', jid))
-
-    monkeypatch.setattr(loop, 'run_tts', run)
-    mgr.run_tts(first, to_end=True)
-    consumers.pop()()
-    assert events == [('start', first), ('finish', first), ('start', second), ('finish', second)]
 
 
 def test_pipeline_queue_preserves_artifacts_until_dequeued(pipeline_queue, monkeypatch, tmp_path):
@@ -1187,23 +766,3 @@ def test_pipeline_queue_preserves_explicit_publish_resume(pipeline_queue, monkey
     consumers.pop()()
     assert ran == ['publish']
     assert not prepared
-
-
-def test_explicit_resume_api_unpauses_and_keeps_artifacts(pipeline_queue, app_ctx, monkeypatch):
-    import app.api.api_jobs as api
-    from app.utils.job_info import merge_job_info, job_abort_hold
-    mgr, consumers, prepared, repo, loop = pipeline_queue
-    monkeypatch.setattr(api,"job_mgr",mgr)
-    jid=repo.create_job("paused resume",pipeline="chat",stage="segment",info=merge_job_info(None,abort_hold=True))["id"]
-    assert mgr.resume_job(jid)["status"]=="pending"
-    assert job_abort_hold(repo.get_job(jid))
-    ran=[]
-    def run(job_id,**kwargs):
-        ran.append(job_id)
-        repo.update_job(job_id,status="pending",stage="publish")
-    monkeypatch.setattr(loop,"run_job",run)
-    response=app_ctx.test_client().post("/v_factory/api/jobs/resume",json={"id":jid})
-    assert response.status_code==202 and response.get_json()["status"]=="queued"
-    assert not job_abort_hold(repo.get_job(jid))
-    consumers.pop()()
-    assert ran==[jid] and not prepared

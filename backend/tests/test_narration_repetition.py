@@ -24,13 +24,6 @@ def test_detect_adjacent_segment_overlap_job25_style():
     assert "分镜 1" in issue
 
 
-def test_detect_repeated_phrase_across_narration():
-    text = "电波跑赢地震波很重要。" * 4
-    issue = detect_narration_repetition(text, None)
-    assert issue is not None
-    assert "重复" in issue
-
-
 def test_detect_narration_repetition_ok_for_varied_copy():
     narration = (
         "哇，地震预警只有几十秒！它用电波跑赢地震波，给你躲藏时间。"

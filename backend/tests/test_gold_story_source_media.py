@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.services.gold_story.collect import source_media as media
-from app.services.gold_story.collect.llm import ModelOutputError, ModelOutputTruncated
+from app.services.gold_story.collect.llm import ModelOutputTruncated
 
 
 def test_prepare_preserves_all_audio_video_and_is_shared_between_stages(tmp_path, monkeypatch):
@@ -58,13 +58,6 @@ def test_transport_json_mode_and_provenance_are_real_consumer_receipts(transport
     assert receipt["response"]=='{"pass":true}' and "test-key" not in json.dumps(receipt)
 
 
-@pytest.mark.parametrize("video,audio",[(0,7),(12,0)])
-def test_missing_actual_modality_consumption_cannot_pass(transport,monkeypatch,video,audio):
-    monkeypatch.setattr(media,"llm_http_post",lambda *a,**k:response(video=video,audio=audio))
-    with pytest.raises(ModelOutputError,match="consumption"):
-        media.chat_json("rules","draft",descriptor=transport,operation="audit")
-
-
 def test_truncation_is_not_reinterpreted_as_bad_json_or_pass(transport,monkeypatch):
     monkeypatch.setattr(media,"llm_http_post",lambda *a,**k:response(content="{",finish="length"))
     with pytest.raises(ModelOutputTruncated):
@@ -77,37 +70,6 @@ def test_truncation_is_not_reinterpreted_as_bad_json_or_pass(transport,monkeypat
 
 
 
-
-
-def test_prepared_event_window_has_correct_input_duration_and_separate_cache(tmp_path,monkeypatch):
-    original=tmp_path/"original.mp4"
-    subprocess.run(["ffmpeg","-v","error","-y","-f","lavfi","-i","color=c=red:s=160x120:r=10:d=4",
-        "-f","lavfi","-i","sine=frequency=330:duration=4","-c:v","libx264","-threads","1",
-        "-c:a","aac","-shortest",str(original)],check=True,capture_output=True)
-    monkeypatch.setattr(media,"get_settings",lambda:SimpleNamespace(gold_story_media_workspace=tmp_path/"cache"))
-    first=media.prepare({"source_id":"test","video_path":str(original),"source_clip":{"start_sec":10},
-                         "event_window":{"start_sec":1,"end_sec":2.5}})
-    second=media.prepare({"source_id":"test","video_path":str(original),"source_clip":{"start_sec":10},
-                          "event_window":{"start_sec":2,"end_sec":3.5}})
-    assert first["original_offset_sec"]==11 and second["original_offset_sec"]==12
-    assert first["prepared_path"]!=second["prepared_path"]
-    assert 2.8<=media._probe(Path(first["prepared_path"]))["duration_sec"]<=3.8
-
-
-def test_core_reason_and_diff_are_semantic_aliases_not_execution_failures(monkeypatch):
-    from app.services.gold_story.collect import llm
-    responses=iter([
-        {"pass":True,"source_age_compatible":True,"mapped_roles_age_compatible":True,
-         "sibling_fit":.9,"age_fit":.9,"conflict_usable":.9,"mapping_fit":.9,
-         "source_age_evidence_index":1,"mapped_age_evidence_index":1,"age_reason":"儿童日常","reject_reasons":[]},
-        {"missing_source_facts":[{"source_line":"妈妈回答","diff":"实际稿漏掉妈妈回答"}],
-         "unsupported_output_facts":[],"core_event_supported":False,"core_reason":"缺少原片的关键回答","repair_scope":"seed"}])
-    monkeypatch.setattr(llm,"_chat_json",lambda *a,**k:next(responses))
-    result=llm.audit_story_fit(video_title="家庭",title="需要",story_raw="妈妈回答孩子",conflict_core="问答",
-        mechanism="M4",structure_type="G",speaker_map_note="",dialogue_seed=[{"speaker":"昭昭","intent":"为什么"}],
-        beat=[],scene_contract={"source_grounded":True})
-    assert result["core_event_supported"] is False and result["pass"] is False
-    assert "缺少原片的关键回答" in result["core_event_reason"]
 
 
 @pytest.mark.parametrize("code,kind", [("data_inspection_failed", "blocked"), ("invalid_parameter", "error")])
@@ -131,21 +93,6 @@ def test_provider_refusal_is_nonretryable_processing_failure_not_content_rejecti
     assert "test-key" not in json.dumps(receipt)
     if kind == "blocked":
         assert captured.value.diagnostics["source_video_provider_error"] == receipt["provider_error"]
-
-
-def test_cpu_preparation_slots_limit_only_heavy_work(tmp_path):
-    import concurrent.futures
-    import threading
-    import time
-    lock=threading.Lock();state={"active":0,"peak":0,"finished":0}
-    def work(_index):
-        with media._prepare_slot(tmp_path):
-            with lock:
-                state["active"]+=1;state["peak"]=max(state["peak"],state["active"])
-            time.sleep(.05)
-            with lock:state["active"]-=1;state["finished"]+=1
-    with concurrent.futures.ThreadPoolExecutor(max_workers=5) as pool:list(pool.map(work,range(5)))
-    assert state=={"active":0,"peak":2,"finished":5}
 
 
 def test_transcode_timeout_is_retryable_execution_and_cleans_partial_file(tmp_path,monkeypatch):

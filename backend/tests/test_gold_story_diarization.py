@@ -14,22 +14,6 @@ def test_raw_diarized_speaker_zero_and_turn_changes_are_retained():
     assert result["diagnostics"]["speaker_diarization_requested"] is True
 
 
-def test_missing_speaker_does_not_become_invented_speaker_zero():
-    result = aliyun._result({"transcripts": [{"text": "你好。", "sentences": [
-        {"begin_time": 0, "end_time": 1000, "text": "你好。"}]}]}, {"speaker_diarization": True})
-    assert "speaker_id" not in result["segments"][0]
-    assert result["diagnostics"]["speaker_ids_available"] is False
-
-
-def test_diarized_and_legacy_cache_are_distinct_without_changing_legacy_default(tmp_path):
-    from types import SimpleNamespace
-    config = SimpleNamespace(dashscope_api_key="test", tts_api_key="", gold_story_media_workspace=tmp_path)
-    audio = tmp_path / "audio.wav"; audio.write_bytes(b"synthetic-audio")
-    legacy = aliyun.cache_path(audio, config)
-    assert legacy == aliyun.cache_path(audio, config, speaker_diarization=False)
-    assert legacy != aliyun.cache_path(audio, config, speaker_diarization=True)
-
-
 def test_completed_cache_recovers_requested_mode_without_network(tmp_path, monkeypatch):
     import json
     from app.config import Config

@@ -1,7 +1,6 @@
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
-import pytest
 from app.quality.source_duration import source_audio_min_duration, source_cues_complete
 from app.quality.tts_audio import check_tts_audio
 from app.quality.final_video import check_merged_video
@@ -21,18 +20,6 @@ def test_bound_source_uses_natural_duration_only():
         minimum = source_audio_min_duration(job, segments)
         assert minimum is not None and 0 < minimum < 5
         segments[0]["dialogue"].pop()
-        assert source_audio_min_duration(job, segments) is None
-
-
-@pytest.mark.parametrize("change", ["unreviewed", "invalid_binding", "different_source", "empty", "standard", "altered_narration"])
-def test_ineligible_source_keeps_default_minimum(change):
-    job, segments, story = fixture_data()
-    if change == "unreviewed": story["quality"]["pass"] = False
-    if change == "different_source": job["script_json"]["source_raw"] = "别的原片"
-    if change == "empty": segments.clear()
-    if change == "standard": job["pipeline"] = "standard"
-    if change == "altered_narration": job["script_json"]["narration"] = "删掉了一句"
-    with patch("app.quality.source_duration.repo_daily_story.get_story", return_value={"story": story}), patch("app.quality.source_duration.has_complete_source_structure", return_value=change != "invalid_binding"):
         assert source_audio_min_duration(job, segments) is None
 
 

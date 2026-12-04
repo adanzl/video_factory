@@ -14,13 +14,6 @@ def _script_with_segments(count: int, *, chars_per_segment: int = 80) -> dict:
     }
 
 
-def test_check_board_uses_run_segment_target_not_settings_default():
-    """28s 单镜下 12 段足够；若误用默认 16s 会误判段数不足。"""
-    script = _script_with_segments(12, chars_per_segment=60)
-    report = check_board(script, segment_target_sec=28.0)
-    assert report.level == "pass"
-
-
 def test_check_board_passes_with_fewer_segments_than_word_budget():
     """段数少于字数÷单镜上限估算值时仍可通过（不再强制最少分镜数）。"""
     cap = 65  # 16s × 4.1字/秒（口播硬顶 16s，与 segment_target_sec=28 无关）

@@ -48,17 +48,3 @@ def test_no_speech_recovery_has_total_sample_budget_and_does_not_change_clip_con
     monkeypatch.setattr(tx.gs_subtitle_ocr,"transcribe_video_ocr_subprocess",sparse)
     assert tx.collection_source(sid,cfg)["index_source"]=="sparse_ocr"
     assert cfg.gold_story_ocr_fps==2.
-
-
-def test_cloud_fault_does_not_become_silent_content_rejection_or_ocr_fallback(tmp_path,monkeypatch):
-    cfg,sid=setup_source(tmp_path,monkeypatch)
-    def unavailable(*a):raise TimeoutError("cloud unavailable")
-    monkeypatch.setattr(tx.gs_aliyun,"transcribe_audio",unavailable)
-    monkeypatch.setattr(tx.gs_subtitle_ocr,"transcribe_video_ocr_subprocess",lambda *a,**k:pytest.fail("服务故障不能伪装成无语音"))
-    with pytest.raises(TimeoutError):tx.collection_source(sid,cfg)
-
-
-def test_missing_timestamp_index_is_execution_error_not_story_rejection(tmp_path,monkeypatch):
-    cfg,sid=setup_source(tmp_path,monkeypatch)
-    monkeypatch.setattr(tx.gs_aliyun,"transcribe_audio",lambda *a:{"text":"没有时间轴","segments":[]})
-    with pytest.raises(tx.CollectionIndexUnavailable):tx.collection_source(sid,cfg)

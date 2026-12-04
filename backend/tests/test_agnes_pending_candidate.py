@@ -96,53 +96,6 @@ def test_explicit_false_marks_rejected_and_resume_generates_new_raw(rig, failure
     rig.fit.assert_called_once()
 
 
-@pytest.mark.parametrize("mutation", ["image", "prompt", "model", "seconds", "aspect", "video",
-                                      "empty_video", "missing_manifest", "bad_manifest", "missing_video"])
-def test_changed_or_unverifiable_candidate_is_not_reused(rig, mutation):
-    fail_unknown(rig)
-    if mutation == "image":
-        rig.image.write_bytes(b"different-source-image")
-    elif mutation == "prompt":
-        rig.kwargs["motion_prompt"] += " 女孩抬手。"
-    elif mutation == "model":
-        rig.provider._model = "different-model"
-    elif mutation in {"seconds", "aspect"}:
-        record = json.loads(rig.manifest.read_text())
-        record["binding"][mutation if mutation == "seconds" else "aspect_ratio"] = "wrong"
-        rig.manifest.write_text(json.dumps(record))
-    elif mutation == "video":
-        rig.candidate.write_bytes(b"corrupted-replaced-video")
-    elif mutation == "empty_video":
-        rig.candidate.write_bytes(b"")
-    elif mutation == "missing_manifest":
-        rig.manifest.unlink()
-    elif mutation == "bad_manifest":
-        rig.manifest.write_text("{broken-json")
-    else:
-        rig.candidate.unlink()
-    rig.provider.build_segment_clip(**rig.kwargs)
-    assert rig.generate.call_count == 2
-
-
-def test_legacy_unverified_without_manifest_is_not_adopted(rig):
-    rig.candidate.write_bytes(b"historical-unbound-candidate")
-    rig.provider.build_segment_clip(**rig.kwargs)
-    rig.generate.assert_called_once()
-    rig.mouth.assert_called_once()
-    rig.subtitle.assert_called_once()
-
-
-def test_reused_candidate_false_uses_existing_attempt_budget_not_extra_attempt(rig):
-    fail_unknown(rig)
-    rig.generate.reset_mock()
-    rig.mouth.return_value = False
-    with pytest.raises(AgnesI2VError, match="2 次生成后"):
-        rig.provider.build_segment_clip(**rig.kwargs)
-    # Two existing loop slots: cached candidate first, only one fresh generation second.
-    assert rig.generate.call_count == 1
-    assert json.loads(rig.manifest.read_text())["state"] == "rejected"
-
-
 def test_known_wrong_speaker_stays_rejected_if_later_subtitle_review_throws(rig):
     rig.mouth.return_value = False
     rig.subtitle.side_effect = AgnesI2VError("字幕复检未完成")

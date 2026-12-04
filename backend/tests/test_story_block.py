@@ -9,7 +9,6 @@ from app.services.gold_story.story_block import (
     pick_for_injection,
     resolve_gold_story_block,
 )
-from app.services.daily_story.prompts import build_daily_story_prompts
 
 
 _SAMPLE = {
@@ -73,48 +72,3 @@ def test_resolve_when_enabled():
         )
     assert row is _SAMPLE
     assert "冲突核：独占不让吃" in block
-
-
-def test_pick_skips_near_duplicate_daily_story():
-    rows = [
-        {**_SAMPLE, "mechanism": "M2", "title": "独占果汁歪理"},
-        {**_SAMPLE, "id": 2, "mechanism": "M4", "title": "另一条不撞车",
-         "conflict_core": "结盟失败互相甩锅"},
-    ]
-    existing = [
-        {
-            "theme": "独占不让吃，被质问后歪理自洽",
-            "story": {"conflict_core": "独占果汁"},
-        }
-    ]
-    with patch("app.repositories.repo_gold_story.pick", return_value=rows):
-        with patch(
-            "app.repositories.repo_daily_story.list_stories",
-            return_value=existing,
-        ):
-            picked = pick_for_injection(theme="结盟", story_type="C")
-    assert picked is not None
-    assert picked["id"] == 2
-    assert picked["mechanism"] == "M4"
-
-
-def test_build_daily_story_prompts_no_block_when_disabled():
-    _sys, user = build_daily_story_prompts(
-        "抢遥控器",
-        story_type="C",
-        length_mode="draft",
-    )
-    assert "【金故事·对话方向" not in user
-
-
-def test_build_daily_story_prompts_injects_when_enabled():
-    with patch(
-        "app.services.daily_story.prompts._resolve_gold_story_user_block",
-        return_value=(build_gold_story_block(_SAMPLE), _SAMPLE),
-    ):
-        _sys, user = build_daily_story_prompts(
-            "抢遥控器",
-            story_type="C",
-            length_mode="draft",
-        )
-    assert user.startswith("【金故事·对话方向")

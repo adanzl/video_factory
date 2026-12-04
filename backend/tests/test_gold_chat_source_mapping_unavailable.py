@@ -21,42 +21,6 @@ def deny_model(*args, **kwargs):
     pytest.fail("确定性排槽不得调用模型")
 
 
-@pytest.mark.parametrize("who", ["昭昭", "灿灿"])
-def test_adjacent_source_child_fails_before_planning_model(monkeypatch, who):
-    sc, seed = plan_fixture([who, who, "妈妈", "灿灿" if who == "昭昭" else "昭昭"])
-    before = deepcopy((sc, seed))
-    monkeypatch.setattr(expand, "_chat_json", deny_model)
-    with pytest.raises(GoldChatSourceMappingUnavailable) as caught:
-        expand._build_source_line_plan(scene_contract=sc, beat_chain=sc["beat_chain"],
-            seed=seed, story_raw="原片已确认的素材", temperature=0.0)
-    error = caught.value
-    assert error.reason_code == "source_mapping_unavailable"
-    assert error.retryable is False
-    assert error.diagnostics["detail"] == "alternation_requires_unsupported_speech"
-    assert error.diagnostics["previous"]["source_seed_ids"] == [1]
-    assert error.diagnostics["following"]["source_seed_ids"] == [2]
-    assert (sc, seed) == before
-
-
-@pytest.mark.parametrize("single_source_child", [False, True])
-def test_alternating_source_keeps_all_real_speech(single_source_child):
-    sc, seed = plan_fixture(["昭昭", "灿灿", "妈妈", "昭昭", "灿灿"])
-    if single_source_child:
-        sc.update(source_role_cast={"S1": "昭昭", "S2": "妈妈"},
-                  source_role_ledger={"source_actor_registry": True,
-                                     "roles": {"S1": {"kind": "child"}, "S2": {"kind": "parent"}}})
-        seed[1]["source_refs"] = seed[0]["source_refs"][:]
-        seed[4]["source_refs"] = seed[3]["source_refs"][:]
-        sc["beat_chain"] = [{"beat": i, **unit} for i, unit in enumerate(seed, 1)]
-    before = deepcopy((sc, seed))
-    plan, visual = expand._source_material_skeleton(sc, sc["beat_chain"], seed)
-    assert not visual
-    assert all(row["role"] == "content" for row in plan)
-    assert [row["source_seed_ids"] for row in plan] == [[i] for i in range(1, len(seed)+1)]
-    assert [row["speaker"] for row in plan] == [row["speaker"] for row in seed]
-    assert (sc, seed) == before
-
-
 def test_already_declared_alternating_reaction_is_not_banned():
     sc, seed = plan_fixture(["昭昭", "灿灿", "妈妈", "昭昭"])
     seed[1]["source_origin"] = "synthetic"

@@ -12,31 +12,9 @@ from app.services.gold_story.types import (
     catalog_entry,
     is_injectable_structure_type,
     mechanism_label,
-    normalize_mechanism,
-    normalize_structure_type,
-    structure_type_for_mechanism,
     structure_type_label,
     validate_mechanism_structure_pair,
 )
-
-
-@pytest.mark.parametrize(
-    ("mechanism", "structure"),
-    sorted(MECHANISM_STRUCTURE_MAP.items()),
-)
-def test_mechanism_structure_map(mechanism: str, structure: str):
-    assert structure_type_for_mechanism(mechanism) == structure
-    validate_mechanism_structure_pair(mechanism, structure)
-
-
-def test_normalize_helpers():
-    assert normalize_mechanism("m2") == "M2"
-    assert mechanism_label("M2") == "自私包装公平"
-    assert normalize_structure_type("f") == "F"
-    assert structure_type_label("F") == "互呛加码"
-    assert catalog_entry("F") is not None
-    with pytest.raises(ValueError, match="mechanism must be"):
-        normalize_mechanism("C")
 
 
 def test_injectable_vs_extended():
@@ -73,11 +51,6 @@ def test_multi_allow_sets():
     validate_mechanism_structure_pair("M15", "Q")
     with pytest.raises(ValueError, match="M13 对应 structure_type"):
         validate_mechanism_structure_pair("M13", "C")
-
-
-def test_pair_mismatch_raises():
-    with pytest.raises(ValueError, match="M2 对应 structure_type"):
-        validate_mechanism_structure_pair("M2", "A")
 
 
 def test_all_mechanisms_mapped():

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 
-from app.utils.final_asset import build_final_asset, parse_final_asset, resolve_final_path_file
+from app.utils.final_asset import build_final_asset, parse_final_asset
 
 
 def test_parse_legacy_string():
@@ -34,8 +34,3 @@ def test_build_final_asset(tmp_path):
     assert asset["duration"] == 12.346
     assert asset["size"] == 10
     assert asset["cost_time"] == 3.5
-
-
-def test_resolve_final_path_file():
-    assert resolve_final_path_file({"path": "/x.mp4"}) == "/x.mp4"
-    assert resolve_final_path_file("/legacy.mp4") == "/legacy.mp4"

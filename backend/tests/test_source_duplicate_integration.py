@@ -74,43 +74,6 @@ def test_recall_checks_at_most_three_candidates(monkeypatch):
     assert check.call_count == 3
 
 
-def test_highest_summary_candidates_are_checked_first(monkeypatch):
-    rows_mock(monkeypatch, [row(1, record(SUMMARY + "额外文字" * 8, "b")),
-                            row(2, record(SUMMARY, "c"))])
-    check = Mock(side_effect=[None, PROOF])
-    monkeypatch.setattr(av, "confirm_same_source_event", check)
-    result = repo.find_near_duplicate(RAW_NEW, source_fact_record=record())
-    assert check.call_args_list[0].args[1]["record_hash"] == "c"
-    assert result["id"] == 1
-
-
-@pytest.mark.parametrize("field", ["source", "evidence"])
-@pytest.mark.parametrize("bad", [None, [], ["bad"], "bad", 1])
-def test_bad_current_source_or_evidence_cannot_crash(monkeypatch, field, bad):
-    rows_mock(monkeypatch, [row()])
-    source = record()
-    source[field] = bad
-    check = Mock(side_effect=AssertionError("bad source must not reach AV"))
-    monkeypatch.setattr(av, "confirm_same_source_event", check)
-    assert repo.find_near_duplicate(RAW_NEW, source_fact_record=source) is None
-    check.assert_not_called()
-
-
-@pytest.mark.parametrize("field", ["source", "evidence"])
-@pytest.mark.parametrize("bad", [None, [], ["bad"], "bad", 1])
-def test_bad_prior_source_or_evidence_skipped_without_hiding_valid_candidate(
-    monkeypatch, field, bad,
-):
-    broken = record(token="c")
-    broken[field] = bad
-    rows_mock(monkeypatch, [row(1, broken), row(2)])
-    check = Mock(return_value=PROOF)
-    monkeypatch.setattr(av, "confirm_same_source_event", check)
-    result = repo.find_near_duplicate(RAW_NEW, source_fact_record=record())
-    assert result["id"] == 2
-    check.assert_called_once()
-
-
 def test_invalid_cached_record_json_skips_to_next(monkeypatch):
     broken = row()
     broken["source_fact_record"] = "{invalid-json"

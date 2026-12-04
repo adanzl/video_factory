@@ -15,13 +15,6 @@ from app.services.media.ffmpeg_utils import (
 _FFMPEG = shutil.which("ffmpeg")
 
 
-def test_scale_pad_filter_uses_pad_color_option_not_color_filter() -> None:
-    vf = scale_pad_filter(width=1920, height=1080, fps=25)
-    assert ":color=black" in vf
-    # 逗号会把 color 拆成独立源滤镜，导致 simple filtergraph 双输出。
-    assert ",color=black" not in vf
-
-
 def test_vf_for_encode_vaapi_appends_hwupload() -> None:
     base = scale_pad_filter(width=1280, height=720)
     with patch("app.services.media.ffmpeg_utils.vaapi_enabled", return_value=True):

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
@@ -56,6 +57,14 @@ def app_ctx(tmp_path: Path, empty_database: Path, monkeypatch: pytest.MonkeyPatc
         finally:
             db.session.remove()
             engine.dispose()
+
+
+@pytest.fixture
+def caplog(caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch) -> pytest.LogCaptureFixture:
+    # Production loggers use dedicated handlers, while pytest captures the root logger.
+    for namespace in ("app", "worker"):
+        monkeypatch.setattr(logging.getLogger(namespace), "propagate", True)
+    return caplog
 
 
 @pytest.fixture

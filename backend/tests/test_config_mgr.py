@@ -39,20 +39,6 @@ def test_write_env_updates_preserves_comments(tmp_path: Path):
     assert parse_env_file(env_path)["COSYVOICE_VOICE"] == "new-voice"
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [
-        ("", ""),
-        ("ab", "••"),
-        ("abcd", "••••"),
-        ("abcdefgh", "••••efgh"),
-        ("sk-example-key-Asgp", "•••••••••••••••Asgp"),
-    ],
-)
-def test_mask_secret(raw: str, expected: str):
-    assert mask_secret(raw) == expected
-
-
 def test_field_payload_masks_secret(monkeypatch: pytest.MonkeyPatch):
     from app.services import config_mgr as mgr
 

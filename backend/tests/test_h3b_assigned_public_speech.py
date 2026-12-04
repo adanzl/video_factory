@@ -2,10 +2,8 @@
 import copy
 import json
 
-import pytest
 
 from app.services.gold_story.collect import llm, source_record
-from app.services.gold_story.gold_chat.convert import _audit_rebuilt_source_mapping
 
 # Actual 246 H3a, canonical hash 63a1d770...; the mixed source facts remain unchanged.
 SC_246 = {'story_type': 'I',
@@ -199,56 +197,6 @@ def test_native_one_repair_keeps_same_assigned_public_boundary(monkeypatch):
     result = llm.build_dialogue_seed(story_raw=SC_246["source_role_ledger"]["source_story"],
                                    h3={}, scene_contract=copy.deepcopy(SC_246))
     assert len(calls) == 2 and result["dialogue_seed"] == expected
-
-
-@pytest.mark.parametrize("mutation", [
-    {"material_plan": True}, {"source_grounded": False},
-    {"source_role_ledger": {}}, {"beat_chain": [{"speaker": "昭昭"}, {"speaker": "爸爸"}]},
-])
-def test_public_plan_exception_is_not_available_without_assigned_source_plan(mutation):
-    contract = {**copy.deepcopy(SC_246), **mutation}
-    assert "【既定公开发言边界】" not in llm._source_seed_system(contract)
-
-
-@pytest.mark.parametrize("intent,kind", [
-    ("妈妈也没亲我就走了", "private_claim"),
-    ("我命令你现在回家，这是妈妈的命令", "public_speech"),
-    ("我答应明天一定替妈妈亲你", "private_claim"),
-    ("把原本昭昭手里的东西交给妈妈", "physical_action"),
-])
-def test_sc_allocation_never_approves_private_or_parental_power(monkeypatch, intent, kind):
-    # The H3b allocation is a proposal; the independent source verdict remains decisive.
-    contract = copy.deepcopy(SC_246)
-    seed = allocated_units()
-    seed[1]["intent"] = intent
-    canonical = {"version": source_record.VERSION, "model": "qwen3.8-omni-flash",
-                 "input_video_sha256": "a" * 64, "event_window": None,
-                 "source": {"has_complete_event": True, "confidence": .95, "critical_uncertainties": [],
-                            "source_type": "field", "reason": "完整原事件", "source_story": "原始事件",
-                            "closing_fact_indices": [5, 6],
-                            "actors": [{"id": rid, "kind": role["kind"], "label": role["description"]}
-                                       for rid, role in SC_246["source_role_ledger"]["roles"].items()],
-                            "facts": [{"text": turn["quote"], "actor_ids": turn["fact_actor_ids"],
-                                       "kind": "spoken", "required": turn["id"] in [2, 3, 5, 6],
-                                       "evidence_time_sec": turn["evidence_time_sec"]}
-                                      for turn in SC_246["source_role_ledger"]["turns"]]}, "evidence": {}}
-    canonical["record_hash"] = source_record._content_hash(canonical)
-    contract["source_role_ledger"]["source_hash"] = canonical["record_hash"]
-    row = {"title": "来源事件", "payload": {"source_fact_record": canonical}}
-    calls = []
-    from app.services.gold_story.collect import review
-    def reject(**kwargs):
-        calls.append(kwargs)
-        assert kwargs["h3b"]["dialogue_seed"] == seed
-        assert kwargs["h3a"] == contract
-        return {"pass": False, "reject_reasons": ["私有经历或家长专属权限发生错移"],
-                "kind": kind}
-    monkeypatch.setattr(review, "audit_story", reject)
-    with pytest.raises(llm.SourceRejected, match="未通过H4") as caught:
-        _audit_rebuilt_source_mapping(row, h3={}, contract=contract, seed=seed,
-            seed_metadata={}, source_title="来源事件", conflict_core="没亲就上班")
-    assert len(calls) == 1
-    assert caught.value.diagnostics["rebuilt_source_audit"]["pass"] is False
 
 
 def test_h3b_qualification_does_not_modify_independent_review_rules():

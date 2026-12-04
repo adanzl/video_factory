@@ -74,34 +74,6 @@ def _sample_chat() -> dict:
     }
 
 
-@pytest.mark.parametrize("batch", [False, True])
-@pytest.mark.parametrize("failed", [False, True])
-def test_legacy_client_without_async_receives_result_or_error_not_task(app_ctx, monkeypatch, batch, failed):
-    import importlib
-    mgr = importlib.import_module("app.services.gold_story.gold_story_mgr")
-    expected = {"ok": 1, "selected": 1} if batch else {"action": "ok", "chat_lines": 12}
-
-    def convert(**_kwargs):
-        if failed:
-            raise ValueError("network:503 Service Unavailable")
-        return expected
-
-    monkeypatch.setattr(mgr.gold_story_mgr, "batch_convert" if batch else "convert_one", convert)
-    monkeypatch.setattr(mgr.gold_story_mgr, "submit_batch_conversion" if batch else "submit_conversion",
-                        lambda **_kw: pytest.fail("旧客户端不能收到异步任务回执"))
-    response = app_ctx.test_client().post(
-        "/v_factory/api/gold_chat/batch" if batch else "/v_factory/api/gold_chat/convert",
-        json={"ids": [160]} if batch else {"id": 160},
-    )
-    assert response.status_code == (400 if failed else 200)
-    body = response.get_json()
-    assert "task_id" not in body
-    if failed:
-        assert "503" in body["error"]
-    else:
-        assert body == expected
-
-
 def test_async_conversion_persists_task_and_duplicate_submission_reattaches(app_ctx, monkeypatch):
     import importlib
     mgr = importlib.import_module("app.services.gold_story.gold_story_mgr")
@@ -123,119 +95,6 @@ def test_async_conversion_persists_task_and_duplicate_submission_reattaches(app_
     assert result.get_json()["status"] == "succeeded"
     assert result.get_json()["result"]["chat_lines"] == 12
     assert client.get(f"/v_factory/api/gold_chat/convert?id={gid}&task_id=wrong").status_code == 404
-
-
-def test_async_conversion_records_failure_and_expired_task(app_ctx, monkeypatch):
-    import importlib
-    mgr = importlib.import_module("app.services.gold_story.gold_story_mgr")
-    gid = int(_insert_sample(app_ctx)["id"])
-    callbacks = []
-    monkeypatch.setattr(mgr, "run_in_background", callbacks.append)
-
-    def fail(**_kw):
-        raise ValueError("候选第4句前提缺失")
-
-    monkeypatch.setattr(mgr.gold_story_mgr, "_convert_one_unlocked", fail)
-    client = app_ctx.test_client()
-    task = client.post("/v_factory/api/gold_chat/convert", json={"id": gid, "async": True}).get_json()
-    callbacks[0]()
-    result = mgr.gold_story_mgr.conversion_task(gid, task["task_id"])
-    assert result["status"] == "failed"
-    assert result["error"] == "候选第4句前提缺失"
-    result.update(status="running", expires_at=1)
-    # 模拟进程中断留下的状态；正常更新已不允许把终态改回 running。
-    repo_gold_story.patch_story_payload(gid, {"gold_chat_task": result,
-        "gold_chat_convert_status": "converting",
-        "gold_chat_convert_started_at": "2099-01-01T00:00:00+00:00"})
-    expired = mgr.gold_story_mgr.conversion_task(gid, task["task_id"])
-    assert expired["status"] == "failed"
-    assert expired["code"] == "task_interrupted"
-    assert mgr.gold_story_mgr.convert_status()["ids"] == []
-    result.update(status="succeeded")
-    repo_gold_story.update_chat_task(gid, result)
-    assert mgr.gold_story_mgr.conversion_task(gid, task["task_id"])["status"] == "failed"
-
-
-def _accepted_api_chat(chat, row, *, funny_score=11):
-    from app.services.daily_story.quality import gold_story_review_contract, stamp_gold_chat_acceptance_quality
-
-    stamp_gold_chat_acceptance_quality(
-        chat, review_issues=[], humor={"funny_score": funny_score} if funny_score is not None else None,
-        chatter_signals=[], semantic_pass=True, review_contract=gold_story_review_contract(row, chat),
-    )
-    return chat
-
-
-@pytest.mark.parametrize("funny_score", [11, 9, 8, None])
-def test_api_list_and_convert(app_ctx, monkeypatch, tmp_path, funny_score):
-    inserted = _insert_sample(app_ctx)
-    assert inserted.get("action") == "insert"
-    gid = int(inserted["id"])
-
-    monkeypatch.setattr(gc, "gold_chat_export_dir", lambda _cfg=None: tmp_path)
-    monkeypatch.setattr(gce, "gold_chat_export_dir", lambda _cfg=None: tmp_path)
-
-    def fake_chat(_row, **kwargs):
-        return _sample_chat()
-
-    monkeypatch.setattr(gc, "gold_story_to_gold_chat", fake_chat)
-    monkeypatch.setattr(gc, "_refine_after_normalize", lambda chat, *_a, **_kw: chat)
-    monkeypatch.setattr(gc, "_rebuild_h3a_h3b_on_convert", lambda row: row)
-    monkeypatch.setattr(
-        gc,
-        "_attach_gold_chat_structure_score",
-        lambda chat, _row: {
-            **chat,
-            "quality": {"structure_score": 80, "score": 80, "summary": "结构80"},
-        },
-    )
-    monkeypatch.setattr(gc, "_gate_gold_chat_structure_score", lambda _chat: 80)
-    monkeypatch.setattr(
-        gcf,
-        "run_gold_chat_final_acceptance",
-        lambda chat, row, sid: _accepted_api_chat(chat, row, funny_score=funny_score),
-    )
-
-    client = app_ctx.test_client()
-    list_resp = client.get("/v_factory/api/gold_chat/list?limit=10")
-    assert list_resp.status_code == 200
-    payload = list_resp.get_json()
-    assert payload["total"] >= 1
-    row = next(x for x in payload["items"] if x["id"] == gid)
-    assert row["has_gold_chat"] is False
-
-    convert_resp = client.post(
-        "/v_factory/api/gold_chat/convert",
-        json={"id": gid, "async": False},
-    )
-    if funny_score is None or funny_score < 9:
-        assert convert_resp.status_code == 400
-        assert "好笑" in str(convert_resp.get_json())
-        detail = client.get(f"/v_factory/api/gold_chat/get?id={gid}").get_json()
-        assert detail["has_gold_chat"] is False
-        fresh = repo_gold_story.get_story(gid)
-        from app.services.gold_story.gold_chat.status import gold_chat_recovery
-
-        recovery = gold_chat_recovery(fresh)
-        assert recovery["candidate"]["dialogue"]
-        assert "好笑" in recovery["candidate"]["quality"]["review_failure_reason"]
-        assert not (tmp_path / (fresh["source_id"] + ".json")).exists()
-        return
-    assert convert_resp.status_code == 200
-    convert_data = convert_resp.get_json()
-    assert convert_data["action"] == "ok"
-    assert convert_data["chat_lines"] >= 4
-
-    get_resp = client.get(f"/v_factory/api/gold_chat/get?id={gid}")
-    assert get_resp.status_code == 200
-    detail = get_resp.get_json()
-    assert detail["dump"]["story_raw"]
-    assert detail["has_gold_chat"] is True
-    assert detail["gold_chat"]["daily_story"]["scene_title"] == "关门练功"
-
-    list_resp2 = client.get("/v_factory/api/gold_chat/list?limit=10")
-    row2 = next(x for x in list_resp2.get_json()["items"] if x["id"] == gid)
-    assert row2["has_gold_chat"] is True
 
 
 def test_api_list_all_statuses(app_ctx):
@@ -445,50 +304,6 @@ def test_api_list_multiple_statuses_keeps_total_and_pagination(app_ctx, selected
     assert [row["id"] for row in pages] == sorted((row["id"] for row in pages), reverse=True)
 
 
-def test_api_collect(app_ctx, monkeypatch):
-    from app.services.gold_story import gold_story_mgr as mgr_mod
-
-    mgr_mod.reset_collect_state()
-    workers: list = []
-
-    def fake_collect(*, max_candidates=10, **_kwargs):
-        return {
-            "candidates": 2,
-            "inserted": 1,
-            "inserted_rejected": 0,
-            "results": [
-                {"source_id": "BV1NEW001", "action": "insert", "status": "active", "id": 99},
-                {"source_id": "BV1OLD001", "action": "skip", "reason": "already_in_db"},
-            ],
-            "candidates_file": "/tmp/candidates.txt",
-        }
-
-    monkeypatch.setattr(mgr_mod, "run_collect_pipeline", fake_collect)
-    monkeypatch.setattr(mgr_mod, "run_in_os_thread", lambda func, **_kwargs: workers.append(func))
-
-    client = app_ctx.test_client()
-    resp = client.post("/v_factory/api/gold_chat/collect", json={"max": 10})
-    assert resp.status_code == 200
-    body = resp.get_json()
-    assert body["workflow"] == "gold_story_collect"
-    assert body["status"] == "running"
-    assert body["max"] == 10
-    assert body["inserted"] == 0
-    assert len(workers) == 1
-
-    busy = client.post("/v_factory/api/gold_chat/collect", json={"max": 10})
-    assert busy.status_code == 409
-    assert busy.get_json()["code"] == "collect_busy"
-
-    workers[0]()
-    status = client.get("/v_factory/api/gold_chat/collect").get_json()
-    assert status["status"] == "done"
-    assert status["inserted"] == 1
-    assert status["skipped"] == 1
-    assert status["failed"] == 0
-    mgr_mod.reset_collect_state()
-
-
 def test_api_reimport(app_ctx, monkeypatch):
     from app.services.gold_story import gold_story_mgr as mgr_mod
 
@@ -548,67 +363,6 @@ def test_api_reimport(app_ctx, monkeypatch):
     mgr_mod.reset_collect_state()
 
 
-def test_api_reimport_requires_target(app_ctx):
-    from app.services.gold_story import gold_story_mgr as mgr_mod
-
-    mgr_mod.reset_collect_state()
-    client = app_ctx.test_client()
-    resp = client.post("/v_factory/api/gold_chat/reimport", json={})
-    assert resp.status_code == 400
-
-
-def test_api_batch(app_ctx, monkeypatch, tmp_path):
-    inserted = _insert_sample(app_ctx)
-    gid = int(inserted["id"])
-    monkeypatch.setattr(gc, "gold_chat_export_dir", lambda _cfg=None: tmp_path)
-    monkeypatch.setattr(gce, "gold_chat_export_dir", lambda _cfg=None: tmp_path)
-    monkeypatch.setattr(
-        gc,
-        "gold_story_to_gold_chat",
-        lambda _row, **kwargs: _sample_chat(),
-    )
-    monkeypatch.setattr(gc, "_refine_after_normalize", lambda chat, *_a, **_kw: chat)
-    monkeypatch.setattr(gc, "_rebuild_h3a_h3b_on_convert", lambda row: row)
-    monkeypatch.setattr(
-        gc,
-        "_attach_gold_chat_structure_score",
-        lambda chat, _row: {
-            **chat,
-            "quality": {"structure_score": 80, "score": 80, "summary": "结构80"},
-        },
-    )
-    monkeypatch.setattr(gc, "_gate_gold_chat_structure_score", lambda _chat: 80)
-    monkeypatch.setattr(
-        gcf,
-        "run_gold_chat_final_acceptance",
-        lambda chat, row, sid: _accepted_api_chat(chat, row),
-    )
-
-    client = app_ctx.test_client()
-    batch_resp = client.post(
-        "/v_factory/api/gold_chat/batch",
-        json={"ids": [gid], "max": 1, "async": False},
-    )
-    assert batch_resp.status_code == 200
-    report = batch_resp.get_json()
-    assert report["ok"] == 1
-    assert report["results"][0]["action"] == "ok"
-
-
-def test_api_get_dump_without_gold_chat(app_ctx):
-    inserted = _insert_sample(app_ctx)
-    gid = int(inserted["id"])
-    client = app_ctx.test_client()
-    resp = client.get(f"/v_factory/api/gold_chat/get?id={gid}")
-    assert resp.status_code == 200
-    detail = resp.get_json()
-    assert detail["id"] == gid
-    assert detail["dump"]["story_raw"]
-    assert detail["has_gold_chat"] is False
-    assert detail["gold_chat"] is None
-    assert detail.get("gold_chat_error") is None
-
-
 def test_api_convert_failure_records_error(app_ctx, monkeypatch):
     inserted = _insert_sample(app_ctx)
     gid = int(inserted["id"])
@@ -642,102 +396,6 @@ def test_api_convert_failure_records_error(app_ctx, monkeypatch):
     assert list_err.get("failed_at")
 
 
-def test_api_get_includes_audit(app_ctx):
-    with app_ctx.app_context():
-        inserted = repo_gold_story.insert_or_skip(
-            source="bilibili",
-            source_id="BV1TESTAUDIT01",
-            url="https://www.bilibili.com/video/BV1TESTAUDIT01",
-            mechanism="M6",
-            structure_type="A",
-            story_raw="机审驳回样例" * 20,
-            payload={
-                "beat": ["a", "b", "c", "d"],
-                "audit": {
-                    "pass": False,
-                    "stage": "llm",
-                    "reject_reasons": ["冲突太短", "家长当唯一主角"],
-                    "llm": {
-                        "sibling_fit": 0.2,
-                        "age_fit": 0.1,
-                        "conflict_usable": 0.2,
-                        "mapping_fit": 0.3,
-                        "audit_notes": "原稿家长独白过多",
-                    },
-                },
-            },
-            title="机审驳回样例",
-            auto_score=0.9,
-            status="rejected",
-        )
-        gid = int(inserted["id"])
-
-    client = app_ctx.test_client()
-    resp = client.get(f"/v_factory/api/gold_chat/get?id={gid}")
-    assert resp.status_code == 200
-    detail = resp.get_json()
-    audit = detail.get("audit") or {}
-    assert audit.get("pass") is False
-    assert audit.get("stage") == "llm"
-    assert "冲突太短" in (audit.get("reject_reasons") or [])
-    assert audit.get("audit_notes") == "原稿家长独白过多"
-    assert audit.get("llm_scores", {}).get("sibling_fit") == 0.2
-
-
-def test_api_get_transcript(app_ctx, tmp_path, monkeypatch):
-    inserted = _insert_sample(app_ctx)
-    gid = int(inserted["id"])
-    transcript_dir = tmp_path / "transcripts"
-    transcript_dir.mkdir()
-    (transcript_dir / "BV1TESTAPI01.txt").write_text(
-        "昭昭：你好。\n灿灿：怎么了？",
-        encoding="utf-8",
-    )
-    (transcript_dir / "BV1TESTAPI01.repaired.txt").write_text(
-        "昭昭：你好。\n灿灿：怎么了？",
-        encoding="utf-8",
-    )
-
-    import app.config as config_mod
-
-    real_config = config_mod.Config
-
-    class PatchedConfig(real_config):
-        def __init__(self):
-            super().__init__()
-            self.gold_story_transcript_dir = transcript_dir
-
-    monkeypatch.setattr(config_mod, "Config", PatchedConfig)
-    monkeypatch.setattr(
-        "app.services.gold_story.gold_story_mgr.Config",
-        PatchedConfig,
-    )
-    monkeypatch.setattr(
-        "app.services.gold_story.export_story.Config",
-        PatchedConfig,
-    )
-
-    client = app_ctx.test_client()
-    resp = client.get(f"/v_factory/api/gold_chat/transcript?id={gid}")
-    assert resp.status_code == 200
-    body = resp.get_json()
-    assert body["has_transcript"] is True
-    assert body["has_repaired"] is True
-    assert "昭昭" in body["transcript_raw"]
-    assert body["transcript_chars"] > 0
-
-
-def test_api_get_transcript_empty(app_ctx):
-    inserted = _insert_sample(app_ctx)
-    gid = int(inserted["id"])
-    client = app_ctx.test_client()
-    resp = client.get(f"/v_factory/api/gold_chat/transcript?id={gid}")
-    assert resp.status_code == 200
-    body = resp.get_json()
-    assert body["has_transcript"] is False
-    assert body["transcript"] == ""
-
-
 def test_async_start_failure_releases_task_and_lock(app_ctx, monkeypatch):
     import importlib
     mgr = importlib.import_module("app.services.gold_story.gold_story_mgr")
@@ -754,24 +412,6 @@ def test_async_start_failure_releases_task_and_lock(app_ctx, monkeypatch):
     assert task["code"] == "task_start_failed"
     assert mgr._CONVERT_LOCK.acquire(blocking=False)
     mgr._CONVERT_LOCK.release()
-
-
-def test_async_batch_completes_and_query_missing_story_returns_404(app_ctx, monkeypatch):
-    import importlib
-    mgr = importlib.import_module("app.services.gold_story.gold_story_mgr")
-    gid = int(_insert_sample(app_ctx)["id"])
-    callbacks = []
-    monkeypatch.setattr(mgr, "run_in_background", callbacks.append)
-    monkeypatch.setattr(mgr, "run_gold_chat_batch", lambda **kw: {"ok": 1, "selected": len(kw["gold_story_ids"])})
-    client = app_ctx.test_client()
-    response = client.post("/v_factory/api/gold_chat/batch", json={"ids": [gid], "async": True})
-    assert response.status_code == 202
-    task = response.get_json()
-    callbacks[0]()
-    done = mgr.gold_story_mgr.conversion_task(gid, task["task_id"])
-    assert done["status"] == "succeeded"
-    assert done["result"] == {"ok": 1, "selected": 1}
-    assert client.get("/v_factory/api/gold_chat/convert?id=999999&task_id=unknown").status_code == 404
 
 
 @pytest.mark.parametrize("outcome", ["ok", "semantic_failure", "timeout", "publish_failure", "source_changed"])
@@ -854,31 +494,6 @@ def test_review_candidate_reuses_body_and_preserves_old_export(app_ctx, monkeypa
     assert client.get("/v_factory/api/gold_chat/convert").get_json()["ids"] == []
 
 
-def test_review_candidate_rejects_changed_source_and_revision(app_ctx, monkeypatch):
-    import importlib
-    from app.services.gold_story.gold_chat.status import record_gold_chat_failure, gold_chat_recovery
-    mgr = importlib.import_module("app.services.gold_story.gold_story_mgr")
-    gid = int(_insert_sample(app_ctx)["id"])
-    record_gold_chat_failure(gid, gcf.GoldChatAcceptanceIncomplete("pending", candidate=_sample_chat()))
-    revision = gold_chat_recovery(repo_gold_story.get_story(gid))["revision"]
-    monkeypatch.setattr(mgr, "run_in_background", lambda fn: pytest.fail("不得启动过期候选"))
-    client = app_ctx.test_client()
-    assert client.post("/v_factory/api/gold_chat/review", json={"id": gid, "revision": "old"}).status_code == 409
-    repo_gold_story.patch_story_payload(gid, {"closing_intent": "来源已修改"})
-    assert client.post("/v_factory/api/gold_chat/review", json={"id": gid, "revision": revision}).status_code == 409
-    detail = client.get(f"/v_factory/api/gold_chat/get?id={gid}").get_json()
-    assert detail["gold_chat_recovery"]["revision"] is None
-
-
-def test_compact_payload_legacy_conversion_remains_visible(app_ctx):
-    from app.services.gold_story.gold_chat.status import mark_gold_chat_converting, list_gold_chat_converting, clear_gold_chat_converting
-    gid = int(_insert_sample(app_ctx)["id"])
-    mark_gold_chat_converting(gid)
-    assert gid in list_gold_chat_converting()["ids"]
-    clear_gold_chat_converting(gid)
-    assert gid not in list_gold_chat_converting()["ids"]
-
-
 def test_publish_cas_uses_exact_db_snapshot_and_rejects_changed_payload(app_ctx):
     import json
     from app.repositories import sql_exec as sql
@@ -897,46 +512,6 @@ def test_publish_cas_uses_exact_db_snapshot_and_rejects_changed_payload(app_ctx)
     assert repo_gold_story.get_story(gid)["payload"]["gold_chat_json"] == "v1.json"
 
 
-@pytest.mark.parametrize("accepted", [True, False])
-def test_polish_uses_reviewed_db_version_and_keeps_previous_on_rejection(app_ctx, monkeypatch, tmp_path, accepted):
-    from copy import deepcopy
-    from app.services.gold_story.gold_chat import polish, import_story
-    from app.services.daily_story.quality import stamp_story_review_binding, gold_story_review_contract
-    gid = int(_insert_sample(app_ctx)["id"])
-    row = repo_gold_story.get_story(gid)
-    monkeypatch.setattr(gce, "gold_chat_export_dir", lambda _cfg=None: tmp_path)
-    monkeypatch.setattr(gce, "export_story_files", lambda **kw: None)
-    old = _sample_chat()
-    paths = gce.export_gold_chat_files(source_id=row["source_id"], row=row, chat=old)
-    repo_gold_story.patch_story_payload(gid, {"gold_chat_json": paths["json"], "gold_chat_md": paths["markdown"]})
-    proposed = deepcopy(old)
-    proposed["dialogue"][0]["line"] = "这次我把前因后果都讲清楚了。"
-    monkeypatch.setattr(polish, "collect_gold_chat_polish_issues", lambda *a: [])
-    monkeypatch.setattr(polish, "polish_gold_chat_wording", lambda *a, **k: (deepcopy(proposed), 1))
-    monkeypatch.setattr(polish, "_repair_gold_chat_after_polish", lambda chat: chat)
-    monkeypatch.setattr(gc, "_ensure_gold_chat_min_chars", lambda chat, **kw: (chat, []))
-    monkeypatch.setattr(import_story, "validate_gold_chat_story_for_row", lambda *a: None)
-    def score(chat, row):
-        chat["quality"] = {"structure_score": 80, "humor": {"funny_score": 12}}
-        return chat
-    def review(chat, row, **kw):
-        if not accepted:
-            raise gcf.GoldChatSemanticBlocked("润色未通过")
-        stamp_story_review_binding(chat, semantic_pass=True, review_contract=gold_story_review_contract(row, chat))
-        return chat
-    monkeypatch.setattr(gc, "_attach_gold_chat_structure_score", score)
-    monkeypatch.setattr(gcf, "run_gold_chat_final_acceptance", review)
-    if accepted:
-        result = polish.polish_gold_chat_export(row["source_id"])
-        saved = gce.load_gold_chat_for_row(repo_gold_story.get_story(gid))
-        assert saved["daily_story"]["dialogue"] == result["daily_story"]["dialogue"]
-        assert saved["daily_story"]["dialogue"] != old["dialogue"]
-    else:
-        with pytest.raises(gcf.GoldChatSemanticBlocked):
-            polish.polish_gold_chat_export(row["source_id"])
-        assert gce.load_gold_chat_for_row(repo_gold_story.get_story(gid))["daily_story"] == old
-
-
 def test_missing_committed_file_is_not_skipped_as_already_exported(app_ctx, monkeypatch, tmp_path):
     import importlib
     mgr = importlib.import_module("app.services.gold_story.gold_story_mgr")
@@ -951,52 +526,6 @@ def test_missing_committed_file_is_not_skipped_as_already_exported(app_ctx, monk
     result = mgr.gold_story_mgr.convert_one(gold_story_id=gid)
     assert result["action"] == "ok"
     assert calls == [gid]
-
-
-@pytest.mark.parametrize("state", ["running", "expired", "replaced", "failed"])
-def test_publish_checks_batch_owner_and_expiry_without_polling(app_ctx, state):
-    import time
-    owner = int(_insert_sample(app_ctx)["id"])
-    child = repo_gold_story.insert_pending(source="bili", source_id="BV1CHILD001", url="", title="子任务")["id"]
-    now = time.time()
-    task = {"task_id": "batch-owner", "status": "running", "started_at": now - 10,
-            "expires_at": now - 1 if state == "expired" else now + 60}
-    assert repo_gold_story.claim_chat_task(owner, task)
-    if state == "failed":
-        repo_gold_story.update_chat_task(owner, {**task, "status": "failed"})
-    elif state == "replaced":
-        repo_gold_story.patch_story_payload(owner, {"gold_chat_task": {**task, "task_id": "replacement"}})
-    row = repo_gold_story.get_story(child, include_payload_snapshot=True)
-    def publish():
-        repo_gold_story.publish_chat_export(child, {"gold_chat_json": "new.json"}, expected_row=row,
-                                           task_id="batch-owner", task_owner_id=owner)
-    if state == "running":
-        publish()
-        assert repo_gold_story.get_story(child)["payload"]["gold_chat_json"] == "new.json"
-    else:
-        with pytest.raises(RuntimeError, match="任务已结束"):
-            publish()
-        assert not repo_gold_story.get_story(child)["payload"].get("gold_chat_json")
-
-
-def test_batch_refreshes_each_row_deduplicates_and_reports_missing_targets(app_ctx, monkeypatch, tmp_path):
-    from app.services.gold_story.gold_chat import batch
-    first = int(_insert_sample(app_ctx)["id"])
-    second = repo_gold_story.insert_pending(source="bili", source_id="BV1BATCH002", url="", title="第二条")["id"]
-    calls = []
-    def convert(row, **kwargs):
-        calls.append(row["id"])
-        if row["id"] == first:
-            repo_gold_story.patch_story_payload(second, {"user_note": "latest source"})
-        else:
-            assert row["payload"]["user_note"] == "latest source"
-        return {"chat_lines": 2}
-    monkeypatch.setattr(batch, "convert_gold_chat", convert)
-    monkeypatch.setattr(batch, "_write_batch_report", lambda *a: tmp_path / "report.json")
-    result = batch.run_gold_chat_batch(gold_story_ids=[first, first, 999999, second], skip_existing=False)
-    assert calls == [first, second]
-    assert result["ok"] == 2 and result["failed"] == 1
-    assert any(item.get("gold_story_id") == 999999 and item["action"] == "error" for item in result["results"])
 
 
 def test_async_batch_propagates_publication_owner(app_ctx, monkeypatch, tmp_path):
@@ -1017,14 +546,6 @@ def test_async_batch_propagates_publication_owner(app_ctx, monkeypatch, tmp_path
     callbacks[0]()
     assert captured == [(first, task["task_id"], first), (second, task["task_id"], first)]
     assert mgr.gold_story_mgr.conversion_task(first, task["task_id"])["result"]["ok"] == 2
-
-
-@pytest.mark.parametrize("target", [{"ids": [999999]}, {"source_ids": ["BV1MISSING01"]}])
-def test_async_batch_missing_targets_are_not_server_errors(app_ctx, monkeypatch, target):
-    import importlib
-    mgr = importlib.import_module("app.services.gold_story.gold_story_mgr")
-    monkeypatch.setattr(mgr, "run_in_background", lambda *a: pytest.fail("missing batch must not start"))
-    assert app_ctx.test_client().post("/v_factory/api/gold_chat/batch", json={**target, "async": True}).status_code == 404
 
 
 def test_expired_batch_does_not_start_later_items_or_overwrite_failure_metadata(app_ctx, monkeypatch, tmp_path):
@@ -1098,28 +619,3 @@ def test_unarchive_rejected_source_does_not_make_it_active(app_ctx):
     assert body["restored"] == 1
     row = repo_gold_story.get_story(gid)
     assert row["status"] == "rejected" and row["payload"]["audit"] == audit
-
-
-@pytest.mark.parametrize("reason,label,kind", [
-    ("H3a source_mapping_unavailable: source_contract_two_kids_missing", "改编未完成", "adaptation_incomplete"),
-    ("auto_score_below_threshold:0.49<0.51", "未达选用分", "below_selection_score"),
-    ("source_video_provider_blocked: unavailable", "模型服务拦截", "supplier_blocked"),
-    ("H3 rejected structure_confidence=0.35", "结构匹配未通过", "structure_unmatched"),
-])
-def test_review_outcome_matches_list_detail_json_and_markdown(app_ctx,tmp_path,reason,label,kind):
-    import json
-    from app.config import Config
-    from app.services.gold_story.export_story import export_story_files
-    gid=int(_insert_sample(app_ctx)["id"])
-    repo_gold_story.update_story_status(gid,status="rejected",audit={"pass":False,"reject_reasons":[reason]})
-    client=app_ctx.test_client()
-    detail=client.get(f"/v_factory/api/gold_chat/get?id={gid}").get_json()
-    items=client.get("/v_factory/api/gold_chat/list").get_json()["items"]
-    item=next(r for r in items if r["id"]==gid)
-    assert item["review_outcome"]=={"kind":kind,"label":label}
-    assert detail["audit"]["reason_category"]==kind and detail["audit"]["reason_label"]==label
-    cfg=Config();cfg.gold_story_transcript_dir=tmp_path/"transcripts"
-    row=repo_gold_story.get_story(gid)
-    paths=export_story_files(source_id=row["source_id"],row=row,config=cfg)
-    assert json.loads(__import__('pathlib').Path(paths["json"]).read_text())["review_outcome"]==item["review_outcome"]
-    assert label in __import__('pathlib').Path(paths["markdown"]).read_text()

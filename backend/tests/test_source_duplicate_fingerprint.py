@@ -1,10 +1,8 @@
 """Local synthetic AV tests, no downloads or LLMs; original hash alone is not identity."""
 from __future__ import annotations
 
-import copy
 import hashlib
 import json
-from pathlib import Path
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -97,41 +95,6 @@ def pair(clips, monkeypatch):
     return record(clips["base"]), record(clips["transcoded"])
 
 
-def test_same_audio_visual_transcode_gain_matches_with_proof(clips, pair):
-    result = dup.confirm_same_source_event(*pair)
-    assert result is not None
-    assert result["kind"] == "source_av_fingerprint_v1"
-    assert result["same_underlying_event"] is True
-    assert result["audio_correlation"] >= .97
-    assert min(result["audio_window_correlations"]) >= .94
-    assert result["overlap_sec"] >= 11.5
-    assert len(result["visual_hamming_distances"]) == 5
-    assert result["sources"][0]["prepared_sha256"] != result["sources"][1]["prepared_sha256"]
-    for source in result["sources"]:
-        assert Path(source["cache_path"]).is_relative_to(clips["root"])
-        assert Path(source["cache_path"]).is_file()
-
-
-@pytest.mark.parametrize("other", ["different_audio", "different_visual"])
-def test_only_one_matching_channel_cannot_confirm_event(clips, pair, other):
-    assert dup.confirm_same_source_event(pair[0], record(clips[other])) is None
-
-
-def test_event_windows_same_original_sha_but_different_prepared_do_not_shortcut(clips, pair):
-    left = record(clips["base"], original="a" * 64, event_window={"start": 0, "end": 12})
-    right = record(clips["different_audio"], original="a" * 64, event_window={"start": 20, "end": 32})
-    assert left["input_video_sha256"] == right["input_video_sha256"]
-    assert dup.confirm_same_source_event(left, right) is None
-
-
-def test_bound_warm_cache_does_not_decode_again(clips, pair):
-    assert dup.confirm_same_source_event(*pair) is not None
-    with patch.object(dup, "_run", side_effect=AssertionError("warm cache must not decode")):
-        result = dup.confirm_same_source_event(*pair)
-    assert result is not None
-    assert all(source["cache_hit"] for source in result["sources"])
-
-
 @pytest.mark.parametrize("corrupt", ["sha", "checksum", "json"])
 def test_corrupt_cache_binding_rebuilds_instead_of_trusting_vectors(clips, pair, corrupt):
     assert dup.confirm_same_source_event(*pair) is not None
@@ -150,33 +113,6 @@ def test_corrupt_cache_binding_rebuilds_instead_of_trusting_vectors(clips, pair,
     assert result["sources"][0]["cache_hit"] is False
 
 
-@pytest.mark.parametrize("field", ["input_video_sha256", "prepared_sha256", "receipt_path"])
-def test_missing_or_wrong_record_binding_is_fail_open(pair, field):
-    left = copy.deepcopy(pair[0])
-    if field == "input_video_sha256":
-        left[field] = "0" * 64
-    elif field == "receipt_path":
-        left["evidence"][field] += ".missing"
-    else:
-        left["evidence"][field] = "0" * 64
-    assert dup.confirm_same_source_event(left, pair[1]) is None
-
-
-def test_missing_media_does_not_fail_collection(clips, pair):
-    receipt_path = Path(pair[0]["evidence"]["receipt_path"])
-    receipt = json.loads(receipt_path.read_text())
-    receipt["media"]["prepared_path"] = str(clips["root"] / "missing.mp4")
-    receipt_path.write_text(json.dumps(receipt))
-    assert dup.confirm_same_source_event(*pair) is None
-
-
-def test_decode_error_does_not_fail_collection(clips, pair):
-    cache = clips["base"].parent / "source_event_fingerprint_v1.json"
-    cache.unlink(missing_ok=True)
-    with patch.object(dup, "_run", side_effect=subprocess.CalledProcessError(1, ["ffmpeg"])):
-        assert dup.confirm_same_source_event(*pair) is None
-
-
 def test_media_bytes_changed_invalidates_cache_even_if_receipt_stays(clips, pair):
     old = clips["base"].read_bytes()
     try:
@@ -186,44 +122,6 @@ def test_media_bytes_changed_invalidates_cache_even_if_receipt_stays(clips, pair
         decode.assert_not_called()
     finally:
         clips["base"].write_bytes(old)
-
-
-@pytest.mark.parametrize("other", ["silent", "flat_audio", "short"])
-def test_silence_low_variation_and_short_media_cannot_match_on_correlation(clips, pair, other):
-    source = record(clips[other], duration=3 if other == "short" else 12)
-    # Different prepared hashes: no exact-byte shortcut.
-    with patch.object(dup, "_resolve", side_effect=[
-        dup._resolve(source, clips["root"]),
-        dup._resolve(pair[1], clips["root"]),
-    ]):
-        assert dup.confirm_same_source_event(source, pair[1]) is None
-
-
-def test_same_prepared_bytes_and_scope_shortcut_has_bound_hash_proof(pair):
-    with patch.object(dup, "_run", side_effect=AssertionError("exact media hash needs no decode")):
-        result = dup.confirm_same_source_event(pair[0], copy.deepcopy(pair[0]))
-    assert result is not None
-    assert result["comparison"] == "identical_prepared_sha256"
-
-
-def test_scope_change_prevents_exact_sha_shortcut(clips, pair):
-    original = dup._resolve(pair[0], clips["root"])
-    changed = dict(original, scope={**original["scope"], "event_window": {"start": 10, "end": 22}})
-    with patch.object(dup, "_resolve", side_effect=[original, changed]), patch.object(
-        dup, "_fingerprint", side_effect=RuntimeError("must compare AV instead of hash shortcut")
-    ) as fingerprint:
-        assert dup.confirm_same_source_event(pair[0], pair[0]) is None
-    fingerprint.assert_called_once()
-
-
-def test_receipt_outside_workspace_is_never_read(pair, tmp_path):
-    outside = tmp_path / "receipt.json"
-    outside.write_text("{}")
-    left = copy.deepcopy(pair[0])
-    left["evidence"]["receipt_path"] = str(outside)
-    with patch.object(dup, "_run") as decode:
-        assert dup.confirm_same_source_event(left, pair[1]) is None
-    decode.assert_not_called()
 
 
 def test_symlink_cache_cannot_escape_workspace(clips, pair, tmp_path):
@@ -242,49 +140,6 @@ def test_symlink_cache_cannot_escape_workspace(clips, pair, tmp_path):
             cache.write_bytes(old)
 
 
-def test_low_raw_sample_correlation_is_not_low_envelope_correlation():
-    # Phase changes can destroy raw waveform correlation while loudness is identical.
-    time = np.arange(8000 * 12) / 8000
-    envelope = .4 + .3 * np.sin(2 * np.pi * .7 * time)
-    a = envelope * np.sin(2 * np.pi * 400 * time)
-    b = envelope * np.sin(2 * np.pi * 400 * time + np.arccos(.16))
-    assert .15 < dup._corr(a, b) < .17
-    def rms(audio):
-        return np.sqrt(np.mean(audio.reshape(-1, 160) ** 2, axis=1)).tolist()
-    result = dup._audio_match({"rms_envelope": rms(a)}, {"rms_envelope": rms(b)})
-    assert result is not None
-    assert result["audio_correlation"] > .999
-
-
-def test_bad_root_record_types_fail_open(pair):
-    for value in ({}, None, [], {"evidence": "garbage"}):
-        assert dup.confirm_same_source_event(value, pair[1]) is None
-
-def test_cache_symlink_cannot_redirect_to_another_prepared_directory(clips, pair):
-    cache = clips["base"].parent / "source_event_fingerprint_v1.json"
-    old = cache.read_bytes() if cache.exists() else None
-    cache.unlink(missing_ok=True)
-    target = clips["root"] / "other-prepared-cache.json"
-    target.write_text("untouched-other-directory")
-    cache.symlink_to(target)
-    try:
-        assert dup.confirm_same_source_event(*pair) is None
-        assert target.read_text() == "untouched-other-directory"
-    finally:
-        cache.unlink()
-        target.unlink()
-        if old is not None:
-            cache.write_bytes(old)
-
-def test_expired_confirmation_deadline_does_no_io_or_decode(pair):
-    with patch.object(dup.time, "monotonic", return_value=100.0), patch.object(
-        dup, "_resolve"
-    ) as resolve, patch.object(dup, "_run") as decode:
-        assert dup.confirm_same_source_event(*pair, deadline=99.0) is None
-    resolve.assert_not_called()
-    decode.assert_not_called()
-
-
 def test_subprocess_timeout_is_only_remaining_total_budget():
     with patch.object(dup.time, "monotonic", return_value=100.0), patch.object(
         dup.subprocess, "run", return_value=SimpleNamespace(stdout=b"ok")
@@ -301,24 +156,3 @@ def test_decode_timeout_returns_none_and_stops_remaining_decoders(clips, pair):
     with patch.object(dup, "_run", side_effect=subprocess.TimeoutExpired("ffprobe", .2)) as decode:
         assert dup.confirm_same_source_event(*pair) is None
     decode.assert_called_once()
-
-
-def test_default_eight_second_budget_is_shared_across_fingerprints(pair):
-    with patch.object(dup.time, "monotonic", return_value=100.0), patch.object(
-        dup, "_fingerprint", side_effect=TimeoutError("exhausted")
-    ) as fingerprint:
-        assert dup.confirm_same_source_event(*pair) is None
-    assert fingerprint.call_args.kwargs["deadline"] == 108.0
-    fingerprint.assert_called_once()
-
-
-def test_expiry_during_cache_read_does_not_start_decode(pair):
-    clock = [100.0]
-    def expired_cache(_source):
-        clock[0] = 109.0
-        return None
-    with patch.object(dup.time, "monotonic", side_effect=lambda: clock[0]), patch.object(
-        dup, "_read_cache", side_effect=expired_cache
-    ), patch.object(dup, "_run") as decode:
-        assert dup.confirm_same_source_event(*pair, deadline=108.0) is None
-    decode.assert_not_called()

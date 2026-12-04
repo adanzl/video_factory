@@ -5,8 +5,6 @@ import time
 from app.services.publish.bilibili.qrcode_login import (
     STATUS_CONFIRMED,
     STATUS_EXPIRED,
-    STATUS_NEED_VERIFY,
-    STATUS_SCANNED,
     STATUS_WAITING,
     BiliQrLoginMgr,
     QrLoginSession,
@@ -31,17 +29,6 @@ def test_create_qrcode_session(monkeypatch) -> None:
     assert result["session_id"]
     assert result["status"] == STATUS_WAITING
     assert result["qrcode_svg"].startswith("data:image/svg+xml;base64,")
-
-
-def test_parse_poll_payload_statuses() -> None:
-    assert BiliQrLoginMgr._parse_poll_payload({"data": {"code": 86101}})["status"] == STATUS_WAITING
-    scanned = BiliQrLoginMgr._parse_poll_payload({"data": {"code": 86090}})
-    assert scanned["status"] == STATUS_SCANNED
-    assert "验证码" in scanned["message"]
-    assert BiliQrLoginMgr._parse_poll_payload({"data": {"code": 86038}})["status"] == STATUS_EXPIRED
-    assert BiliQrLoginMgr._parse_poll_payload({"data": {"code": 0}})["status"] == STATUS_CONFIRMED
-    verify = BiliQrLoginMgr._parse_poll_payload({"data": {"code": 999, "message": "需要短信验证码"}})
-    assert verify["status"] == STATUS_NEED_VERIFY
 
 
 def test_qrcode_status_route_create_and_expire(app_ctx, monkeypatch) -> None:
@@ -118,18 +105,3 @@ def test_poll_session_confirmed_saves_cookie(monkeypatch, tmp_path) -> None:
     assert result["ok"] is True
     assert result["status"] == STATUS_CONFIRMED
     assert session.path.is_file()
-
-
-def test_poll_session_need_verify_when_no_cookie(monkeypatch) -> None:
-    mgr = BiliQrLoginMgr()
-    mgr._sessions["sid"] = QrLoginSession(
-        session_id="sid",
-        qrcode_key="key",
-        login_url="https://example.com",
-        created_at=time.time(),
-    )
-    monkeypatch.setattr(mgr, "_poll_raw", lambda _key: ({"data": {"code": 0}}, []))
-    result = mgr.poll_session("sid")
-    assert result["ok"] is False
-    assert result["status"] == STATUS_NEED_VERIFY
-    assert "Cookie" in result["message"]

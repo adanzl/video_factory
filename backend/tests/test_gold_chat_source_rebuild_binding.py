@@ -26,5 +26,5 @@ def test_canonical_facts_own_rebuild_even_when_old_contract_is_absent(monkeypatc
     assert captured["source_role_ledger"]["source_hash"]==record["record_hash"]
     assert captured["source_role_ledger"]["source_actor_registry"] is True
     if force:
-        rules=captured["h3"]["generation_constraints"]["requirements"]
-        assert "自然长度" in rules and "合法的12句" not in rules
+        constraints = captured["h3"]["generation_constraints"]
+        assert constraints["previous_plan_error"] == row["_gold_chat_rebuild_contract"]

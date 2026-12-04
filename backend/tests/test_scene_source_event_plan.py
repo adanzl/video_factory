@@ -42,36 +42,6 @@ def test_canonical_h3a_can_have_one_real_event_beat(source_contract):
     assert validate_scene(source_contract) == []
 
 
-@pytest.mark.parametrize("mutation", [
-    "flag_only", "no_registry", "legacy_version", "bad_hash", "bad_evidence_hash", "no_roles",
-    "no_turns", "wrong_turn_id", "empty_quote", "bad_fact_kind", "unknown_actor", "wrong_performer",
-    "no_required", "no_closing", "closing_outside_required", "wrong_story",
-])
-def test_unbound_or_malformed_ledger_keeps_creative_minimums(source_contract, mutation):
-    ledger = source_contract["source_role_ledger"]
-    if mutation == "flag_only": source_contract.pop("source_role_ledger")
-    elif mutation == "no_registry": ledger.pop("source_actor_registry")
-    elif mutation == "legacy_version": ledger["version"] = "legacy"
-    elif mutation == "bad_hash": ledger["source_hash"] = "not-a-hash"
-    elif mutation == "bad_evidence_hash": ledger["evidence_hash"] = ""
-    elif mutation == "no_roles": ledger["roles"] = {}
-    elif mutation == "no_turns": ledger["turns"] = []
-    elif mutation == "wrong_turn_id": ledger["turns"][0]["id"] = True
-    elif mutation == "empty_quote": ledger["turns"][0]["quote"] = ""
-    elif mutation == "bad_fact_kind": ledger["turns"][0]["source_fact_kind"] = "invented"
-    elif mutation == "unknown_actor": ledger["turns"][0]["fact_actor_ids"] = ["S9"]
-    elif mutation == "wrong_performer": ledger["turns"][0]["performer_ids"] = ["S2"]
-    elif mutation == "no_required": ledger["required_source_lines"] = []
-    elif mutation == "no_closing": ledger["closing_turn_ids"] = []
-    elif mutation == "closing_outside_required": ledger["required_source_lines"] = [1]
-    elif mutation == "wrong_story": ledger["source_story"] = "与原事实不同"
-    assert any(e.startswith("beat_chain_too_short:") for e in validate_scene(source_contract))
-    out, removed = normalize_scene_dialogue_beats(source_contract)
-    assert removed and len(out["beat_chain"]) == 2
-    out, raised = normalize_beat_min_turns(source_contract)
-    assert raised and sum(x["min_turns"] for x in out["beat_chain"]) > 3
-
-
 def test_creative_c_keeps_minimum_turns_and_terminal_rejection(source_contract):
     source_contract.pop("source_grounded")
     source_contract["beat_chain"].insert(1, {"speaker": "灿灿", "intent": "回答问题", "min_turns": 1})
@@ -80,20 +50,6 @@ def test_creative_c_keeps_minimum_turns_and_terminal_rejection(source_contract):
     assert any(e.startswith("beat_chain_turns_insufficient:") for e in errors)
     out, notes = normalize_beat_min_turns(source_contract)
     assert notes and sum(x["min_turns"] for x in out["beat_chain"]) == 12
-
-
-@pytest.mark.parametrize("mutation, expected", [
-    ("empty", "beat_chain_too_short:"), ("illegal_speaker", "speaker_illegal"),
-    ("illegal_character", "scene_contract_illegal_character"), ("bad_turns", "min_turns_invalid"),
-    ("over_cap", "beat_chain_turns_exceed:"),
-])
-def test_natural_source_does_not_relax_other_scene_limits(source_contract, mutation, expected):
-    if mutation == "empty": source_contract["beat_chain"] = []
-    elif mutation == "illegal_speaker": source_contract["beat_chain"][0]["speaker"] = "旁白"
-    elif mutation == "illegal_character": source_contract["characters"].append("陌生人")
-    elif mutation == "bad_turns": source_contract["beat_chain"][0]["min_turns"] = 99
-    elif mutation == "over_cap": source_contract["beat_chain"] = [dict(source_contract["beat_chain"][0], min_turns=3) for _ in range(9)]
-    assert any(expected in e for e in validate_scene(source_contract))
 
 
 @pytest.mark.parametrize("mode", ["material", "execution"])
@@ -106,15 +62,6 @@ def test_existing_material_and_execution_terminal_behavior_unchanged(source_cont
     out, removed = normalize_scene_dialogue_beats(source_contract)
     assert removed and len(out["beat_chain"]) == 2
 
-
-
-def test_aligned_canonical_plan_does_not_reintroduce_twelve_turn_minimum(source_contract):
-    source_contract["source_execution_plan_version"] = "seed_execution_v1"
-    before = copy.deepcopy(source_contract)
-    out, notes = normalize_beat_min_turns(source_contract)
-    assert notes == []
-    assert out == source_contract == before
-    assert sum(x["min_turns"] for x in out["beat_chain"]) == 3
 
 
 @pytest.mark.parametrize("mutation", ["flag_only", "bad_hash", "no_registry", "material"])

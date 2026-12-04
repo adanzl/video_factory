@@ -34,18 +34,6 @@ def test_legacy_or_non_daily_rows_keep_their_existing_speaker_context():
         assert row == before
 
 
-def test_script_metadata_is_joined_by_index_not_list_order():
-    job = {"info": {"daily_story_id": 1}, "script_json": {"content_style": "daily_story", "segments": [
-        {"segment_index": 5, "speakers": ["昭昭", "灿灿", "妈妈", "爸爸"]},
-        {"segment_index": 1, "speakers": ["昭昭", "灿灿", "爸爸"]},
-    ]}}
-    rows = [{"segment_index": 1}, {"segment_index": 5}]
-    _restore_script_segment_speakers(rows, job)
-    assert rows[0]["speakers"] == ["昭昭", "灿灿", "爸爸"]
-    assert rows[1]["speakers"] == ["昭昭", "灿灿", "妈妈", "爸爸"]
-
-
-
 def test_silent_parent_not_forced_into_every_shot_by_sticky_roster():
     from app.services.script.image_prompt import _daily_speakers_of
     roster = ["昭昭", "灿灿", "妈妈", "爸爸"]

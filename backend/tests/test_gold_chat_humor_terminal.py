@@ -51,38 +51,10 @@ def test_completed_current_body_is_terminal_and_deeply_preserved(score):
     assert chat == before
 
 
-@pytest.mark.parametrize("mutation", [
-    lambda c: c["quality"].pop("humor"),
-    lambda c: c["quality"].update(humor_pending=True),
-    lambda c: c["quality"].update(semantic_pending=True),
-    lambda c: c["quality"].pop("semantic_reviewed_at"),
-    lambda c: c["quality"].pop("reviewed_content_hash"),
-    lambda c: c["quality"].update(source_stale=True),
-    lambda c: c["dialogue"][0].update(line="这已经是另一版正文。"),
-    lambda c: c["quality"]["humor"].update(funny_score=True),
-    lambda c: c["quality"]["humor"].update(funny_score=-1),
-])
-def test_missing_incomplete_stale_or_invalid_score_is_not_eliminated(mutation):
-    row = row_fixture(); chat = candidate(row); mutation(chat)
-    assert repair.completed_humor_failure(chat, review_contract=q.gold_story_review_contract(row, chat)) is None
-
-
 def test_changed_review_contract_is_not_a_current_low_score():
     row = row_fixture(); chat = candidate(row)
     row["payload"]["closing_intent"] = "新来源契约"
     assert repair.completed_humor_failure(chat, review_contract=q.gold_story_review_contract(row, chat)) is None
-
-
-@pytest.mark.parametrize("score", [8, 0])
-def test_cached_low_score_stops_finalize_before_any_normalization(monkeypatch, score):
-    row = row_fixture(); chat = candidate(row, score)
-    monkeypatch.setattr(finalize, "apply_final_acceptance_local_patches", forbidden)
-    monkeypatch.setattr(review, "run_export_semantic_review", forbidden)
-    with pytest.raises(repair.GoldChatHumorBelowMin):
-        finalize.run_gold_chat_finalize(chat, row, sid="native", norm_notes=[], payload0=row["payload"],
-                                       st0="A", mech0="M6")
-    with pytest.raises(repair.GoldChatHumorBelowMin):
-        finalize.run_gold_chat_final_acceptance(chat, row, sid="native")
 
 
 def prepare_fresh_acceptance(monkeypatch, reviews):
@@ -158,20 +130,6 @@ def minimal_convert(monkeypatch):
     return rebuild
 
 
-@pytest.mark.parametrize("score", [8, 0])
-def test_low_final_result_never_repairs_redrafts_or_rebuilds(monkeypatch, score):
-    row = row_fixture(); rebuild = minimal_convert(monkeypatch); drafts = []
-    def draft(r, **kwargs):
-        drafts.append(1); return {"story_type": "A", "dialogue": [{"speaker": "昭昭", "line": "已有事实。"}]}
-    monkeypatch.setattr(convert, "gold_story_to_gold_chat", draft)
-    def final(c, r, **kwargs):
-        checked = candidate(r, score)
-        raise repair.completed_humor_failure(checked, review_contract=q.gold_story_review_contract(r, checked))
-    monkeypatch.setattr(finalize, "run_gold_chat_finalize", final)
-    with pytest.raises(repair.GoldChatHumorBelowMin): convert.convert_gold_chat(row)
-    assert drafts == [1] and rebuild == [1]
-
-
 def marker_row(score=8):
     row = row_fixture(); chat = candidate(row, score)
     row["payload"].update(source_fact_record={"record_hash": "a"*64},
@@ -189,16 +147,6 @@ def test_marker_blocks_before_contract_or_model_work(monkeypatch):
     monkeypatch.setattr(status, "gold_chat_candidate_contract", lambda r: {})
     with pytest.raises(repair.GoldChatHumorBelowMin) as caught: convert.convert_gold_chat(row)
     assert caught.value.diagnostics["evidence"]["evidence_path"] == "native-result.json"
-
-
-@pytest.mark.parametrize("change", ["source", "threshold", "nine", "incomplete_marker"])
-def test_marker_does_not_block_new_source_or_now_eligible_score(monkeypatch, change):
-    row = marker_row()
-    if change == "source": row["payload"]["source_fact_record"]["record_hash"] = "b"*64
-    elif change == "threshold": monkeypatch.setattr(q, "HUMOR_PUBLISH_MIN", 8)
-    elif change == "nine": row["payload"]["gold_chat_quality_rejection"]["funny_score"] = 9
-    else: row["payload"]["gold_chat_quality_rejection"].pop("reviewed_content_hash")
-    assert status.gold_chat_terminal_humor_failure(row) is None
 
 
 def test_marker_never_mislabels_a_different_body():

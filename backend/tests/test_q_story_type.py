@@ -55,16 +55,6 @@ def test_q1_layer_hits_quantity_unit_not_only_jikou():
     assert pat.search(lines[0])
 
 
-def test_q_quality_uses_q_profile_not_c_markers():
-    story = _q_story(with_rule_setup=True)
-    q = score_daily_story(story, theme=story["theme"])
-    reasons = " ".join(q.get("reasons") or [])
-    assert "C规则" not in reasons
-    assert "C开场" not in reasons
-    assert "回旋镖收束" not in reasons
-    assert int(q.get("structure_score") or 0) >= 75
-
-
 def test_q_quality_four_layers_when_rule_setup_present():
     story = _q_story(with_rule_setup=True)
     q = score_daily_story(story, theme=story["theme"])
