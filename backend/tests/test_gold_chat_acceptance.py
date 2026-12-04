@@ -2515,6 +2515,34 @@ def test_production_eligibility_binds_review_to_current_dialogue():
     assert any("旧终验结果已失效" in reason for reason in stale["reasons"])
 
 
+def test_old_reviewed_quality_cannot_publish_a_short_source_script():
+    story = _story([
+        {"speaker": "昭昭", "line": "你先说规则。"},
+        {"speaker": "灿灿", "line": "谁先完成谁先用。"},
+    ])
+    story.update(gold_source_grounded=True, source_raw="原有事件")
+    story["quality"]["humor"] = {"funny_score": 13}
+    stamp_story_review_binding(story, semantic_pass=True)
+
+    result = story_production_eligibility(story)
+    assert not result["ok"]
+    assert any("对白句数" in reason for reason in result["reasons"])
+    assert any("正文总字数" in reason for reason in result["reasons"])
+
+
+@pytest.mark.parametrize("field,value", [
+    ("source_audit", {"pass": True}),
+    ("n_structure_audit", ["none"]),
+    ("f_structure_audit", "none"),
+    ("g_structure_audit", [{"pass": True}, "none"]),
+    ("source_repeat_audit", ["none"]),
+])
+def test_malformed_source_audit_fields_are_protocol_errors(field, value):
+    from app.services.daily_story.review import _validate_source_audit
+
+    assert field in _validate_source_audit({field: value}, {})
+
+
 def test_direct_review_does_not_reuse_pre_repair_humor(monkeypatch):
     from app.services.daily_story import review as review_mod
 

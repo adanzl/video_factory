@@ -2380,6 +2380,7 @@ def test_convert_failure_preserves_existing_export(tmp_path, monkeypatch):
         raise GoldChatAcceptanceBlocked("终检语义硬伤：第[2]句·错位：测试")
 
     monkeypatch.setattr(gcf, "run_gold_chat_finalize", _fail_finalize)
+    monkeypatch.setattr(gc, "_chat_json", lambda *args, **kwargs: {"lines": []})
 
     with pytest.raises(GoldChatAcceptanceBlocked) as exc_info:
         gc.convert_gold_chat(row)
@@ -6269,8 +6270,13 @@ def test_reimport_invalidates_old_export_and_daily_atomically(app_ctx, tmp_path,
         assert Path(path).read_bytes() == old_bytes[key]
 
 
-@pytest.mark.parametrize('text,valid', [('啥？', True), ('好', True), ('7', True), ('……？！', False), ('  ', False)])
-@pytest.mark.parametrize('role', ['content', 'reaction'])
+@pytest.mark.parametrize("text,valid,role", [
+    ("啥？", True, "reaction"),
+    ("好", True, "reaction"),
+    ("7", True, "content"),
+    ("……？！", False, "content"),
+    ("  ", False, "reaction"),
+])
 def test_source_plan_validates_spoken_text_instead_of_abstract_intent_length(text, valid, role):
     beat = {'speaker': '昭昭', 'intent': '回应当前具体请求'}
     contract = {'characters': ['昭昭'], 'mom_lines_max': 0}

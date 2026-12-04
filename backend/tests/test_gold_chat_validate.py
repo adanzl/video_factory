@@ -2422,6 +2422,25 @@ def test_length_card_still_blocks_short_and_thin_draft():
     assert [e for e in errors if "对白句数须≥" in e], errors
 
 
+@pytest.mark.parametrize("count,length,minimum,accepted", [
+    (12, 17, 216, False),
+    (12, 18, 216, True),
+    (11, 21, 240, False),
+    (11, 22, 240, True),
+    (20, 2, 240, False),
+])
+def test_source_dialogue_length_boundary(count, length, minimum, accepted):
+    from app.services.gold_story.gold_chat.validate import (
+        gold_chat_body_length_errors,
+        gold_chat_effective_min_chars,
+    )
+
+    dialogue = _hard_lines(count, length=length)
+    story = {"gold_source_grounded": True, "source_raw": "原有事件", "dialogue": dialogue}
+    assert gold_chat_effective_min_chars(dialogue, story=story) == minimum
+    assert (not gold_chat_body_length_errors(story)) is accepted
+
+
 def test_length_card_blocks_excess_empty_replies():
     """空应答占行超过两成时判硬伤（末句豁免）。"""
     from app.services.gold_story.gold_chat.validate import validate_chat_hard

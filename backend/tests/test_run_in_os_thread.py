@@ -9,13 +9,16 @@ import textwrap
 import threading
 import time
 from pathlib import Path
+from shutil import copyfile
 
 import pytest
 
 _BACKEND = Path(__file__).resolve().parents[1]
 
 
-def _run_gevent_simulation_script() -> subprocess.CompletedProcess[str]:
+def _run_gevent_simulation_script(tmp_path: Path, empty_database: Path) -> subprocess.CompletedProcess[str]:
+    db_path = tmp_path / "sim.db"
+    copyfile(empty_database, db_path)
     script = textwrap.dedent(
         f"""
         import sys
@@ -30,10 +33,11 @@ def _run_gevent_simulation_script() -> subprocess.CompletedProcess[str]:
         import gevent
         from gevent import sleep as gevent_sleep
 
-        import tempfile
         from pathlib import Path
 
         from app.config import config
+        config.sqlite_path = Path({str(db_path)!r})
+        config.log_dir = Path({str(tmp_path / 'logs')!r})
         from app.core import create_app
         from app.repositories import repo_gold_story
         from app.repositories.database import get_app
@@ -43,8 +47,7 @@ def _run_gevent_simulation_script() -> subprocess.CompletedProcess[str]:
         hub_ticks: list[float] = []
         done = threading.Event()
 
-        with tempfile.TemporaryDirectory() as tmp:
-            config.sqlite_path = Path(tmp) / "sim.db"
+        def simulate() -> None:
             app = create_app()
 
             def worker() -> None:
@@ -92,6 +95,8 @@ def _run_gevent_simulation_script() -> subprocess.CompletedProcess[str]:
                 print("FAIL", "; ".join(errors))
                 raise SystemExit(1)
             print("PASS ticks={{}}".format(len(hub_ticks)))
+
+        simulate()
         """
     )
     return subprocess.run(
@@ -104,9 +109,9 @@ def _run_gevent_simulation_script() -> subprocess.CompletedProcess[str]:
     )
 
 
-def test_run_in_os_thread_gevent_hub_stays_responsive_with_db() -> None:
+def test_run_in_os_thread_gevent_hub_stays_responsive_with_db(tmp_path: Path, empty_database: Path) -> None:
     """子线程写库 + 阻塞 sleep 时，hub greenlet 仍应能调度。"""
-    proc = _run_gevent_simulation_script()
+    proc = _run_gevent_simulation_script(tmp_path, empty_database)
     assert proc.returncode == 0, (
         f"simulation failed\nstdout={proc.stdout}\nstderr={proc.stderr}"
     )

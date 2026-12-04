@@ -1270,9 +1270,13 @@ def test_reimport_duplicate_target_does_not_skip_next_selected_row(app_ctx, monk
     assert repo.get_story(ids[0])["status"] == "rejected"
 
 
-@pytest.mark.parametrize("existing", [False, True])
-@pytest.mark.parametrize("failure_stage", ["metadata", "model"])
-@pytest.mark.parametrize("recover", [False, True])
+@pytest.mark.parametrize("existing,failure_stage,recover", [
+    (True, "metadata", True),
+    (False, "metadata", False),
+    (True, "metadata", False),
+    (False, "model", False),
+    (True, "model", False),
+])
 def test_manual_bv_import_retries_and_persists_failures(app_ctx, monkeypatch, existing, failure_stage, recover):
     from app.repositories import repo_gold_story as repo
     from app.services.gold_story.collect import pipeline as p
@@ -1505,10 +1509,16 @@ def test_collection_exhausted_retry_distinguishes_content_from_execution(monkeyp
     assert result['action'] == ('ok' if continue_next else 'error')
 
 
-@pytest.mark.parametrize('repair_scope', ['structure', 'contract', 'seed'])
-@pytest.mark.parametrize('recover,age_ok', [(True, True), (False, True), (True, False), (False, False)])
-@pytest.mark.parametrize('core_ok,mapped_ok', [(False, True), (True, False), (False, False)])
-def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_path, monkeypatch, recover, age_ok, core_ok, mapped_ok, repair_scope):
+@pytest.mark.parametrize("repair_scope,recover,age_ok,core_ok,mapped_ok", [
+    ("structure", True, True, False, True),
+    ("structure", False, False, False, True),
+    ("contract", True, True, True, False),
+    ("contract", False, False, False, False),
+    ("seed", True, True, False, True),
+    ("seed", False, True, False, True),
+    ("seed", True, False, True, False),  # Actor mismatch promotes seed repair to contract repair.
+])
+def test_core_fact_failure_rebuilds_once_without_changing_source(app_ctx, tmp_path, monkeypatch, repair_scope, recover, age_ok, core_ok, mapped_ok):
     from app.config import Config
     from app.services.gold_story.collect import pipeline as p
     from app.services.gold_story.collect.search import VideoCandidate

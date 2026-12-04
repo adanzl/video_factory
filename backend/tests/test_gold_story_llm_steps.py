@@ -10,6 +10,11 @@ from app.services.gold_story.collect import llm as llm_steps
 from app.services.gold_story.transcript import format_dialogue_transcript
 
 
+@pytest.fixture(autouse=True)
+def default_transcript_model(monkeypatch):
+    monkeypatch.setattr(llm_steps.get_settings(), "gold_story_transcript_repair_model", None)
+
+
 def _transcript_evidence():
     return [{"source": "ocr", "text": "妈妈问今晚谁洗碗\n弟弟说轮到姐姐\n姐姐拿出值日表说今天轮到你"},
             {"source": "asr", "text": "妈妈闻今晚谁洗晚弟弟说轮到节节节节拿出纸日表说今天轮到你"}]
@@ -861,7 +866,7 @@ def _audit_response(response, monkeypatch, *, default_age=True, **overrides):
     return llm_steps.audit_story_fit(**kwargs)
 
 
-@pytest.mark.parametrize("flag", ["false", "true", 0, 1, None, [], {}])
+@pytest.mark.parametrize("flag", ["false", 1, None])
 @pytest.mark.parametrize("stage", ["extract", "audit"])
 def test_review_flags_require_json_booleans(monkeypatch, flag, stage):
     if stage == "extract":

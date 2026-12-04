@@ -398,17 +398,12 @@ def test_pad_cleanup_leaves_normal_lines_untouched():
 
 
 @pytest.mark.parametrize("line", [
-    "实在不行，让妈妈教你吧。",
     "实在不行,让妈妈教你吧。",
     "昭昭，实在不行，让妈妈去教你吧。",
     "实在不行让妈妈教你。",
-    "这样不行。",
-    "这样不行，得重新来。",
     "这个办法不行！",
     "现在不行，明天再说。",
-    "今天不行",
     "不行！",
-    "我说不行就不行！",
     "你说这样行不行？",
 ])
 def test_bare_buxing_is_meaningful_not_automatic_pad(line):

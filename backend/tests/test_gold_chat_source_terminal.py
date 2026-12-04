@@ -28,6 +28,19 @@ def test_rejected_source_stops_before_conversion_side_effects(monkeypatch, row):
 def test_legacy_or_approved_source_is_not_terminal(row):
     require_convertible_source(row)
 
+
+@pytest.mark.parametrize("title,extra_payload,reason", [
+    ("独自产检后的零食大采购", {}, "孕产主题"),
+    ("免提表白", {"source_context_disposition": {
+        "accepted": False, "reason": "固定已成家父母不能演初恋表白",
+    }}, "初恋表白"),
+])
+def test_current_source_exclusion_takes_precedence_over_old_approval(title, extra_payload, reason):
+    row = {"title": title, "status": "active", "payload": {"audit": {"pass": True}, **extra_payload}}
+    with pytest.raises(GoldChatSourceNotEligible, match=reason):
+        require_convertible_source(row)
+
+
 @pytest.mark.parametrize("force", [True, False])
 def test_manager_checks_before_cached_export_or_force(monkeypatch, force):
     from app.services.gold_story import gold_story_mgr as manager
