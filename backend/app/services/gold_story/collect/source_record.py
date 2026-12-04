@@ -22,6 +22,10 @@ _PROMPT = (
     "原始作者标题只用于辨认原片已经存在的关系；夸张标题或人物的指控不等于已证实事实。"
     "角色用S1/S2匿名编号，kind为parent/child/adult_other/unknown。只列所选事件关键事实必需的人物，"
     "同义旁观追问者不需逐人列出，不能为凑人数引入照片或叙述中未真实出现的新人物。"
+    "同时判断infant_centered：所选原始故事是否以婴儿为核心人物，围绕婴儿的动作、表情、婴语或与照护者的互动构建；是则true。"
+    "这是原始故事主体筛选，不是改编可行性判断；即便笑、哭、亲吻等普通动作能换成学龄孩子，也不能把婴儿主体判为false。"
+    "婴儿仅被提及、背景出现或为旁支人物，主事件由其他人物构成时填false；不因宝宝/宝贝昵称、幼儿园孩子或没有台词就猜是婴儿。"
+    "infant_centered_reason说明原片中的主体身份和所选事件依据，不凭标题猜年龄。"
     "每个实体补entity_type=human/animal/object、participation=active/mentioned/background。动物与物品不是人类演员；仅被提及或无独立言行者不得强行出场。"
     "每个事实补performer_ids，明确真正说话或执行的主体，不把物主、受影响者及仅提及对象全部当执行者；电话两端实际不同的发声者必须分别登记。"
     "关键发话者即使不在镜头内也须登记来源人物，并在该事实actor_ids/performer_ids中列出；不能把指令只写成画外音却漏掉发话人。身份不明可用unknown，不推断职业或亲属；主体确实无法分清时记录critical_uncertainties，不强行补人。"
@@ -42,6 +46,7 @@ _PROMPT = (
     "类型值不得使用竖线拼接或数组；同一事实同时含说话和可见动作时，按主要依据选一个类型，完整事实文本仍保留。"
     "输出一个完整JSON对象，字段不得省略："
     '{"has_complete_event":true,"confidence":0.9,"source_type":"field",'
+    '"infant_centered":false,"infant_centered_reason":"所选事件的主体身份与原片依据",'
     '"source_story":"按原人物S编号写清完整事件，不凑字数",'
     '"actors":[{"id":"S1","kind":"child","entity_type":"human","participation":"active","label":"原片可见外观或原声明确的身份"}],'
     '"facts":[{"actor_ids":["S1"],"performer_ids":["S1"],"text":"原片的具体事实，明确主语、对象及是要求/答应/已发生/指控/否认",'
@@ -59,6 +64,11 @@ def validate(data: Any, duration_sec: float) -> dict[str, Any]:
         raise ModelOutputError("source record must be object")
     if type(data.get("has_complete_event")) is not bool:
         raise ModelOutputError("source record has_complete_event missing boolean")
+    if "infant_centered" in data:
+        if type(data["infant_centered"]) is not bool:
+            raise ModelOutputError("source record infant_centered must be boolean")
+        if not isinstance(data.get("infant_centered_reason"), str) or not data["infant_centered_reason"].strip():
+            raise ModelOutputError("source record infant_centered_reason missing")
     confidence=data.get("confidence")
     if not isinstance(confidence,(int,float)) or isinstance(confidence,bool) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
         raise ModelOutputError("source record confidence invalid")
@@ -178,6 +188,8 @@ def get_record(descriptor: dict[str, Any], *, force: bool=False) -> dict[str, An
                 descriptor=descriptor,operation="gold_source_fact_record")
             _normalize_evidence_times(data, media["prepared_duration_sec"])
             validate(data,media["prepared_duration_sec"])
+            if "infant_centered" not in data:
+                raise ModelOutputError("source record infant_centered missing boolean; classify original story subject")
             _require_declared_speakers(data)
             proof=data.pop("_source_video_evidence")
             record={"version":VERSION,"model":source_media.MODEL,"input_video_sha256":media["original_sha256"],
@@ -209,6 +221,9 @@ def _require_declared_speakers(data: dict[str, Any]) -> None:
 
 def require_usable(record: dict[str, Any]) -> dict[str, Any]:
     data=record["source"]
+    if data.get("infant_centered") is True:
+        raise SourceRejected("source_infant_centered: 原始故事以婴儿为主体，直接未入选；"
+                             + str(data.get("infant_centered_reason") or data.get("reason") or ""))
     if not data["has_complete_event"]:
         raise SourceRejected("source_video_no_complete_event: "+data["reason"])
     if data["confidence"] < .35 or data["critical_uncertainties"]:
@@ -530,6 +545,8 @@ def execution_source_record(row: dict[str, Any] | None) -> dict[str, Any] | None
     """Original AV facts stay immutable; reviewed adaptations bind a separate execution source."""
     payload = (row or {}).get("payload") or {}
     original = payload.get("source_fact_record")
+    if isinstance(original, dict) and (original.get("source") or {}).get("infant_centered") is True:
+        require_usable(original)
     adaptation = payload.get("gold_chat_adaptation")
     prepared = adaptation.get("pipeline_preparation") if isinstance(adaptation, dict) else None
     record = prepared.get("execution_source_record") if isinstance(prepared, dict) else None

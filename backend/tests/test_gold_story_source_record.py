@@ -11,6 +11,7 @@ from app.services.gold_story.collect.llm import ModelOutputError, ModelOutputTru
 
 def sample():
     return {"has_complete_event": True, "confidence": .9, "source_type": "field",
+        "infant_centered": False, "infant_centered_reason": "学龄孩子与家长的事件",
         "source_story": "这是模型概述，不能覆盖固定事实", "reason": "原片含完整事件", "critical_uncertainties": [],
         "actors": [{"id":"S1","kind":"parent","label":"母亲"},{"id":"S2","kind":"child","label":"孩子"}],
         "facts": [{"actor_ids":["S1","S2"],"text":"S2读出S1的16分。","kind":"spoken","required":True,"evidence_time_sec":2},
@@ -1113,3 +1114,81 @@ def test_cast_note_keeps_unknown_source_identity_uncertain():
     note = source.cast_note(ledger, {"S1": "妈妈"})
     assert "来源类型unknown" in note
     assert "来源类型parent" not in note
+
+
+@pytest.mark.parametrize("infant_centered", [True, False])
+def test_infant_subject_selection_is_separate_from_action_adaptability(infant_centered):
+    data = record()
+    data["source"].update(infant_centered=infant_centered,
+        infant_centered_reason="原片围绕婴儿哭笑与妈妈互动" if infant_centered else "孩子与爸爸对话，婴儿仅在背景")
+    source.validate(data["source"], 10)
+    if infant_centered:
+        with pytest.raises(SourceRejected, match="source_infant_centered"):
+            source.compile_ledger(data)
+    else:
+        assert source.require_usable(data) is data["source"]
+        assert source.compile_ledger(data)["required_source_actor_ids"]
+
+
+@pytest.mark.parametrize("value,reason", [("false", "有事件"), (None, "有事件"), (True, ""), (False, None)])
+def test_infant_selection_requires_boolean_and_source_reason(value, reason):
+    data = sample()
+    data.update(infant_centered=value, infant_centered_reason=reason)
+    with pytest.raises(ModelOutputError, match="infant_centered"):
+        source.validate(data, 10)
+
+
+def test_legacy_source_record_is_not_guessed_as_infant_by_baby_nickname():
+    data = record()
+    data["source"].pop("infant_centered")
+    data["source"].pop("infant_centered_reason")
+    data["source"]["actors"][1]["label"] = "幼儿园孩子，家长称宝贝"
+    assert source.require_usable(data) is data["source"]
+
+
+def test_infant_original_cannot_bypass_selection_with_authorized_adaptation():
+    data = record()
+    data["source"].update(infant_centered=True, infant_centered_reason="婴儿的表情构成整件事")
+    with pytest.raises(SourceRejected, match="source_infant_centered"):
+        source.execution_source_record({"payload": {"source_fact_record": data,
+            "gold_chat_adaptation": {"pipeline_preparation": {"execution_source_record": record()}}}})
+
+
+def test_new_source_record_repairs_missing_infant_selection_locally(transport, monkeypatch):
+    _, calls = transport
+    def chat(*args, **kwargs):
+        calls.append((args, kwargs))
+        data = sample()
+        if len(calls) == 1:
+            data.pop("infant_centered")
+        return {**data, "_source_video_evidence": {}}
+    monkeypatch.setattr(source.source_media, "chat_json", chat)
+    result = source.get_record({"source_id": "same-source"})
+    assert result["source"]["infant_centered"] is False
+    assert len(calls) == 2
+    assert "infant_centered" in calls[1][0][1]
+
+
+def test_collection_skips_infant_subject_before_mapping_or_extra_models(tmp_path, monkeypatch):
+    from app.config import Config
+    from app.services.gold_story.collect import pipeline
+    from app.services.gold_story.collect.search import VideoCandidate
+    cfg = Config()
+    cfg.gold_story_transcript_dir = tmp_path
+    data = record()
+    data["source"].update(infant_centered=True, infant_centered_reason="婴儿向妈妈笑又转头")
+    monkeypatch.setattr(pipeline, "_existing_source", lambda *args: False)
+    monkeypatch.setattr(pipeline, "automatic_candidate_reject_reason", lambda *args: None)
+    monkeypatch.setattr(source, "get_record", lambda *args, **kwargs: data)
+    def unexpected(*args, **kwargs):
+        pytest.fail("infant subject reached downstream mapping/model/database work")
+    monkeypatch.setattr(pipeline.llm_steps, "structurize_story", unexpected)
+    monkeypatch.setattr(pipeline.repo_gold_story, "find_near_duplicate", unexpected)
+    candidate = VideoCandidate(source="bili", source_id="BV1INFANT001", url="", title="妈妈和孩子互动",
+        description="", view_count=200000, reply_count=100, keyword="亲子", duration_sec=30)
+    result = pipeline.process_candidate(candidate, config=cfg)
+    assert result["action"] == "reject"
+    assert "source_infant_centered" in result["reason"]
+    assert result["source_fact_record"] is data
+    assert [entry["stage"] for entry in result["collection_stage_records"]] == ["source_facts"]
+    assert result.get("retryable") is not True
