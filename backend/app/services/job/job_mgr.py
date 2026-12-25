@@ -342,7 +342,11 @@ class JobMgr:
                 "AND json_extract(info, '$.pipeline_queue') IS NOT NULL"
             )
             for row in rows:
-                job = repo_job.get_job(row['id'])
+                job_id = int(row['id'])
+                job = repo_job.get_job(job_id)
+                if job.get('status') == 'running' and self.is_worker_active(job_id):
+                    logger.info('recovery skipped active job %s: worker lock is held', job_id)
+                    continue
                 request = parse_job_info(job.get('info'))['pipeline_queue']
                 completed = request.get('started') and job['stage'] in {'publish', 'done'}
                 if job_abort_hold(job) or completed:

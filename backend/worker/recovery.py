@@ -48,6 +48,9 @@ def recover_stuck_jobs() -> int:
                 continue
 
             job_id = int(row["id"])
+            if job_mgr.is_worker_active(job_id):
+                logger.info("recovery skipped active job %s: worker lock is held", job_id)
+                continue
             job = repo_job.get_job(job_id)
             type_msg = _recovery_error_message(job)
             if job_abort_hold(job):
