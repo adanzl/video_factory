@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import shutil
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -571,10 +572,15 @@ def generate_intro(
     host_path = settings.get_host_intro_path(pipeline)
     host = _load_host_sprite(host_path, width=video_w, height=video_h, layout=layout)
 
-    work = work_dir or output_path.parent / "intro_work"
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True, exist_ok=True)
+    # 每次生成使用独立临时目录，避免重试或并发调用互相清理帧序列。
+    # 正式 intro.mp4 路径保持不变，工作目录只在本次调用内可见。
+    if work_dir is None:
+        work = Path(tempfile.mkdtemp(prefix="intro_work_", dir=str(output_path.parent)))
+    else:
+        work = work_dir
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir(parents=True, exist_ok=True)
 
     audio_path = _brand_audio_path(work, pipeline)
     audio_dur = probe_duration(audio_path)
