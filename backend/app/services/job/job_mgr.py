@@ -200,6 +200,7 @@ class JobMgr:
         self._locks: dict[int, threading.Lock] = {}
         self._lock_guard = threading.Lock()
         self._queue_draining = False
+        self._queue_guard = threading.Lock()
 
     def enqueue_pipeline(self, job_id: int, method: str, kwargs: dict) -> dict:
         if method not in _QUEUE_STAGES:
@@ -236,13 +237,17 @@ class JobMgr:
 
     def start_pipeline_queue(self) -> None:
         """单 gevent 进程里一个调度循环，最多同时跑 PIPELINE_QUEUE_SLOTS 条流水线。"""
-        if self._queue_draining:
-            return
-        self._queue_draining = True
+        # start_pipeline_queue may be called concurrently by API requests and startup recovery.
+        # Serialize the check-and-set so only one drain loop can own the queue.
+        with self._queue_guard:
+            if self._queue_draining:
+                return
+            self._queue_draining = True
         try:
             run_in_background(self._drain_pipeline_queue)
         except Exception:
-            self._queue_draining = False
+            with self._queue_guard:
+                self._queue_draining = False
             raise
 
     def _occupied_pipeline_ids(self, inflight: set[int]) -> set[int]:
@@ -332,7 +337,8 @@ class JobMgr:
                     # 槽满或这一轮没有可领的任务时让出，等正在跑的流水线结束。
                     sleep(0 if started else 0.2)
         finally:
-            self._queue_draining = False
+            with self._queue_guard:
+                self._queue_draining = False
 
     def recover_pipeline_queue(self) -> None:
         """仅启动时调用：恢复持久化请求，运行中断的任务从当前阶段继续。"""
